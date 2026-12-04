@@ -1,0 +1,21 @@
+{
+  "info": {
+    "id": "ses_synthetic_0001",
+    "title": "synthetic fixture session",
+    "time": {
+      "created": 1764800000000,
+      "updated": 1764800060000
+    },
+    "tokens": {
+      "input": 1234,
+      "output": 321,
+      "reasoning": 0,
+      "cache": {
+        "write": 0,
+        "read": 900
+      }
+    },
+    "cost": 0.0123
+  },
+  "messages": []
+}

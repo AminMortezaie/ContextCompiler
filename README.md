@@ -269,3 +269,9 @@ Compile is local Go (no LLM spend); latency overhead is the measurable proxy for
   internal/store/
   migrations/001_init.sql
 ```
+
+`tools/cc_log/` is a standalone Python 3 (stdlib-only) helper for appending
+ContextCompiler field-log v2 runs to `runs.jsonl` (append-only), including
+`tokens_*` / `cost_usd` filled from OpenCode `session list` / `export` and a
+`tier` inferred from `--model` when omitted. See `tools/cc_log/README.md`. The
+rest of this repo is Go.
