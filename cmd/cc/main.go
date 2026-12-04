@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/aminmortezaie/contextcompiler/internal/compilecmd"
 	"github.com/aminmortezaie/contextcompiler/internal/fieldlog"
 	"github.com/aminmortezaie/contextcompiler/internal/fieldreport"
 	"github.com/aminmortezaie/contextcompiler/internal/initproj"
+	"github.com/aminmortezaie/contextcompiler/internal/mcp"
 	"github.com/aminmortezaie/contextcompiler/internal/orchestrate"
 )
 
@@ -23,6 +25,8 @@ func run(args []string) int {
 	switch args[0] {
 	case "init":
 		return initproj.Command(args[1:], os.Stdout, os.Stderr)
+	case "compile":
+		return compilecmd.Command(args[1:], os.Stdout, os.Stderr)
 	case "log":
 		return fieldlog.Command(args[1:], os.Stdout, os.Stderr)
 	case "report":
@@ -31,6 +35,10 @@ func run(args []string) int {
 		return orchestrate.CommandPlan(args[1:], os.Stdout, os.Stderr)
 	case "run":
 		return orchestrate.CommandRun(args[1:], os.Stdout, os.Stderr)
+	case "do":
+		return orchestrate.CommandDo(args[1:], os.Stdout, os.Stderr)
+	case "mcp":
+		return mcp.Command(args[1:], os.Stdout, os.Stderr)
 	case "help", "-h", "--help":
 		usage(os.Stdout)
 		return 0
@@ -46,10 +54,13 @@ func usage(w *os.File) {
 
 usage:
   cc init [flags]     scan a repo into compact project context
+  cc compile [flags]   compile .cc/context.json for a task
   cc log [flags]       append one validated v2 field-log row
   cc report [flags]    aggregate a field log (v1 and v2 rows)
   cc plan [flags]      ask a strong planner for a split; apply the cost rule
   cc run [flags]       execute a plan on the worker ladder
+  cc do [flags] <task> init-if-stale, compile, plan, run, report cost/savings
+  cc mcp               serve init, compile, plan, log, report over stdio MCP
 
 Run "cc <command> -h" for flags.
 `)

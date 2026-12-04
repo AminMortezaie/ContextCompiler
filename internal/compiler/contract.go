@@ -1,6 +1,10 @@
 package compiler
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/aminmortezaie/contextcompiler/internal/state"
+)
 
 // TaskContract is the structured view of what a task needs for context compilation.
 type TaskContract struct {
@@ -51,6 +55,69 @@ func BuildContractFromQuestion(question string) TaskContract {
 		RequiredKinds: append([]string(nil), defaultKinds...),
 		Keywords:      keywords,
 	}
+}
+
+// BuildContextContract derives a contract for a repo context.json compile.
+// Unlike the org-state default, it keeps document entities (modules/files)
+// selectable and adds task words so path/name/text overlap can rank them.
+func BuildContextContract(question string) TaskContract {
+	return ContextContract(TaskContract{Question: question})
+}
+
+// ContextContract augments a caller contract for context.json compiles. It
+// adds the document kind and task keywords without touching other compiles.
+func ContextContract(c TaskContract) TaskContract {
+	if c.Question == "" {
+		return c
+	}
+	if len(c.RequiredKinds) == 0 && len(c.Keywords) == 0 && len(c.ProjectHints) == 0 {
+		c = BuildContractFromQuestion(c.Question)
+	}
+	c.RequiredKinds = appendUnique(c.RequiredKinds, string(state.KindDocument))
+	c.Keywords = appendUnique(c.Keywords, taskKeywords(c.Question)...)
+	return c
+}
+
+var contextStopwords = map[string]bool{
+	"the": true, "and": true, "for": true, "with": true, "from": true,
+	"into": true, "about": true, "this": true, "that": true, "these": true,
+	"those": true, "when": true, "where": true, "which": true, "what": true,
+	"why": true, "how": true, "does": true, "did": true, "are": true,
+	"was": true, "were": true, "will": true, "would": true, "should": true,
+	"can": true, "could": true, "fix": true, "add": true, "make": true,
+	"update": true, "change": true, "explain": true, "use": true, "using": true,
+}
+
+func taskKeywords(question string) []string {
+	fields := strings.FieldsFunc(strings.ToLower(question), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9')
+	})
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		if len(f) < 3 || contextStopwords[f] {
+			continue
+		}
+		out = append(out, f)
+		if len(out) >= 12 {
+			break
+		}
+	}
+	return out
+}
+
+func appendUnique(dst []string, vals ...string) []string {
+	seen := make(map[string]bool, len(dst)+len(vals))
+	for _, v := range dst {
+		seen[v] = true
+	}
+	for _, v := range vals {
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		dst = append(dst, v)
+	}
+	return dst
 }
 
 // Normalize fills in a contract when optional fields are omitted.

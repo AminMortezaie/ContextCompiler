@@ -24,8 +24,9 @@ type RetrieveConfig struct {
 
 // StateRef selects org state by handle or inline entities.
 type StateRef struct {
-	Handle   string         `json:"handle,omitempty"`
-	Entities []state.Entity `json:"entities,omitempty"`
+	Handle      string         `json:"handle,omitempty"`
+	Entities    []state.Entity `json:"entities,omitempty"`
+	ContextPath string         `json:"context_path,omitempty"`
 }
 
 // BudgetConfig configures token budget enforcement.
