@@ -14,6 +14,12 @@ import (
 
 // CommandPlan implements `cc plan`.
 func CommandPlan(args []string, stdout, stderr io.Writer) int {
+	return commandPlan(args, stdout, stderr, nil)
+}
+
+// commandPlan carries the planner seam: a nil plan calls OpenCode, while tests
+// inject a fake.
+func commandPlan(args []string, stdout, stderr io.Writer, plan PlanFunc) int {
 	fs := flag.NewFlagSet("cc plan", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	task := fs.String("task", "", "task text")
@@ -73,9 +79,12 @@ func CommandPlan(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 	} else {
-		p := &OpenCodePlanner{Bin: *bin, Model: *plannerModel, Dir: *dir}
+		if plan == nil {
+			p := &OpenCodePlanner{Bin: *bin, Model: *plannerModel, Dir: *dir}
+			plan = p.Plan
+		}
 		var err error
-		draft, err = p.Plan(context.Background(), taskText, contextText)
+		draft, err = plan(context.Background(), taskText, contextText)
 		if err != nil {
 			fmt.Fprintf(stderr, "cc plan: %v\n", err)
 			return 1

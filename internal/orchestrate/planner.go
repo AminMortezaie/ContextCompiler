@@ -7,12 +7,12 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+
+	"github.com/aminmortezaie/contextcompiler/internal/fieldlog"
 )
 
-// Planner is the only model-calling seam for planning. Tests inject a fake.
-type Planner interface {
-	Plan(ctx context.Context, task, contextText string) (PlanDraft, error)
-}
+// PlanFunc is the model-calling seam for planning. Tests inject a fake.
+type PlanFunc func(ctx context.Context, task, contextText string) (PlanDraft, error)
 
 type OpenCodePlanner struct {
 	Bin   string
@@ -20,7 +20,7 @@ type OpenCodePlanner struct {
 	Dir   string
 }
 
-const DefaultPlannerModel = "anthropic/claude-sonnet-5.5"
+const DefaultPlannerModel = "opencode-go/glm-5.3"
 
 func PlannerPrompt(task, contextText string) string {
 	var b strings.Builder
@@ -38,14 +38,7 @@ func PlannerPrompt(task, contextText string) string {
 }
 
 func (p *OpenCodePlanner) Plan(ctx context.Context, task, contextText string) (PlanDraft, error) {
-	bin := p.Bin
-	if bin == "" {
-		bin = os.Getenv("OPENCODE_BIN")
-	}
-	if bin == "" {
-		bin = "/home/box/.opencode/bin/opencode"
-	}
-	cmd := exec.CommandContext(ctx, bin, "run", "--model", p.Model, PlannerPrompt(task, contextText))
+	cmd := exec.CommandContext(ctx, fieldlog.ResolveOpenCodeBin(p.Bin), "run", "--model", p.Model, PlannerPrompt(task, contextText))
 	if p.Dir != "" {
 		cmd.Dir = p.Dir
 	}

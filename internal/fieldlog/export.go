@@ -11,23 +11,27 @@ import (
 
 const DefaultOpenCodeBin = "/home/box/.opencode/bin/opencode"
 
-// ExportOptions mirrors the Python helper's export lookup flags.
+// ResolveOpenCodeBin picks the OpenCode binary: explicit value, then
+// OPENCODE_BIN, then PATH, then the fallback constant.
+func ResolveOpenCodeBin(explicit string) string {
+	if explicit != "" {
+		return explicit
+	}
+	if env := os.Getenv("OPENCODE_BIN"); env != "" {
+		return env
+	}
+	if p, err := exec.LookPath("opencode"); err == nil {
+		return p
+	}
+	return DefaultOpenCodeBin
+}
+
+// ExportOptions controls how a saved OpenCode session export is located.
 type ExportOptions struct {
 	Dir        string
 	Session    string
 	Title      string
 	ExportJSON string
-	Bin        string
-}
-
-func opencodeBin(bin string) string {
-	if bin != "" {
-		return bin
-	}
-	if env := os.Getenv("OPENCODE_BIN"); env != "" {
-		return env
-	}
-	return DefaultOpenCodeBin
 }
 
 func LoadExportFile(path string) (map[string]any, error) {
@@ -43,7 +47,7 @@ func LoadExportFile(path string) (map[string]any, error) {
 }
 
 func runOpenCode(opts ExportOptions, args ...string) ([]byte, error) {
-	cmd := exec.Command(opencodeBin(opts.Bin), args...)
+	cmd := exec.Command(ResolveOpenCodeBin(""), args...)
 	if opts.Dir != "" {
 		cmd.Dir = opts.Dir
 	}
@@ -175,8 +179,8 @@ func FillFromExport(rec *Record, exp map[string]any) {
 	}
 	if rec.WallMin == nil {
 		t, _ := info["time"].(map[string]any)
-		if created, okC := numberOK(t["created"]); okC {
-			if updated, okU := numberOK(t["updated"]); okU {
+		if created, okC := NumberOK(t["created"]); okC {
+			if updated, okU := NumberOK(t["updated"]); okU {
 				v := Round3((updated - created) / 60000.0)
 				rec.WallMin = &v
 			}
@@ -185,11 +189,11 @@ func FillFromExport(rec *Record, exp map[string]any) {
 }
 
 func number(v any) float64 {
-	n, _ := numberOK(v)
+	n, _ := NumberOK(v)
 	return n
 }
 
-func numberOK(v any) (float64, bool) {
+func NumberOK(v any) (float64, bool) {
 	switch n := v.(type) {
 	case float64:
 		return n, true
@@ -208,7 +212,7 @@ func numberOK(v any) (float64, bool) {
 }
 
 func intPtr(v any) *int {
-	n, ok := numberOK(v)
+	n, ok := NumberOK(v)
 	if !ok {
 		return nil
 	}
@@ -217,7 +221,7 @@ func intPtr(v any) *int {
 }
 
 func floatPtr(v any) *float64 {
-	n, ok := numberOK(v)
+	n, ok := NumberOK(v)
 	if !ok {
 		return nil
 	}

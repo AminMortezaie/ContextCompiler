@@ -11,23 +11,19 @@ import (
 // Model is one row in configs/pricing.json. Prices are USD per 1,000,000
 // tokens. Unpublished values stay null instead of being guessed.
 type Model struct {
-	InputPerMTok            float64  `json:"input_per_mtok"`
-	OutputPerMTok           float64  `json:"output_per_mtok"`
-	CachedInputPerMTok      *float64 `json:"cached_input_per_mtok"`
-	CachedWritePerMTok      *float64 `json:"cached_write_per_mtok"`
-	OutputTokensPerS        *float64 `json:"output_tokens_per_s"`
-	OutputTokensPerSAssumed bool     `json:"output_tokens_per_s_assumed"`
-	Source                  string   `json:"source"`
-	AsOf                    string   `json:"as_of"`
-	Verified                bool     `json:"verified"`
-	Notes                   string   `json:"notes"`
+	InputPerMTok       float64  `json:"input_per_mtok"`
+	OutputPerMTok      float64  `json:"output_per_mtok"`
+	CachedInputPerMTok *float64 `json:"cached_input_per_mtok"`
+	OutputTokensPerS   *float64 `json:"output_tokens_per_s"`
+	Source             string   `json:"source"`
+	AsOf               string   `json:"as_of"`
+	Verified           bool     `json:"verified"`
+	Notes              string   `json:"notes"`
 }
 
 // Table is the whole checked-in pricing file.
 type Table struct {
 	AsOf   string           `json:"as_of"`
-	Unit   string           `json:"unit"`
-	Notes  string           `json:"notes"`
 	Models map[string]Model `json:"models"`
 }
 
@@ -55,14 +51,30 @@ func Load(path string) (*Table, error) {
 // Cost prices an input/output token pair. ok is false when the model is not in
 // the table or either count is negative.
 func (t *Table) Cost(model string, tokensIn, tokensOut int64) (usd float64, ok bool) {
-	if t == nil || tokensIn < 0 || tokensOut < 0 {
+	return t.CostWithCached(model, tokensIn, tokensOut, 0)
+}
+
+// CostWithCached prices cached input tokens at the model's cached rate (falling
+// back to the normal input rate when no cached rate is published).
+func (t *Table) CostWithCached(model string, tokensIn, tokensOut, tokensCached int64) (usd float64, ok bool) {
+	if t == nil || tokensIn < 0 || tokensOut < 0 || tokensCached < 0 {
 		return 0, false
 	}
 	m, found := t.Models[model]
 	if !found {
 		return 0, false
 	}
-	return float64(tokensIn)/1e6*m.InputPerMTok + float64(tokensOut)/1e6*m.OutputPerMTok, true
+	if tokensCached > tokensIn {
+		tokensCached = tokensIn
+	}
+	cachedRate := m.InputPerMTok
+	if m.CachedInputPerMTok != nil {
+		cachedRate = *m.CachedInputPerMTok
+	}
+	uncached := tokensIn - tokensCached
+	return float64(uncached)/1e6*m.InputPerMTok +
+		float64(tokensCached)/1e6*cachedRate +
+		float64(tokensOut)/1e6*m.OutputPerMTok, true
 }
 
 // CostTokens prices a single token count at the model's input rate. It is used

@@ -261,15 +261,8 @@ func (r *OpenCodeRunner) RunTask(ctx context.Context, req TaskRequest) (TaskResu
 	if err := ensureBranch(dir, req.Branch, req.BaseBranch); err != nil {
 		return TaskResult{Result: "error", FailReason: "other", Notes: err.Error()}, nil
 	}
-	bin := r.Bin
-	if bin == "" {
-		bin = os.Getenv("OPENCODE_BIN")
-	}
-	if bin == "" {
-		bin = fieldlog.DefaultOpenCodeBin
-	}
 	start := time.Now()
-	cmd := exec.CommandContext(ctx, bin, "run", "--model", req.Model, WorkerPrompt(req.Subtask))
+	cmd := exec.CommandContext(ctx, fieldlog.ResolveOpenCodeBin(r.Bin), "run", "--model", req.Model, WorkerPrompt(req.Subtask))
 	cmd.Dir = dir
 	cmd.Env = os.Environ()
 	var stdout, stderr bytes.Buffer

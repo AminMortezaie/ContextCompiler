@@ -284,6 +284,6 @@ Compile is local Go (no LLM spend); latency overhead is the measurable proxy for
 ```
 
 `cmd/cc` is the v1 orchestrator CLI (`cc log`, `cc report`, `cc plan`,
-`cc run`). It appends the same v2 field-log rows as the old Python helper, adds
-a priced counterfactual baseline, and reports actual vs baseline cost and time.
+`cc run`). It appends validated v2 field-log rows, adds a priced
+counterfactual baseline, and reports actual vs baseline cost and time.
 Go standard library only; see [`docs/v1-orchestrator.md`](docs/v1-orchestrator.md).

@@ -310,8 +310,8 @@ func Command(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// normalizeOptionalBools accepts both `--flag` and `--flag false`, matching the
-// original argparse helper, by turning the latter into `--flag=false`.
+// normalizeOptionalBools accepts both `--flag` and `--flag false` by turning
+// the latter into `--flag=false`.
 func normalizeOptionalBools(args []string, names ...string) []string {
 	wanted := map[string]bool{}
 	for _, n := range names {

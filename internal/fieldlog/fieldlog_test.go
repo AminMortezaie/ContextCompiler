@@ -87,7 +87,7 @@ func TestCommandAppendsValidRow(t *testing.T) {
 	if baseline["model"] != DefaultBaselineModel || baseline["method"] != "pricing_table" {
 		t.Fatalf("baseline=%v", baseline)
 	}
-	wantBase := (1234.0/1e6)*2.0 + (321.0/1e6)*10.0
+	wantBase := (334.0/1e6)*2.0 + (900.0/1e6)*0.1 + (321.0/1e6)*10.0
 	if math.Abs(baseline["est_cost_usd"].(float64)-wantBase) > 1e-12 {
 		t.Fatalf("baseline cost=%v want=%v", baseline["est_cost_usd"], wantBase)
 	}

@@ -4,6 +4,7 @@ package fieldreport
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -100,7 +101,7 @@ func (m *Metrics) add(row map[string]any, runID string, table *pricing.Table, ba
 	m.addFloat(&m.WallMin, wall)
 	m.addFloat(&m.ActualCost, actualCost)
 
-	baseCost, baseTime := baselineValues(row, tokensIn, tokensOut, estTokens, table, baselineModel)
+	baseCost, baseTime := baselineValues(row, tokensIn, tokensOut, tokensCached, estTokens, table, baselineModel)
 	m.addFloat(&m.BaselineCost, baseCost)
 	m.addFloat(&m.BaselineTime, baseTime)
 
@@ -148,7 +149,6 @@ func Analyze(path string, table *pricing.Table, baselineModel string) (*Report, 
 	defer f.Close()
 
 	rep := &Report{Log: path, Metrics: *newMetrics(), ByModel: map[string]*Metrics{}, ByTier: map[string]*Metrics{}}
-	rep.runIDs = map[string]bool{}
 
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -157,14 +157,14 @@ func Analyze(path string, table *pricing.Table, baselineModel string) (*Report, 
 	for sc.Scan() {
 		lineNo++
 		line := sc.Bytes()
-		if len(trimSpace(line)) == 0 {
+		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
 		var row map[string]any
 		if err := json.Unmarshal(line, &row); err != nil {
 			return nil, fmt.Errorf("%s:%d: %w", path, lineNo, err)
 		}
-		isV2 := int(number(row["v"])) == 2
+		isV2 := rowIsV2(row)
 		runID := ""
 		if isV2 {
 			runID = stringField(row, "run_id")
@@ -212,7 +212,7 @@ func Analyze(path string, table *pricing.Table, baselineModel string) (*Report, 
 	return rep, nil
 }
 
-func baselineValues(row map[string]any, in, out, est *int, table *pricing.Table, baselineModel string) (*float64, *float64) {
+func baselineValues(row map[string]any, in, out, cached, est *int, table *pricing.Table, baselineModel string) (*float64, *float64) {
 	if b, ok := row["baseline"].(map[string]any); ok {
 		return floatField(b, "est_cost_usd"), floatField(b, "est_time_s")
 	}
@@ -221,7 +221,11 @@ func baselineValues(row map[string]any, in, out, est *int, table *pricing.Table,
 	}
 	var cost *float64
 	if in != nil && out != nil {
-		if v, ok := table.Cost(baselineModel, int64(*in), int64(*out)); ok {
+		var cachedTokens int64
+		if cached != nil {
+			cachedTokens = int64(*cached)
+		}
+		if v, ok := table.CostWithCached(baselineModel, int64(*in), int64(*out), cachedTokens); ok {
 			cost = &v
 		}
 	} else if est != nil {
@@ -248,29 +252,29 @@ func tokenField(row map[string]any, key string) *int {
 		return nil
 	}
 	// v1 rows used 0 as "unknown"; newer rows can legitimately be free.
-	if int(number(row["v"])) != 2 && n == 0 {
+	if !rowIsV2(row) && n == 0 {
 		return nil
 	}
 	return &n
 }
 
 func costField(row map[string]any, key string) *float64 {
-	n, ok := floatOK(row[key])
+	n, ok := fieldlog.NumberOK(row[key])
 	if !ok {
 		return nil
 	}
-	if int(number(row["v"])) != 2 && n == 0 {
+	if !rowIsV2(row) && n == 0 {
 		return nil
 	}
 	return &n
 }
 
 func wallField(row map[string]any, key string) *float64 {
-	n, ok := floatOK(row[key])
+	n, ok := fieldlog.NumberOK(row[key])
 	if !ok {
 		return nil
 	}
-	if int(number(row["v"])) != 2 && n == 0 {
+	if !rowIsV2(row) && n == 0 {
 		return nil
 	}
 	return &n
@@ -285,7 +289,7 @@ func intField(row map[string]any, key string) *int {
 }
 
 func floatField(row map[string]any, key string) *float64 {
-	n, ok := floatOK(row[key])
+	n, ok := fieldlog.NumberOK(row[key])
 	if !ok {
 		return nil
 	}
@@ -305,43 +309,17 @@ func stringField(row map[string]any, key string) string {
 	return v
 }
 
-func number(v any) float64 {
-	n, _ := floatOK(v)
-	return n
-}
-
-func floatOK(v any) (float64, bool) {
-	switch n := v.(type) {
-	case float64:
-		return n, true
-	case json.Number:
-		f, err := n.Float64()
-		if err != nil {
-			return 0, false
-		}
-		return f, true
-	default:
-		return 0, false
-	}
+func rowIsV2(row map[string]any) bool {
+	n, ok := fieldlog.NumberOK(row["v"])
+	return ok && int(n) == 2
 }
 
 func intOK(v any) (int, bool) {
-	f, ok := floatOK(v)
+	f, ok := fieldlog.NumberOK(v)
 	if !ok {
 		return 0, false
 	}
 	return int(f), true
-}
-
-func trimSpace(b []byte) []byte {
-	start, end := 0, len(b)
-	for start < end && (b[start] == ' ' || b[start] == '\t' || b[start] == '\r' || b[start] == '\n') {
-		start++
-	}
-	for end > start && (b[end-1] == ' ' || b[end-1] == '\t' || b[end-1] == '\r' || b[end-1] == '\n') {
-		end--
-	}
-	return b[start:end]
 }
 
 func SortedKeys[T any](m map[string]T) []string {

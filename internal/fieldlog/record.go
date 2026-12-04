@@ -60,8 +60,8 @@ type Baseline struct {
 	Method     string   `json:"method"`
 }
 
-// Record is one schema-v2 line. Field order matches the original Python helper;
-// the v1 orchestrator fields are appended after notes.
+// Record is one schema-v2 line. The v1 orchestrator fields are appended after
+// notes.
 type Record struct {
 	V               int      `json:"v"`
 	RunID           string   `json:"run_id"`
@@ -119,7 +119,7 @@ func MakeRunID(agent string) string {
 	return fmt.Sprintf("%s-%s-%c%c", agent, stamp, alphabet[int(b[0])%len(alphabet)], alphabet[int(b[1])%len(alphabet)])
 }
 
-// InferTier is the same mapping as the Python helper.
+// InferTier maps a model id to its cost tier.
 func InferTier(model string) string {
 	m := strings.ToLower(model)
 	switch {
@@ -146,8 +146,7 @@ func NewRecord() *Record {
 	}
 }
 
-// FillDefaults supplies exactly the values the Python helper filled, leaving
-// unknown values nil.
+// FillDefaults supplies required defaults, leaving unknown values nil.
 func FillDefaults(rec *Record) {
 	if rec.V == 0 {
 		rec.V = 2
@@ -181,8 +180,8 @@ func FillDefaults(rec *Record) {
 	}
 }
 
-// Validate mirrors the Python validation rules and also type-checks the new
-// optional fields. Unknown optional fields are valid.
+// Validate checks required fields and type-checks the optional fields. Unknown
+// optional fields are valid.
 func Validate(rec *Record) []string {
 	var errs []string
 	add := func(format string, args ...any) { errs = append(errs, fmt.Sprintf(format, args...)) }
@@ -276,7 +275,11 @@ func ComputeBaseline(rec *Record, table *pricing.Table, baselineModel string) {
 	b := &Baseline{Model: baselineModel, Method: "pricing_table"}
 
 	if rec.TokensIn != nil && rec.TokensOut != nil {
-		if usd, ok := table.Cost(baselineModel, int64(*rec.TokensIn), int64(*rec.TokensOut)); ok {
+		var cached int64
+		if rec.TokensCached != nil {
+			cached = int64(*rec.TokensCached)
+		}
+		if usd, ok := table.CostWithCached(baselineModel, int64(*rec.TokensIn), int64(*rec.TokensOut), cached); ok {
 			b.EstCostUSD = &usd
 		}
 	} else if rec.EstTokens != nil {

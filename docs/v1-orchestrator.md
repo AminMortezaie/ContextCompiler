@@ -14,11 +14,10 @@ go run ./cmd/cc plan [flags]      # planner call + deterministic split decision
 go run ./cmd/cc run [flags]       # execute a plan JSON on the worker ladder
 ```
 
-`cc log` keeps the old helper's flag names and behaviour: append-only under an
-exclusive lock, validation before any write, unknown values stay `null`, `tier`
-inferred from `--model`, and tokens/cost/time filled from OpenCode `session` /
-`export` (`--session`, `--title`, `--export-json`). It never runs a paid model
-to look up a session.
+`cc log` appends only under an exclusive lock, validates before any write,
+keeps unknown values `null`, infers `tier`, and fills tokens/cost/time from
+OpenCode `session` / `export` (`--session`, `--title`, `--export-json`) without
+running a paid model to look up a session. It does not rewrite existing rows.
 
 ```bash
 go run ./cmd/cc log \
@@ -39,8 +38,9 @@ go run ./cmd/cc report --log /tmp/runs.jsonl --json
 ```
 
 `cc plan` calls a strong planner through `opencode run` behind a small
-`Planner` interface. The planner returns subtasks with ids, descriptions, exact
-target files, and token estimates. Go then applies this rule:
+`PlanFunc` seam (tests inject a fake). The default planner model is
+`opencode-go/glm-5.3`. The planner returns subtasks with ids, descriptions,
+exact target files, and token estimates. Go then applies this rule:
 
 - split only when the target-file sets are pairwise disjoint, **and**
 - the estimated split cost (each subtask's estimate plus per-agent overhead
@@ -87,7 +87,7 @@ All are optional and are `null` when unknown:
 | `baseline` | `{model, est_cost_usd, est_time_s, method}` counterfactual |
 | `savings_usd` | `baseline.est_cost_usd - cost_usd`, null if either is unknown |
 
-Older v2 rows and the old Python fixture still validate; the new fields are
+Older v2 rows and the checked-in fixture still validate; the new fields are
 simply missing on old lines.
 
 ## Measurement method
@@ -101,7 +101,9 @@ The baseline tokens are the task's actual tokens summed across attempts and
 agents. They are priced at the baseline model's per-1M input and output rates.
 No baseline model is called.
 
-- If both `tokens_in` and `tokens_out` are known, they are priced separately.
+- If both `tokens_in` and `tokens_out` are known, they are priced separately;
+  `tokens_cached` is priced at the model's cached-input rate when that rate is
+  published.
 - If only `est_tokens` is known, the estimate is treated as input tokens. This
   is conservative: it avoids inflating the counterfactual output bill.
 - If neither is known, `baseline.est_cost_usd` stays `null`.

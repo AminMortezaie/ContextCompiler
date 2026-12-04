@@ -260,4 +260,81 @@ func TestCommandPlanDryRunPrintsPromptOnly(t *testing.T) {
 	}
 }
 
+func TestLadder(t *testing.T) {
+	base := []string{"a", "b"}
+	cases := []struct {
+		name    string
+		opts    RunOptions
+		want    []string
+		wantErr bool
+	}{
+		{"default", RunOptions{}, DefaultLadder, false},
+		{"allow kimi", RunOptions{Ladder: base, AllowKimi: true}, []string{"a", "b", KimiModel}, false},
+		{"allow kimi once", RunOptions{Ladder: []string{"a", KimiModel}, AllowKimi: true}, []string{"a", KimiModel}, false},
+		{"start model", RunOptions{Ladder: base, StartModel: "b"}, []string{"b"}, false},
+		{"unknown start", RunOptions{Ladder: base, StartModel: "z"}, nil, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := Ladder(tc.opts)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got %v", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("ladder=%v want=%v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCommandPlanWithFakePlanner(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, "plan.json")
+	var gotTask string
+	plan := func(_ context.Context, task, contextText string) (PlanDraft, error) {
+		gotTask = task
+		return PlanDraft{
+			Subtasks: []Subtask{
+				{ID: "a", Description: "a", TargetFiles: []string{"a.go"}, EstTokens: 100},
+				{ID: "b", Description: "b", TargetFiles: []string{"b.go"}, EstTokens: 100},
+			},
+			EstSingleTokens: intPtr(1000),
+		}, nil
+	}
+	var stdout, stderr bytes.Buffer
+	code := commandPlan([]string{
+		"--task", "do work", "--out", out, "--pricing", prices,
+		"--worker-model", "opencode-go/deepseek-v4.1-flash", "--agent-overhead-tokens", "100",
+	}, &stdout, &stderr, plan)
+	if code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	if gotTask != "do work" {
+		t.Fatalf("planner task=%q", gotTask)
+	}
+	b, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var spec Spec
+	if err := json.Unmarshal(b, &spec); err != nil {
+		t.Fatal(err)
+	}
+	if !spec.Split || len(spec.Subtasks) != 2 {
+		t.Fatalf("spec=%+v", spec)
+	}
+	if DefaultPlannerModel != "opencode-go/glm-5.3" {
+		t.Fatalf("default planner model=%q", DefaultPlannerModel)
+	}
+	if spec.PlannerModel != DefaultPlannerModel {
+		t.Fatalf("planner model=%q", spec.PlannerModel)
+	}
+}
+
 func intPtr(v int) *int { return &v }

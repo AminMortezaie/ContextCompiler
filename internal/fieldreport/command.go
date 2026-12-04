@@ -68,7 +68,7 @@ func printReport(w io.Writer, rep *Report) {
 		for _, k := range SortedKeys(groups) {
 			g := groups[k]
 			fmt.Fprintf(w, "  %-40s %6d %12s %12s %12s %12s %8s\n",
-				k, g.Runs, moneyPtr(g.ActualCost), moneyPtr(g.BaselineCost), moneyPtr(g.Savings), intPtr(g.TokensIn), rate(g.Accept))
+				k, g.Runs, money(g.ActualCost), money(g.BaselineCost), money(g.Savings), intStat(g.TokensIn), rate(g.Accept))
 		}
 	}
 }
@@ -80,21 +80,7 @@ func money(s FloatStat) string {
 	return strconv.FormatFloat(s.Sum, 'f', 6, 64)
 }
 
-func moneyPtr(s FloatStat) string {
-	if s.Known == 0 {
-		return "unknown"
-	}
-	return strconv.FormatFloat(s.Sum, 'f', 6, 64)
-}
-
 func intStat(s IntStat) string {
-	if s.Known == 0 {
-		return "unknown"
-	}
-	return strconv.FormatInt(s.Sum, 10)
-}
-
-func intPtr(s IntStat) string {
 	if s.Known == 0 {
 		return "unknown"
 	}
