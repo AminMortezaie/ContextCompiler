@@ -2,6 +2,7 @@ package orchestrate
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -72,6 +73,7 @@ func commandDo(args []string, stdout, stderr io.Writer, plan PlanFunc, runner Ru
 	contextPath := filepath.Join(ccDir, "context.json")
 
 	ctx := context.Background()
+	logStart := logLineCount(*logPath)
 	if contextStale(*repo, contextPath) {
 		if err := initproj.Run(ctx, *repo, initproj.Options{Out: ccDir, Log: *logPath}); err != nil {
 			fmt.Fprintf(stderr, "cc do: refresh context: %v\n", err)
@@ -153,12 +155,12 @@ func commandDo(args []string, stdout, stderr io.Writer, plan PlanFunc, runner Ru
 	if runner == nil && !*dryRun {
 		runner = &OpenCodeRunner{Bin: *bin, Dir: workDir}
 	}
-	summary, err := RunPlanSummary(ctx, spec, opts, runner, stdout)
-	if err != nil {
+	if _, err := RunPlanSummary(ctx, spec, opts, runner, stdout); err != nil {
 		fmt.Fprintf(stderr, "cc do: %v\n", err)
 		return 1
 	}
-	printCostReport(stdout, summary, table, *baselineModel)
+	rows := appendedRecords(*logPath, logStart)
+	printCostReport(stdout, spec, rows, table, *baselineModel, *dryRun, *draftPath == "")
 	return 0
 }
 
@@ -188,30 +190,95 @@ func contextStale(repo, contextPath string) bool {
 	return false
 }
 
-func printCostReport(w io.Writer, summary RunSummary, table *pricing.Table, baselineModel string) {
-	var actual, baseline float64
-	var tokensIn, tokensOut int
-	haveActual, haveBaseline, estimated := false, false, false
-	for _, a := range summary.Attempts {
-		tokensIn += a.TokensIn
-		tokensOut += a.TokensOut
-		if a.CostUSD != nil {
-			actual += *a.CostUSD
-			haveActual = true
-		} else if table != nil {
-			if c, ok := table.CostTokens(a.Model, int64(a.EstTokens)); ok {
-				actual += c
-				estimated = true
+func printCostReport(w io.Writer, spec *Spec, rows []fieldlog.Record, table *pricing.Table, baselineModel string, dryRun, plannerRan bool) {
+	if dryRun {
+		single, split := "unavailable", "unavailable"
+		if spec != nil {
+			if spec.EstSingleCostUSD != nil {
+				single = fmt.Sprintf("$%.6f", *spec.EstSingleCostUSD)
+			}
+			if spec.EstSplitCostUSD != nil {
+				split = fmt.Sprintf("$%.6f", *spec.EstSplitCostUSD)
 			}
 		}
-		if a.BaselineCostUSD != nil {
-			baseline += *a.BaselineCostUSD
+		fmt.Fprintf(w, "estimate (dry-run): single %s / split %s\n", single, split)
+		return
+	}
+
+	var actual, baseline float64
+	var tokensIn, tokensOut int
+	var initActual, initBaseline float64
+	var workActual, workBaseline float64
+	initSeen, initBaselineSeen := false, false
+	workSeen, workBaselineSeen := false, false
+	haveBaseline, estimated := false, false
+
+	for _, rec := range rows {
+		in, out, cached := intVal(rec.TokensIn), intVal(rec.TokensOut), intVal(rec.TokensCached)
+		tokensIn += in
+		tokensOut += out
+
+		lineActual := 0.0
+		switch {
+		case rec.CostUSD != nil:
+			lineActual = *rec.CostUSD
+		case table != nil && (rec.TokensIn != nil || rec.TokensOut != nil):
+			// Tokens are known but the export had no cost: price the same
+			// tokens at this attempt's model rate, not the planner estimate.
+			if c, ok := table.CostWithCached(rec.Model, int64(in), int64(out), int64(cached)); ok {
+				lineActual, estimated = c, true
+			}
+		case table != nil && rec.EstTokens != nil:
+			if c, ok := table.CostTokens(rec.Model, int64(*rec.EstTokens)); ok {
+				lineActual, estimated = c, true
+			}
+		}
+		actual += lineActual
+
+		lineBaseline, haveLineBaseline := 0.0, false
+		if rec.Baseline != nil && rec.Baseline.EstCostUSD != nil {
+			lineBaseline, haveLineBaseline = *rec.Baseline.EstCostUSD, true
 			haveBaseline = true
 		}
+		baseline += lineBaseline
+
+		if rec.Item == "cc-init" {
+			initSeen = true
+			initActual += lineActual
+			if haveLineBaseline {
+				initBaseline += lineBaseline
+				initBaselineSeen = true
+			}
+			continue
+		}
+		workSeen = true
+		workActual += lineActual
+		if haveLineBaseline {
+			workBaseline += lineBaseline
+			workBaselineSeen = true
+		}
 	}
+
 	fmt.Fprintf(w, "actual: $%.6f (%d in / %d out tokens)\n", actual, tokensIn, tokensOut)
-	if estimated || !haveActual {
-		fmt.Fprintln(w, "note: actual cost unavailable from the session export; estimated from token estimates at worker pricing")
+	if initSeen {
+		fmt.Fprintf(w, "  init: $%.6f", initActual)
+		if initBaselineSeen {
+			fmt.Fprintf(w, " (Sonnet baseline $%.6f)", initBaseline)
+		}
+		fmt.Fprintln(w)
+	}
+	if workSeen {
+		fmt.Fprintf(w, "  workers: $%.6f", workActual)
+		if workBaselineSeen {
+			fmt.Fprintf(w, " (Sonnet baseline $%.6f)", workBaseline)
+		}
+		fmt.Fprintln(w)
+	}
+	if plannerRan {
+		fmt.Fprintln(w, "planner cost: unknown (planner call is not logged; excluded from actual and baseline)")
+	}
+	if estimated {
+		fmt.Fprintln(w, "note: actual cost unavailable from the session export; estimated from each attempt's tokens at its model pricing")
 	}
 	fmt.Fprintf(w, "Sonnet baseline: $%.6f (%s)\n", baseline, baselineModel)
 	savings := baseline - actual
@@ -220,6 +287,55 @@ func printCostReport(w io.Writer, summary RunSummary, table *pricing.Table, base
 		pct = savings / baseline * 100
 	}
 	fmt.Fprintf(w, "savings: $%.6f (%.1f%%)\n", savings, pct)
+}
+
+func intVal(v *int) int {
+	if v == nil {
+		return 0
+	}
+	return *v
+}
+
+// logLineCount counts complete lines already present in the field log so a
+// later read only sees rows appended by this cc do invocation.
+func logLineCount(path string) int {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	n := strings.Count(string(b), "\n")
+	if len(b) > 0 && b[len(b)-1] != '\n' {
+		n++
+	}
+	return n
+}
+
+// appendedRecords parses field-log rows written after start.
+func appendedRecords(path string, start int) []fieldlog.Record {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	text := strings.TrimRight(string(b), "\n")
+	if text == "" {
+		return nil
+	}
+	lines := strings.Split(text, "\n")
+	if start >= len(lines) {
+		return nil
+	}
+	rows := make([]fieldlog.Record, 0, len(lines)-start)
+	for _, line := range lines[start:] {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var rec fieldlog.Record
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			continue
+		}
+		rows = append(rows, rec)
+	}
+	return rows
 }
 
 // reorderDoArgs lets the task positional appear before flags, which the

@@ -3,12 +3,14 @@ package orchestrate
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/aminmortezaie/contextcompiler/internal/fieldlog"
 	"github.com/aminmortezaie/contextcompiler/internal/initproj"
 )
 
@@ -158,8 +160,125 @@ func TestDoDryRunNoRunner(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "dry-run subtask=t1") {
-		t.Fatalf("stdout=%q", stdout.String())
+	out := stdout.String()
+	if !strings.Contains(out, "dry-run subtask=t1") {
+		t.Fatalf("stdout=%q", out)
+	}
+	if !strings.Contains(out, "estimate (dry-run): single $") {
+		t.Fatalf("dry-run must print labelled estimates: %s", out)
+	}
+	if strings.Contains(out, "session export") {
+		t.Fatalf("dry-run must not print the export note: %s", out)
+	}
+	if strings.Contains(out, "actual:") {
+		t.Fatalf("dry-run must not print a bogus actual total: %s", out)
+	}
+}
+
+func TestPrintCostReportFallbackUsesActualTokensAtModelRate(t *testing.T) {
+	table := testTable(t)
+	tokensIn := 1_000_000
+	est := 5000
+	rows := []fieldlog.Record{{
+		Item: "t1", Model: "opencode-go/deepseek-v4.1-flash",
+		TokensIn: &tokensIn, EstTokens: &est,
+	}}
+
+	var buf bytes.Buffer
+	printCostReport(&buf, &Spec{}, rows, table, fieldlog.DefaultBaselineModel, false, false)
+	out := buf.String()
+	if !strings.Contains(out, "actual: $0.150000 (1000000 in / 0 out tokens)") {
+		t.Fatalf("fallback must price the printed tokens at the model rate: %s", out)
+	}
+	if !strings.Contains(out, "each attempt's tokens") {
+		t.Fatalf("missing fallback note: %s", out)
+	}
+}
+
+func TestPrintCostReportFallbackUsesEstimateOnlyWithoutTokens(t *testing.T) {
+	table := testTable(t)
+	est := 1_000_000
+	rows := []fieldlog.Record{{
+		Item: "t1", Model: "opencode-go/deepseek-v4.1-flash", EstTokens: &est,
+	}}
+
+	var buf bytes.Buffer
+	printCostReport(&buf, &Spec{}, rows, table, fieldlog.DefaultBaselineModel, false, false)
+	out := buf.String()
+	if !strings.Contains(out, "actual: $0.150000 (0 in / 0 out tokens)") {
+		t.Fatalf("estimate-only fallback must price EstTokens: %s", out)
+	}
+}
+
+func TestDoPipelineCostIncludesInitRow(t *testing.T) {
+	clearOpenCodeEnv(t)
+	src, err := filepath.Abs(filepath.Join("..", "initproj", "testdata", "repo1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pricePath, err := filepath.Abs(prices)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := copyFixture(t, src)
+	draft := writeDraft(t, oneSubtaskDraft)
+	log := filepath.Join(t.TempDir(), "log.jsonl")
+
+	// initproj resolves pricing from configs/pricing.json relative to cwd.
+	work := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(work, "configs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(pricePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "configs", "pricing.json"), body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(work)
+
+	cost, in, out := 0.01, 100, 20
+	runner := funcRunner(func(context.Context, TaskRequest) (TaskResult, error) {
+		return TaskResult{Result: "pass", TokensIn: &in, TokensOut: &out, CostUSD: &cost}, nil
+	})
+	var stdout, stderr bytes.Buffer
+	code := commandDo([]string{
+		"fix main", "--repo", repo, "--draft", draft, "--log", log, "--pricing", pricePath,
+	}, &stdout, &stderr, nil, runner)
+	if code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+
+	rows := readLog(t, log)
+	var wantBaseline float64
+	initRows := 0
+	for _, row := range rows {
+		if row["item"] == "cc-init" {
+			initRows++
+		}
+		if base, ok := row["baseline"].(map[string]any); ok {
+			if c, ok := base["est_cost_usd"].(float64); ok {
+				wantBaseline += c
+			}
+		}
+	}
+	if initRows != 1 {
+		t.Fatalf("cc-init rows=%d want 1", initRows)
+	}
+	if wantBaseline <= 0 {
+		t.Fatalf("init baseline was not priced; rows=%v", rows)
+	}
+
+	text := stdout.String()
+	if !strings.Contains(text, "init: $") {
+		t.Fatalf("stdout missing init stage line: %s", text)
+	}
+	if !strings.Contains(text, fmt.Sprintf("actual: $%.6f", cost)) {
+		t.Fatalf("actual must include worker+init: %s", text)
+	}
+	if !strings.Contains(text, fmt.Sprintf("Sonnet baseline: $%.6f", wantBaseline)) {
+		t.Fatalf("baseline must include the init row: want $%.6f\n%s", wantBaseline, text)
 	}
 }
 
