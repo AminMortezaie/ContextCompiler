@@ -105,18 +105,3 @@ func hopDistances(seeds []string, edges []memory.Edge, maxHops int) map[string]i
 	}
 	return dist
 }
-
-// incidentEdges returns edges that touch any of the given IDs.
-func incidentEdges(edges []memory.Edge, ids []string) []memory.Edge {
-	keep := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		keep[id] = true
-	}
-	var out []memory.Edge
-	for _, e := range edges {
-		if keep[e.FromID] || keep[e.ToID] {
-			out = append(out, e)
-		}
-	}
-	return out
-}

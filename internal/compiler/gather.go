@@ -1,6 +1,7 @@
 package compiler
 
 import (
+	"sort"
 	"strings"
 
 	"github.com/aminmortezaie/contextcompiler/internal/embed"
@@ -19,7 +20,7 @@ const minVectorCosine = 0.12
 func gatherCandidates(allowed []state.Entity, contract TaskContract, opts Options) []candidate {
 	byID := make(map[string]candidate, 32)
 
-	add := func(e state.Entity, src string, hops int, lex, vec float64) {
+	add := func(e state.Entity, src string, hops int, vec float64) {
 		if e.ID == "" {
 			return
 		}
@@ -30,16 +31,13 @@ func gatherCandidates(allowed []state.Entity, contract TaskContract, opts Option
 			if hops < c.hops {
 				c.hops = hops
 			}
-			if lex > c.lex {
-				c.lex = lex
-			}
 			if vec > c.vec {
 				c.vec = vec
 			}
 			byID[e.ID] = c
 			return
 		}
-		byID[e.ID] = candidate{e: e, source: src, hops: hops, lex: lex, vec: vec}
+		byID[e.ID] = candidate{e: e, source: src, hops: hops, vec: vec}
 	}
 
 	ents := skipNoise(allowed)
@@ -52,7 +50,7 @@ func gatherCandidates(allowed []state.Entity, contract TaskContract, opts Option
 	for _, e := range ents {
 		lex := lexicalScore(e, contract)
 		if lex > 0 {
-			add(e, SourceLexical, 0, lex, 0)
+			add(e, SourceLexical, 0, 0)
 		}
 	}
 
@@ -95,7 +93,7 @@ func gatherCandidates(allowed []state.Entity, contract TaskContract, opts Option
 				k = len(hits)
 			}
 			for i := 0; i < k; i++ {
-				add(hits[i].e, SourceVector, 0, 0, hits[i].score)
+				add(hits[i].e, SourceVector, 0, hits[i].score)
 			}
 		}
 	}
@@ -113,7 +111,7 @@ func gatherCandidates(allowed []state.Entity, contract TaskContract, opts Option
 		if err == nil {
 			for _, n := range nb.Nodes {
 				if e, ok := entByID[n.Entity.ID]; ok {
-					add(e, SourceGraph, 0, 0, 0)
+					add(e, SourceGraph, 0, 0)
 				}
 			}
 		}
@@ -122,7 +120,7 @@ func gatherCandidates(allowed []state.Entity, contract TaskContract, opts Option
 	if len(byID) == 0 {
 		// Safety: never return an empty set when org-state exists.
 		for _, e := range ents {
-			add(e, SourceLexical, 0, 0, 0)
+			add(e, SourceLexical, 0, 0)
 		}
 	}
 
@@ -130,6 +128,7 @@ func gatherCandidates(allowed []state.Entity, contract TaskContract, opts Option
 	for _, c := range byID {
 		out = append(out, c)
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].e.ID < out[j].e.ID })
 	return out
 }
 
@@ -146,13 +145,14 @@ func skipNoise(entities []state.Entity) []state.Entity {
 
 func lexicalScore(e state.Entity, c TaskContract) float64 {
 	titleLower := strings.ToLower(e.Title)
+	textLower := strings.ToLower(e.Text)
 	idLower := strings.ToLower(e.ID)
 	score := 0.0
 	for _, kw := range c.Keywords {
 		if kw == "" {
 			continue
 		}
-		if strings.Contains(titleLower, kw) || containsFold(e.Text, kw) {
+		if strings.Contains(titleLower, kw) || strings.Contains(textLower, kw) {
 			score += 3
 		}
 	}
@@ -160,7 +160,7 @@ func lexicalScore(e state.Entity, c TaskContract) float64 {
 		if ph == "" {
 			continue
 		}
-		if strings.Contains(titleLower, ph) || containsFold(e.Text, ph) ||
+		if strings.Contains(titleLower, ph) || strings.Contains(textLower, ph) ||
 			strings.Contains(idLower, strings.ReplaceAll(ph, " ", "-")) {
 			score += 4
 		}

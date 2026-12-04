@@ -82,18 +82,15 @@ type Options struct {
 }
 
 type scoredEnt struct {
-	e       state.Entity
-	score   float64
-	reason  string
-	source  string
-	hops    int
-	edgeIDs []string
+	e      state.Entity
+	score  float64
+	reason string
+	source string
 }
 
 type candidate struct {
 	e      state.Entity
 	source string // first stage that produced this ID
 	hops   int
-	lex    float64
 	vec    float64
 }

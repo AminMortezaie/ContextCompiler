@@ -29,7 +29,7 @@ func rankCandidates(cands []candidate, contract TaskContract, edges []memory.Edg
 	if ab.NoRanking {
 		var ranked []scoredEnt
 		for _, c := range cands {
-			ranked = append(ranked, scoredEnt{e: c.e, score: 1.0, reason: "ablation-no-ranking", source: c.source, hops: c.hops})
+			ranked = append(ranked, scoredEnt{e: c.e, score: 1.0, reason: "ablation-no-ranking", source: c.source})
 		}
 		return ranked, map[string]string{}
 	}
@@ -55,12 +55,11 @@ func rankCandidates(cands []candidate, contract TaskContract, edges []memory.Edg
 	type link struct {
 		rel string
 		id  string
-		eid string
 	}
 	adj := make(map[string][]link)
 	for _, e := range edges {
-		adj[e.FromID] = append(adj[e.FromID], link{rel: e.Rel, id: e.ToID, eid: e.ID})
-		adj[e.ToID] = append(adj[e.ToID], link{rel: e.Rel, id: e.FromID, eid: e.ID})
+		adj[e.FromID] = append(adj[e.FromID], link{rel: e.Rel, id: e.ToID})
+		adj[e.ToID] = append(adj[e.ToID], link{rel: e.Rel, id: e.FromID})
 	}
 
 	seed := make(map[string]bool)
@@ -77,7 +76,6 @@ func rankCandidates(cands []candidate, contract TaskContract, edges []memory.Edg
 
 	type draft struct {
 		scoredEnt
-		lex float64
 	}
 	drafts := make([]draft, 0, len(cands))
 	scoreByID := make(map[string]float64, len(cands))
@@ -95,9 +93,10 @@ func rankCandidates(cands []candidate, contract TaskContract, edges []memory.Edg
 		}
 
 		titleLower := strings.ToLower(e.Title)
+		textLower := strings.ToLower(e.Text)
 		kwHits := 0
 		for _, kw := range contract.Keywords {
-			if strings.Contains(titleLower, kw) || containsFold(e.Text, kw) {
+			if strings.Contains(titleLower, kw) || strings.Contains(textLower, kw) {
 				kwHits++
 				score += 3.0
 			}
@@ -107,7 +106,7 @@ func rankCandidates(cands []candidate, contract TaskContract, edges []memory.Edg
 		}
 
 		for _, ph := range contract.ProjectHints {
-			if strings.Contains(titleLower, ph) || containsFold(e.Text, ph) ||
+			if strings.Contains(titleLower, ph) || strings.Contains(textLower, ph) ||
 				strings.Contains(strings.ToLower(e.ID), strings.ReplaceAll(ph, " ", "-")) {
 				score += 4.0
 				reasons = append(reasons, "project-hint")
@@ -129,8 +128,7 @@ func rankCandidates(cands []candidate, contract TaskContract, edges []memory.Edg
 		}
 
 		d := draft{
-			scoredEnt: scoredEnt{e: e, score: score, reason: strings.Join(reasons, ","), source: c.source, hops: hops},
-			lex:       c.lex,
+			scoredEnt: scoredEnt{e: e, score: score, reason: strings.Join(reasons, ","), source: c.source},
 		}
 		drafts = append(drafts, d)
 		scoreByID[e.ID] = score
@@ -138,9 +136,12 @@ func rankCandidates(cands []candidate, contract TaskContract, edges []memory.Edg
 
 	// Second pass: typed-neighbor features. No hardcoded entity IDs.
 	if !ab.NoRefExpansion {
+		baseScore := make(map[string]float64, len(scoreByID))
+		for id, score := range scoreByID {
+			baseScore[id] = score
+		}
 		for i := range drafts {
 			boost := 0.0
-			var eids []string
 			for _, ln := range adj[drafts[i].e.ID] {
 				w := relWeight[ln.rel]
 				if w == 0 {
@@ -148,19 +149,15 @@ func rankCandidates(cands []candidate, contract TaskContract, edges []memory.Edg
 				}
 				if seed[ln.id] {
 					boost += w
-					eids = append(eids, ln.eid)
 					continue
 				}
-				if s, ok := scoreByID[ln.id]; ok && s >= 5 {
+				if s, ok := baseScore[ln.id]; ok && s >= 5 {
 					boost += 0.6 * w
-					eids = append(eids, ln.eid)
 				}
 			}
 			if boost > 0 {
 				drafts[i].score += boost
 				drafts[i].reason += fmt.Sprintf(",graph-boost=%.1f", boost)
-				drafts[i].edgeIDs = eids
-				scoreByID[drafts[i].e.ID] = drafts[i].score
 			}
 		}
 	}

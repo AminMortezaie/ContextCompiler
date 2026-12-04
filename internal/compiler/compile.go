@@ -3,6 +3,7 @@ package compiler
 import (
 	"context"
 	"fmt"
+	"sort"
 
 	"github.com/aminmortezaie/contextcompiler/internal/memory"
 	"github.com/aminmortezaie/contextcompiler/internal/permissions"
@@ -29,6 +30,7 @@ func Compile(entities []state.Entity, contract TaskContract, opts Options) Resul
 
 	gathered := gatherCandidates(allowed, contract, opts)
 	expanded := expandCandidates(gathered, allowed, opts)
+	expanded.edges, expanded.episodes = filterGraphByPermissions(allowed, expanded.edges, expanded.episodes)
 	ranked, below := rankCandidates(expanded.candidates, contract, expanded.edges, expanded.hopOf, opts.Ablation)
 
 	retrieved := make([]string, 0, len(ranked))
@@ -112,36 +114,36 @@ func noiseCount(entities []state.Entity) int {
 	return n
 }
 
-func containsFold(s, substr string) bool {
-	if substr == "" {
-		return true
+func filterGraphByPermissions(allowed []state.Entity, edges []memory.Edge, episodes []memory.Episode) ([]memory.Edge, []memory.Episode) {
+	permitted := make(map[string]bool, len(allowed))
+	for _, e := range allowed {
+		permitted[e.ID] = true
 	}
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if len(s[i:]) >= len(substr) && equalFoldAt(s, i, substr) {
-			return true
-		}
-	}
-	return false
-}
 
-func equalFoldAt(s string, i int, substr string) bool {
-	if i+len(substr) > len(s) {
-		return false
+	deniedEpisodes := make(map[string]bool)
+	keptEdges := make([]memory.Edge, 0, len(edges))
+	for _, e := range edges {
+		if !permitted[e.FromID] || !permitted[e.ToID] {
+			for _, id := range e.EpisodeIDs {
+				deniedEpisodes[id] = true
+			}
+			continue
+		}
+		keptEdges = append(keptEdges, e)
 	}
-	a, b := s[i:i+len(substr)], substr
-	for j := 0; j < len(a); j++ {
-		ca, cb := a[j], b[j]
-		if ca >= 'A' && ca <= 'Z' {
-			ca += 'a' - 'A'
+
+	keptEpisodes := make([]memory.Episode, 0, len(episodes))
+	for _, ep := range episodes {
+		if deniedEpisodes[ep.ID] {
+			continue
 		}
-		if cb >= 'A' && cb <= 'Z' {
-			cb += 'a' - 'A'
+		if ep.Source != "" && !permitted[ep.Source] {
+			continue
 		}
-		if ca != cb {
-			return false
-		}
+		keptEpisodes = append(keptEpisodes, ep)
 	}
-	return true
+	sort.Slice(keptEpisodes, func(i, j int) bool { return keptEpisodes[i].ID < keptEpisodes[j].ID })
+	return keptEdges, keptEpisodes
 }
 
 func buildAudit(selectedIDs []string, below map[string]string, fit []AuditEntry, noiseExcluded int, cands []candidate, allowed []state.Entity) []AuditEntry {
@@ -171,11 +173,16 @@ func buildAudit(selectedIDs []string, below map[string]string, fit []AuditEntry,
 		}
 		out = append(out, a)
 	}
-	for id, reason := range below {
+	belowIDs := make([]string, 0, len(below))
+	for id := range below {
+		belowIDs = append(belowIDs, id)
+	}
+	sort.Strings(belowIDs)
+	for _, id := range belowIDs {
 		if sel[id] {
 			continue
 		}
-		out = append(out, AuditEntry{ID: id, Action: "exclude", Reason: reason, Source: srcByID[id]})
+		out = append(out, AuditEntry{ID: id, Action: "exclude", Reason: below[id], Source: srcByID[id]})
 	}
 	for _, a := range fit {
 		if a.Action == "exclude" {
