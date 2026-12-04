@@ -9,6 +9,7 @@ import (
 	"github.com/aminmortezaie/contextcompiler/internal/fieldlog"
 	"github.com/aminmortezaie/contextcompiler/internal/fieldreport"
 	"github.com/aminmortezaie/contextcompiler/internal/initproj"
+	"github.com/aminmortezaie/contextcompiler/internal/mcp"
 	"github.com/aminmortezaie/contextcompiler/internal/orchestrate"
 )
 
@@ -34,6 +35,8 @@ func run(args []string) int {
 		return orchestrate.CommandPlan(args[1:], os.Stdout, os.Stderr)
 	case "run":
 		return orchestrate.CommandRun(args[1:], os.Stdout, os.Stderr)
+	case "mcp":
+		return mcp.Command(args[1:], os.Stdout, os.Stderr)
 	case "help", "-h", "--help":
 		usage(os.Stdout)
 		return 0
@@ -54,6 +57,7 @@ usage:
   cc report [flags]    aggregate a field log (v1 and v2 rows)
   cc plan [flags]      ask a strong planner for a split; apply the cost rule
   cc run [flags]       execute a plan on the worker ladder
+  cc mcp               serve init, compile, plan, log, report over stdio MCP
 
 Run "cc <command> -h" for flags.
 `)
