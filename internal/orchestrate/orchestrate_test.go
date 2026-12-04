@@ -120,6 +120,17 @@ func (f funcRunner) RunTask(ctx context.Context, req TaskRequest) (TaskResult, e
 	return f(ctx, req)
 }
 
+func (f funcRunner) Integrate(context.Context, TaskRequest) (int, error) { return 0, nil }
+
+type conflictRunner struct {
+	funcRunner
+	conflicts int
+}
+
+func (c conflictRunner) Integrate(context.Context, TaskRequest) (int, error) {
+	return c.conflicts, nil
+}
+
 func readLog(t *testing.T, path string) []map[string]any {
 	t.Helper()
 	b, err := os.ReadFile(path)
@@ -195,6 +206,17 @@ func TestRunPlanLogsEveryAttemptWithFakeRunner(t *testing.T) {
 	}
 	if first["rework_rounds"] != float64(0) || second["rework_rounds"] != float64(1) {
 		t.Fatalf("rework rounds=%v %v", first["rework_rounds"], second["rework_rounds"])
+	}
+	if first["escalated_to"] != DefaultLadder[1] {
+		t.Fatalf("escalated_to=%v want=%v", first["escalated_to"], DefaultLadder[1])
+	}
+	if second["escalated_to"] != nil {
+		t.Fatalf("passed row should not escalate: %v", second["escalated_to"])
+	}
+	for i, row := range rows {
+		if row["conflicts"] != float64(0) {
+			t.Fatalf("row %d conflicts=%v", i, row["conflicts"])
+		}
 	}
 	if second["baseline"] == nil || second["savings_usd"] == nil {
 		t.Fatalf("baseline/savings missing: %v", second)
@@ -334,6 +356,215 @@ func TestCommandPlanWithFakePlanner(t *testing.T) {
 	}
 	if spec.PlannerModel != DefaultPlannerModel {
 		t.Fatalf("planner model=%q", spec.PlannerModel)
+	}
+}
+
+func TestBuildSpecCollapsesWhenSplitCostsMore(t *testing.T) {
+	draft := PlanDraft{
+		Subtasks: []Subtask{
+			{ID: "a", Description: "a", TargetFiles: []string{"a.go"}, EstTokens: 100},
+			{ID: "b", Description: "b", TargetFiles: []string{"b.go"}, EstTokens: 100},
+		},
+		EstSingleTokens: intPtr(150),
+	}
+	spec, err := BuildSpec(draft, SpecOptions{Task: "t", WorkerModel: "opencode-go/deepseek-v4.1-flash", OverheadTokens: 100, Pricing: testTable(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spec.Split || len(spec.Subtasks) != 1 {
+		t.Fatalf("costlier split must collapse: %+v", spec)
+	}
+	if !strings.Contains(spec.SplitReason, "not cheaper") {
+		t.Fatalf("reason=%q", spec.SplitReason)
+	}
+}
+
+func TestDefaultLadderOrder(t *testing.T) {
+	want := []string{
+		"opencode/deepseek-v4.1-flash-free",
+		"zai/glm-4.7-flash",
+		"opencode-go/deepseek-v4.1-flash",
+		"opencode-go/glm-5.3",
+	}
+	if strings.Join(DefaultLadder, ",") != strings.Join(want, ",") {
+		t.Fatalf("ladder=%v want=%v", DefaultLadder, want)
+	}
+	for _, m := range DefaultLadder {
+		if m == KimiModel {
+			t.Fatalf("kimi must not be on the default ladder")
+		}
+	}
+}
+
+func TestRunPlanLogsConflicts(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "runs.jsonl")
+	spec := &Spec{Subtasks: []Subtask{{ID: "a", Description: "d", TargetFiles: []string{"a.go"}, EstTokens: 10}}}
+	wall := 1.0
+	runner := conflictRunner{
+		funcRunner: func(context.Context, TaskRequest) (TaskResult, error) {
+			return TaskResult{Result: "pass", WallTimeS: &wall}, nil
+		},
+		conflicts: 2,
+	}
+	var stdout bytes.Buffer
+	err := RunPlan(context.Background(), spec, RunOptions{
+		LogPath: log, Pricing: testTable(t), BaselineModel: "anthropic/claude-sonnet-5.5",
+		Agent: "tester", Project: "p", TaskType: "logic", Difficulty: "routine",
+		Dir: t.TempDir(), BaseBranch: "main",
+	}, runner, &stdout)
+	if err == nil {
+		t.Fatal("expected integration conflict error")
+	}
+	if !strings.Contains(err.Error(), "branch cc/") || !strings.Contains(err.Error(), "a") {
+		t.Fatalf("error should name subtask and kept branch: %v", err)
+	}
+	rows := readLog(t, log)
+	if len(rows) != 1 {
+		t.Fatalf("rows=%d", len(rows))
+	}
+	if rows[0]["conflicts"] != float64(2) || rows[0]["result"] != "pass" {
+		t.Fatalf("row=%v", rows[0])
+	}
+}
+
+func TestRunPlanExhaustedLadderFailsLoudly(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "runs.jsonl")
+	spec := &Spec{Subtasks: []Subtask{{ID: "a", Description: "d", TargetFiles: []string{"a.go"}, EstTokens: 10}}}
+	runner := funcRunner(func(context.Context, TaskRequest) (TaskResult, error) {
+		return TaskResult{Result: "fail", FailReason: "other"}, nil
+	})
+	var stdout bytes.Buffer
+	err := RunPlan(context.Background(), spec, RunOptions{
+		LogPath: log, Agent: "tester", Project: "p", TaskType: "logic", Difficulty: "routine",
+		Dir: t.TempDir(), BaseBranch: "main",
+	}, runner, &stdout)
+	if err == nil || !strings.Contains(err.Error(), "failed on every model") {
+		t.Fatalf("err=%v", err)
+	}
+	rows := readLog(t, log)
+	if len(rows) != len(DefaultLadder) {
+		t.Fatalf("rows=%d want=%d", len(rows), len(DefaultLadder))
+	}
+}
+
+func writeSpecFile(t *testing.T, spec *Spec) string {
+	t.Helper()
+	b, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "plan.json")
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestCommandRunDryRunMakesNoCalls(t *testing.T) {
+	plan := writeSpecFile(t, &Spec{Subtasks: []Subtask{{ID: "a", Description: "d", TargetFiles: []string{"a.go"}}}})
+	log := filepath.Join(t.TempDir(), "runs.jsonl")
+	runner := funcRunner(func(context.Context, TaskRequest) (TaskResult, error) {
+		t.Fatal("runner must not be called in dry-run")
+		return TaskResult{}, nil
+	})
+	var stdout, stderr bytes.Buffer
+	code := commandRun([]string{"--plan", plan, "--log", log, "--dry-run"}, &stdout, &stderr, runner)
+	if code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "dry-run subtask=a") {
+		t.Fatalf("stdout=%q", stdout.String())
+	}
+	if _, err := os.Stat(log); !os.IsNotExist(err) {
+		t.Fatal("dry-run must not write the log")
+	}
+}
+
+func TestCommandRunLadderFlags(t *testing.T) {
+	plan := writeSpecFile(t, &Spec{Subtasks: []Subtask{{ID: "a", Description: "d", TargetFiles: []string{"a.go"}}}})
+	run := func(extra ...string) string {
+		args := append([]string{"--plan", plan, "--dry-run", "--log", filepath.Join(t.TempDir(), "runs.jsonl")}, extra...)
+		var stdout, stderr bytes.Buffer
+		if code := commandRun(args, &stdout, &stderr, nil); code != 0 {
+			t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+		}
+		return stdout.String()
+	}
+
+	plain := run()
+	if strings.Contains(plain, "kimi") {
+		t.Fatalf("kimi must be opt-in: %q", plain)
+	}
+
+	withKimi := run("--allow-kimi")
+	if !strings.Contains(withKimi, KimiModel) {
+		t.Fatalf("allow-kimi missing: %q", withKimi)
+	}
+	lines := strings.Split(strings.TrimSpace(withKimi), "\n")
+	if !strings.Contains(lines[len(lines)-1], KimiModel) {
+		t.Fatalf("kimi must be last: %q", lines[len(lines)-1])
+	}
+
+	sliced := run("--start-model", "zai/glm-4.7-flash")
+	if !strings.Contains(sliced, "model=zai/glm-4.7-flash") || strings.Contains(sliced, "flash-free") {
+		t.Fatalf("start-model slice wrong: %q", sliced)
+	}
+}
+
+func TestCommandRunInvalidPlanExitsNonZero(t *testing.T) {
+	dir := t.TempDir()
+	cases := map[string]string{
+		"bad json":   `{`,
+		"empty plan": `{"subtasks":[]}`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			plan := filepath.Join(dir, strings.ReplaceAll(name, " ", "-")+".json")
+			if err := os.WriteFile(plan, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			log := filepath.Join(t.TempDir(), "runs.jsonl")
+			var stdout, stderr bytes.Buffer
+			if code := commandRun([]string{"--plan", plan, "--log", log}, &stdout, &stderr, nil); code != 1 {
+				t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+			}
+			if _, err := os.Stat(log); !os.IsNotExist(err) {
+				t.Fatal("invalid plan must not write the log")
+			}
+		})
+	}
+}
+
+func TestCommandRunFakeRunnerWritesLogRows(t *testing.T) {
+	spec := &Spec{Subtasks: []Subtask{
+		{ID: "a", Description: "edit a", TargetFiles: []string{"a.go"}, EstTokens: 100},
+		{ID: "b", Description: "edit b", TargetFiles: []string{"b.go"}, EstTokens: 100},
+	}}
+	plan := writeSpecFile(t, spec)
+	log := filepath.Join(t.TempDir(), "runs.jsonl")
+	wall := 2.0
+	runner := funcRunner(func(context.Context, TaskRequest) (TaskResult, error) {
+		return TaskResult{Result: "pass", WallTimeS: &wall}, nil
+	})
+	var stdout, stderr bytes.Buffer
+	code := commandRun([]string{
+		"--plan", plan, "--log", log, "--pricing", prices,
+		"--base-branch", "main", "--dir", t.TempDir(),
+	}, &stdout, &stderr, runner)
+	if code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	rows := readLog(t, log)
+	if len(rows) != 2 {
+		t.Fatalf("rows=%d", len(rows))
+	}
+	for _, row := range rows {
+		if row["est_tokens"] != float64(100) || row["n_agents"] != float64(2) {
+			t.Fatalf("new fields=%v", row)
+		}
+		if row["conflicts"] != float64(0) || row["rework_rounds"] != float64(0) {
+			t.Fatalf("conflicts/rework=%v", row)
+		}
 	}
 }
 
