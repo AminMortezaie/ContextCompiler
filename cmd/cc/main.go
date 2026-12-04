@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/aminmortezaie/contextcompiler/internal/compilecmd"
 	"github.com/aminmortezaie/contextcompiler/internal/fieldlog"
 	"github.com/aminmortezaie/contextcompiler/internal/fieldreport"
 	"github.com/aminmortezaie/contextcompiler/internal/initproj"
@@ -23,6 +24,8 @@ func run(args []string) int {
 	switch args[0] {
 	case "init":
 		return initproj.Command(args[1:], os.Stdout, os.Stderr)
+	case "compile":
+		return compilecmd.Command(args[1:], os.Stdout, os.Stderr)
 	case "log":
 		return fieldlog.Command(args[1:], os.Stdout, os.Stderr)
 	case "report":
@@ -46,6 +49,7 @@ func usage(w *os.File) {
 
 usage:
   cc init [flags]     scan a repo into compact project context
+  cc compile [flags]   compile .cc/context.json for a task
   cc log [flags]       append one validated v2 field-log row
   cc report [flags]    aggregate a field log (v1 and v2 rows)
   cc plan [flags]      ask a strong planner for a split; apply the cost rule

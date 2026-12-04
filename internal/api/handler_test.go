@@ -2,15 +2,18 @@ package api_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/aminmortezaie/contextcompiler/internal/api"
 	"github.com/aminmortezaie/contextcompiler/internal/compiler"
 	"github.com/aminmortezaie/contextcompiler/internal/fixture"
+	"github.com/aminmortezaie/contextcompiler/internal/initproj"
 	"github.com/aminmortezaie/contextcompiler/internal/memory"
 	"github.com/aminmortezaie/contextcompiler/internal/permissions"
 )
@@ -107,5 +110,45 @@ func TestCompileInlineEntitiesDenyKind(t *testing.T) {
 	}
 	if !foundPerm {
 		t.Fatal("expected permissions exclusion in audit")
+	}
+}
+
+func TestCompileContextPath(t *testing.T) {
+	t.Setenv("OPENCODE_BASE_URL", "")
+	t.Setenv("OPENCODE_API_KEY", "")
+	t.Setenv("OPENCODE_API_KEY_3", "")
+
+	out := t.TempDir()
+	repo := filepath.Join("..", "initproj", "testdata", "repo1")
+	if err := initproj.Run(context.Background(), repo, initproj.Options{
+		Out: out,
+		Log: filepath.Join(out, "fieldlog.jsonl"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := api.NewServer(memory.NewInMemory())
+	body := api.CompileRequest{
+		TaskContract: compiler.TaskContract{Question: "main package imports"},
+		State:        api.StateRef{ContextPath: filepath.Join(out, "context.json")},
+		Budget:       api.BudgetConfig{TokenBudget: 1500},
+	}
+	raw, _ := json.Marshal(body)
+	req := httptest.NewRequest(http.MethodPost, "/v1/compile", bytes.NewReader(raw))
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp compiler.Result
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Context == "" {
+		t.Fatal("empty compiled context")
+	}
+	if resp.Budget.TokensUsed <= 0 || resp.Budget.TokensUsed > 1500+50 {
+		t.Fatalf("tokens_used=%d budget=1500", resp.Budget.TokensUsed)
 	}
 }
