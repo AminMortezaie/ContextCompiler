@@ -1,0 +1,347 @@
+package initproj
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/aminmortezaie/contextcompiler/internal/fieldlog"
+)
+
+type stubSummarizer struct {
+	name  string
+	calls int
+	err   error
+}
+
+func (s *stubSummarizer) Name() string { return s.name }
+
+func (s *stubSummarizer) Summarize(_ context.Context, dir, _ string) (string, error) {
+	s.calls++
+	if s.err != nil {
+		return "", s.err
+	}
+	if dir == "" {
+		dir = "."
+	}
+	return "summary of " + dir, nil
+}
+
+func copyTree(t *testing.T, src string) string {
+	t.Helper()
+	dst := filepath.Join(t.TempDir(), "repo")
+	if err := filepath.Walk(src, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if info.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, data, info.Mode())
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return dst
+}
+
+func sourceModuleCount(t *testing.T, root string) int {
+	t.Helper()
+	scan, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, m := range scan.Modules {
+		if moduleHasSource(m) {
+			n++
+		}
+	}
+	return n
+}
+
+func TestRunIncrementalCache(t *testing.T) {
+	root := copyTree(t, filepath.Join("testdata", "repo1"))
+	want := sourceModuleCount(t, root)
+	if want == 0 {
+		t.Fatal("fixture has no source modules")
+	}
+	out := filepath.Join(t.TempDir(), "out")
+	logPath := filepath.Join(t.TempDir(), "log.jsonl")
+	stub := &stubSummarizer{name: "stub"}
+	opts := Options{Out: out, Log: logPath, summarizer: stub}
+
+	if err := Run(context.Background(), root, opts); err != nil {
+		t.Fatal(err)
+	}
+	if stub.calls != want {
+		t.Fatalf("first run calls = %d, want %d", stub.calls, want)
+	}
+
+	scan, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(out, "context.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload contextJSON
+	if err := json.Unmarshal(data, &payload); err != nil {
+		t.Fatal(err)
+	}
+	textByID := make(map[string]string, len(payload.Entities))
+	for _, e := range payload.Entities {
+		textByID[e.ID] = e.Text
+	}
+	summaries := make(map[string]string, len(payload.Modules))
+	for _, m := range payload.Modules {
+		summaries[m.Dir] = m.Summary
+		if moduleHasSourceByDir(scan, m.Dir) {
+			if m.Summary == "" {
+				t.Fatalf("module %q summary empty", m.Dir)
+			}
+			if textByID[moduleEntityID(m.Dir)] == "" {
+				t.Fatalf("module %q entity text empty", m.Dir)
+			}
+		}
+	}
+
+	cacheData, err := os.ReadFile(filepath.Join(out, "cache.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cache summaryCache
+	if err := json.Unmarshal(cacheData, &cache); err != nil {
+		t.Fatal(err)
+	}
+	if len(cache) != want {
+		t.Fatalf("cache entries = %d, want %d", len(cache), want)
+	}
+
+	before := stub.calls
+	if err := Run(context.Background(), root, opts); err != nil {
+		t.Fatal(err)
+	}
+	if stub.calls != before {
+		t.Fatalf("rerun made %d new calls, want 0", stub.calls-before)
+	}
+
+	var sourcePath string
+	for _, m := range scan.Modules {
+		if !moduleHasSource(m) {
+			continue
+		}
+		for _, f := range m.Files {
+			if f.Lang == "go" || f.Lang == "python" {
+				sourcePath = filepath.Join(root, filepath.FromSlash(f.Path))
+				break
+			}
+		}
+		if sourcePath != "" {
+			break
+		}
+	}
+	if sourcePath == "" {
+		t.Fatal("no source file found")
+	}
+	body, err := os.ReadFile(sourcePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sourcePath, append(body, []byte("\n// touched\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	before = stub.calls
+	if err := Run(context.Background(), root, opts); err != nil {
+		t.Fatal(err)
+	}
+	if stub.calls-before != 1 {
+		t.Fatalf("one changed file made %d new calls, want 1", stub.calls-before)
+	}
+
+	before = stub.calls
+	forceOpts := opts
+	forceOpts.Force = true
+	if err := Run(context.Background(), root, forceOpts); err != nil {
+		t.Fatal(err)
+	}
+	if stub.calls-before != want {
+		t.Fatalf("force made %d new calls, want %d", stub.calls-before, want)
+	}
+}
+
+func TestRunDefaultOutSkipsSelf(t *testing.T) {
+	root := copyTree(t, filepath.Join("testdata", "repo1"))
+	opts := Options{Log: filepath.Join(t.TempDir(), "log.jsonl"), NoSummarize: true}
+	for i := 0; i < 2; i++ {
+		if err := Run(context.Background(), root, opts); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	out := filepath.Join(root, ".cc")
+	data, err := os.ReadFile(filepath.Join(out, "context.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload contextJSON
+	if err := json.Unmarshal(data, &payload); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range payload.Files {
+		if strings.HasPrefix(f.Path, ".cc/") {
+			t.Fatalf("second run ingested own output: %q", f.Path)
+		}
+	}
+	gi, err := os.ReadFile(filepath.Join(out, ".gitignore"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gi) != "*\n" {
+		t.Fatalf(".gitignore = %q, want %q", string(gi), "*\n")
+	}
+}
+
+func moduleHasSourceByDir(scan *ScanResult, dir string) bool {
+	for _, m := range scan.Modules {
+		if m.Dir == dir {
+			return moduleHasSource(m)
+		}
+	}
+	return false
+}
+
+func TestRunFieldlogRow(t *testing.T) {
+	root := filepath.Join("testdata", "repo1")
+	logPath := filepath.Join(t.TempDir(), "log.jsonl")
+	stub := &stubSummarizer{name: "stub"}
+	opts := Options{Out: t.TempDir(), Log: logPath, summarizer: stub}
+	if err := Run(context.Background(), root, opts); err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("log lines = %d, want 1: %q", len(lines), string(data))
+	}
+	var rec fieldlog.Record
+	if err := json.Unmarshal([]byte(lines[0]), &rec); err != nil {
+		t.Fatal(err)
+	}
+	if errs := fieldlog.Validate(&rec); len(errs) > 0 {
+		t.Fatalf("fieldlog invalid: %v", errs)
+	}
+	if rec.Item != "cc-init" {
+		t.Fatalf("item = %q", rec.Item)
+	}
+	if rec.Result != "pass" {
+		t.Fatalf("result = %q", rec.Result)
+	}
+}
+
+func TestRunFailureLogsFailRow(t *testing.T) {
+	root := filepath.Join("testdata", "repo1")
+	logPath := filepath.Join(t.TempDir(), "log.jsonl")
+	stub := &stubSummarizer{name: "stub", err: errors.New("boom")}
+	opts := Options{Out: t.TempDir(), Log: logPath, summarizer: stub}
+	if err := Run(context.Background(), root, opts); err == nil {
+		t.Fatal("Run succeeded, want error")
+	}
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec fieldlog.Record
+	if err := json.Unmarshal([]byte(strings.TrimSpace(string(data))), &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Result != "fail" {
+		t.Fatalf("result = %q, want fail", rec.Result)
+	}
+	if errs := fieldlog.Validate(&rec); len(errs) > 0 {
+		t.Fatalf("fail row invalid: %v", errs)
+	}
+}
+
+func TestRunNoSummarize(t *testing.T) {
+	root := filepath.Join("testdata", "repo1")
+	stub := &stubSummarizer{name: "stub"}
+	opts := Options{
+		Out:         t.TempDir(),
+		Log:         filepath.Join(t.TempDir(), "log.jsonl"),
+		NoSummarize: true,
+		summarizer:  stub,
+	}
+	if err := Run(context.Background(), root, opts); err != nil {
+		t.Fatal(err)
+	}
+	if stub.calls != 0 {
+		t.Fatalf("calls = %d, want 0", stub.calls)
+	}
+	if _, err := os.ReadFile(filepath.Join(opts.Out, "context.json")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCommand(t *testing.T) {
+	t.Setenv("OPENCODE_API_KEY", "")
+	t.Setenv("OPENCODE_API_KEY_3", "")
+	t.Setenv("OPENCODE_BASE_URL", "")
+	root := filepath.Join("testdata", "repo1")
+
+	t.Run("missing path", func(t *testing.T) {
+		var out, errOut bytes.Buffer
+		if got := Command([]string{"--no-summarize"}, &out, &errOut); got != 2 {
+			t.Fatalf("exit = %d, want 2", got)
+		}
+	})
+
+	t.Run("unknown flag", func(t *testing.T) {
+		var out, errOut bytes.Buffer
+		if got := Command([]string{"--bogus", root}, &out, &errOut); got != 2 {
+			t.Fatalf("exit = %d, want 2", got)
+		}
+	})
+
+	t.Run("help", func(t *testing.T) {
+		var out, errOut bytes.Buffer
+		if got := Command([]string{"-h"}, &out, &errOut); got != 0 {
+			t.Fatalf("exit = %d, want 0", got)
+		}
+	})
+
+	t.Run("success", func(t *testing.T) {
+		var out, errOut bytes.Buffer
+		code := Command([]string{
+			root,
+			"--no-summarize",
+			"--out", t.TempDir(),
+			"--log", filepath.Join(t.TempDir(), "log.jsonl"),
+		}, &out, &errOut)
+		if code != 0 {
+			t.Fatalf("exit = %d, want 0; stderr=%s", code, errOut.String())
+		}
+		if !strings.Contains(out.String(), "cc init:") {
+			t.Fatalf("stdout = %q", out.String())
+		}
+	})
+}

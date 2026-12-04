@@ -7,6 +7,7 @@ import (
 
 	"github.com/aminmortezaie/contextcompiler/internal/fieldlog"
 	"github.com/aminmortezaie/contextcompiler/internal/fieldreport"
+	"github.com/aminmortezaie/contextcompiler/internal/initproj"
 	"github.com/aminmortezaie/contextcompiler/internal/orchestrate"
 )
 
@@ -20,6 +21,8 @@ func run(args []string) int {
 		return 2
 	}
 	switch args[0] {
+	case "init":
+		return initproj.Command(args[1:], os.Stdout, os.Stderr)
 	case "log":
 		return fieldlog.Command(args[1:], os.Stdout, os.Stderr)
 	case "report":
@@ -42,6 +45,7 @@ func usage(w *os.File) {
 	fmt.Fprint(w, `cc — ContextCompiler v1 orchestrator
 
 usage:
+  cc init [flags]     scan a repo into compact project context
   cc log [flags]       append one validated v2 field-log row
   cc report [flags]    aggregate a field log (v1 and v2 rows)
   cc plan [flags]      ask a strong planner for a split; apply the cost rule
