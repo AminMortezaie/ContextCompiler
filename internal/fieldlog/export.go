@@ -34,6 +34,7 @@ type ExportOptions struct {
 	Session    string
 	Title      string
 	ExportJSON string
+	Bin        string
 }
 
 func LoadExportFile(path string) (map[string]any, error) {
@@ -49,7 +50,7 @@ func LoadExportFile(path string) (map[string]any, error) {
 }
 
 func runOpenCode(opts ExportOptions, args ...string) ([]byte, error) {
-	cmd := exec.Command(ResolveOpenCodeBin(""), args...)
+	cmd := exec.Command(ResolveOpenCodeBin(opts.Bin), args...)
 	if opts.Dir != "" {
 		cmd.Dir = opts.Dir
 	}
@@ -68,7 +69,7 @@ func runExport(opts ExportOptions, args ...string) ([]byte, error) {
 	path := f.Name()
 	defer os.Remove(path)
 
-	cmd := exec.Command(ResolveOpenCodeBin(""), args...)
+	cmd := exec.Command(ResolveOpenCodeBin(opts.Bin), args...)
 	if opts.Dir != "" {
 		cmd.Dir = opts.Dir
 	}

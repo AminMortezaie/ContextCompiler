@@ -58,15 +58,25 @@ go run ./cmd/cc plan --task "..." --draft /tmp/draft.json --out /tmp/plan.json
 `cc run` reads a plan JSON and executes each subtask on this ladder:
 
 1. `opencode/deepseek-v4.1-flash-free`
-2. `opencode-go/deepseek-v4.1-flash`
-3. `opencode-go/glm-5.3`
-4. `opencode-go/kimi-k3.1-pro` only with `--allow-kimi`
+2. `zai/glm-4.7-flash`
+3. `opencode-go/deepseek-v4.1-flash`
+4. `opencode-go/glm-5.3`
+5. `opencode-go/kimi-k3.1-pro` only with `--allow-kimi`
 
 The runner falls back on failure, creates one branch per subtask
-(`cc/<run-id>/<subtask>`), and never pushes. Every attempt is appended to the
-field log through the same append/validate/baseline code as `cc log`. Execution
-is behind a `Runner` interface; tests use a fake runner and never call OpenCode
-or git.
+(`cc/<run-id>/<subtask>`), and never pushes. A worker attempt passes only when
+`opencode run` exits 0 and the branch has changes; a clean exit with no changes
+is logged as `no_diff` and escalates. Every attempt is appended to the field log
+through the same append/validate/baseline code as `cc log`, including
+`escalated_to` on failed rungs. After a pass the subtask branch is merged back
+into the base branch; a merge conflict is counted in `conflicts`, the merge is
+aborted, and the branch is kept. OpenCode output is captured through a temp file
+because its piped stdout truncates around 128KiB. Token and cost actuals are
+filled from the just-finished session through the free `session`/`export` path,
+with unknown values left `null`. Execution is behind a `Runner` interface;
+`RunPlan` tests use a fake runner and the real `OpenCodeRunner` is tested with a
+fake binary against throwaway local git repos. No network, remote, or live model
+is used.
 
 ```bash
 go run ./cmd/cc run --plan /tmp/plan.json --dry-run
@@ -140,8 +150,9 @@ If a price cannot be confirmed, set `verified: false` and explain it in
 
 - This is a skeleton: the planner prompt, worker prompt, and ladder are v1
   choices, not a finished orchestration engine.
-- `cc run` classifies a worker attempt by exit status; token and cost
-  extraction from live worker sessions is not wired into the default runner yet.
+- `cc run` classifies a worker attempt by exit status and branch changes, then
+  fills token/cost actuals from the matching OpenCode session export. If that
+  free lookup fails, the actuals stay `null`.
 - The split rule uses token estimates and input-token pricing, so it is a
   directional cost comparison, not an invoice.
 - Field-log v1 has no `null`; its `0` token/cost values are treated as unknown.

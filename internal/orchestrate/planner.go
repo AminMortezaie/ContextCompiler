@@ -4,11 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
-	"os/exec"
 	"strings"
-
-	"github.com/aminmortezaie/contextcompiler/internal/fieldlog"
 )
 
 // PlanFunc is the model-calling seam for planning. Tests inject a fake.
@@ -38,12 +34,7 @@ func PlannerPrompt(task, contextText string) string {
 }
 
 func (p *OpenCodePlanner) Plan(ctx context.Context, task, contextText string) (PlanDraft, error) {
-	cmd := exec.CommandContext(ctx, fieldlog.ResolveOpenCodeBin(p.Bin), "run", "--model", p.Model, PlannerPrompt(task, contextText))
-	if p.Dir != "" {
-		cmd.Dir = p.Dir
-	}
-	cmd.Env = os.Environ()
-	out, err := cmd.Output()
+	out, err := captureOpenCode(ctx, p.Bin, p.Dir, "run", "--model", p.Model, PlannerPrompt(task, contextText))
 	if err != nil {
 		return PlanDraft{}, fmt.Errorf("planner: %w", err)
 	}
