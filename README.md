@@ -50,7 +50,8 @@ make bench-multitask   # Phase 3 mock suite; Postgres warning + in-memory fallba
 
 The `cc` CLI is the agent-facing path: scan a repo into a compact context graph, compile a
 task-specific slice, then plan and run subtasks with a cost report. No API key is needed for
-`init` or `compile`; `plan`/`do` call models unless you use `-dry-run` / `-draft`.
+`init` or `compile`; `plan`/`do` call models unless you use `-dry-run` (and `-dry-run -draft FILE` is
+fully offline; `-draft` alone still runs the worker ladder).
 
 ```bash
 go build -o cc ./cmd/cc        # or: go run ./cmd/cc ...
@@ -77,8 +78,9 @@ go build -o cc ./cmd/cc        # or: go run ./cmd/cc ...
    ./cc do "Fix the parser and its tests" --repo /path/to/repo
    ```
 
-   Add `-dry-run` to print planned attempts without running anything, and `-draft plan.json`
-   to use a saved planner draft instead of calling a model — both work offline.
+   `-dry-run` prints the planner prompt (add `-draft` to preview planned attempts/estimate);
+   `-dry-run -draft FILE` is fully offline. `-draft` alone skips only the planner call — the
+   worker ladder still runs.
 
 4. **Expose it over MCP.** Any MCP client can launch `cc mcp` (stdio, newline-delimited
    JSON-RPC 2.0). Example client config:
