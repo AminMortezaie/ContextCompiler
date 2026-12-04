@@ -103,7 +103,9 @@ No baseline model is called.
 
 - If both `tokens_in` and `tokens_out` are known, they are priced separately;
   `tokens_cached` is priced at the model's cached-input rate when that rate is
-  published.
+  published. When filling from an OpenCode export, `tokens_out` is
+  `info.tokens.output` plus `info.tokens.reasoning` (reasoning is reported
+  separately; missing/null reasoning counts as 0).
 - If only `est_tokens` is known, the estimate is treated as input tokens. This
   is conservative: it avoids inflating the counterfactual output bill.
 - If neither is known, `baseline.est_cost_usd` stays `null`.
@@ -123,9 +125,11 @@ unknown, the time estimate stays `null`.
 `configs/pricing.json` is checked in and as-of **2026-12-04**. Each row carries
 `source`, `as_of`, and `verified`.
 
-- OpenCode Zen rows: `opencode/deepseek-v4.1-flash-free` (free),
-  `opencode-go/deepseek-v4.1-flash` and `opencode-go/glm-5.3` (currently
-  displayed 60%-off prices), and `opencode-go/kimi-k3.1-pro`.
+- OpenCode paid rows: `opencode-go/deepseek-v4.1-flash` and
+  `opencode-go/glm-5.3` use the **billed list rates**, not the 60%-off display
+  prices the Zen page may show; session `info.cost` matches the list rates.
+  `opencode/deepseek-v4.1-flash-free` is free and
+  `opencode-go/kimi-k3.1-pro` has no discount shown.
 - Claude baseline rows: current `anthropic/claude-sonnet-5.5` and
   `anthropic/claude-opus-5.5` list prices.
 

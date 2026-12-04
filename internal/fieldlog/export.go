@@ -156,7 +156,9 @@ func LoadExport(opts ExportOptions) map[string]any {
 }
 
 // FillFromExport fills only unknown token/cost/time fields from an OpenCode
-// session export. Explicit values always win.
+// session export. Explicit values always win. tokens_out is filled from
+// info.tokens.output plus info.tokens.reasoning (reasoning is reported
+// separately); missing/null reasoning counts as 0.
 func FillFromExport(rec *Record, exp map[string]any) {
 	if rec == nil || exp == nil {
 		return
@@ -169,7 +171,13 @@ func FillFromExport(rec *Record, exp map[string]any) {
 		rec.TokensIn = intPtr(tokens["input"])
 	}
 	if rec.TokensOut == nil {
-		rec.TokensOut = intPtr(tokens["output"])
+		if out, ok := NumberOK(tokens["output"]); ok {
+			// OpenCode reports reasoning separately; count it as output.
+			// Missing/null reasoning contributes 0.
+			reason, _ := NumberOK(tokens["reasoning"])
+			v := int(out + reason)
+			rec.TokensOut = &v
+		}
 	}
 	if rec.TokensCached == nil {
 		rec.TokensCached = intPtr(cache["read"])

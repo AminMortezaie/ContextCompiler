@@ -223,6 +223,22 @@ func TestFixtureAndTier(t *testing.T) {
 	}
 }
 
+func TestFixtureCountsReasoningAsOutput(t *testing.T) {
+	exp, err := LoadExportFile(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := exp["info"].(map[string]any)
+	tokens := info["tokens"].(map[string]any)
+	tokens["output"] = float64(321)
+	tokens["reasoning"] = float64(50)
+	rec := NewRecord()
+	FillFromExport(rec, exp)
+	if rec.TokensOut == nil || *rec.TokensOut != 371 {
+		t.Fatalf("tokens_out=%v, want 371 (output 321 + reasoning 50)", rec.TokensOut)
+	}
+}
+
 func removeFlag(args []string, name string) []string {
 	out := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
