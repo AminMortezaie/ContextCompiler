@@ -167,10 +167,18 @@ func Command(args []string, stdout, stderr io.Writer) int {
 	}
 
 	FillDefaults(rec)
-	FillFromExport(rec, LoadExport(ExportOptions{
+	exp, exportErr := LoadExport(ExportOptions{
 		Dir: *dir, Session: *session, Title: *title,
 		ExportJSON: *exportJSON,
-	}))
+	})
+	if *exportJSON != "" && exportErr != nil {
+		fmt.Fprintf(stderr, "cc log: %v\n", exportErr)
+		return 1
+	}
+	if exportErr != nil {
+		fmt.Fprintf(stderr, "cc log: warning: %v\n", exportErr)
+	}
+	FillFromExport(rec, exp)
 
 	var table *pricing.Table
 	if t, err := pricing.Load(*pricingPath); err == nil {

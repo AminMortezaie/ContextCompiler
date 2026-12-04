@@ -1,7 +1,9 @@
 package fieldlog
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -41,7 +43,7 @@ func LoadExportFile(path string) (map[string]any, error) {
 	}
 	var v map[string]any
 	if err := json.Unmarshal(b, &v); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: invalid JSON (%d bytes): %w", path, len(b), err)
 	}
 	return v, nil
 }
@@ -53,6 +55,43 @@ func runOpenCode(opts ExportOptions, args ...string) ([]byte, error) {
 	}
 	cmd.Env = os.Environ()
 	return cmd.Output()
+}
+
+// runExport captures `opencode export` through a regular file. The real CLI
+// does not reliably drain stdout when it is a pipe, so a temp file is used
+// instead. Stderr is captured separately and never mixed into the JSON.
+func runExport(opts ExportOptions, args ...string) ([]byte, error) {
+	f, err := os.CreateTemp("", "cc-opencode-export-*.json")
+	if err != nil {
+		return nil, err
+	}
+	path := f.Name()
+	defer os.Remove(path)
+
+	cmd := exec.Command(ResolveOpenCodeBin(""), args...)
+	if opts.Dir != "" {
+		cmd.Dir = opts.Dir
+	}
+	cmd.Env = os.Environ()
+	var stderr bytes.Buffer
+	cmd.Stdout = f
+	cmd.Stderr = &stderr
+
+	runErr := cmd.Run()
+	if err := f.Close(); err != nil && runErr == nil {
+		runErr = err
+	}
+	out, readErr := os.ReadFile(path)
+	if readErr != nil {
+		return nil, readErr
+	}
+	if runErr != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return out, fmt.Errorf("%v: %s", runErr, msg)
+		}
+		return out, runErr
+	}
+	return out, nil
 }
 
 func listSessions(opts ExportOptions, n int) []map[string]any {
@@ -124,33 +163,43 @@ func findSessionFile(sid string) map[string]any {
 	return found
 }
 
-func exportSession(opts ExportOptions, sid string) map[string]any {
-	out, err := runOpenCode(opts, "export", sid)
-	if err == nil && len(strings.TrimSpace(string(out))) > 0 {
-		var v map[string]any
-		if json.Unmarshal(out, &v) == nil {
-			return v
+func exportSession(opts ExportOptions, sid string) (map[string]any, error) {
+	out, err := runExport(opts, "export", sid)
+	if err != nil {
+		if v := findSessionFile(sid); v != nil {
+			return v, fmt.Errorf("opencode export failed (%v); used local session file", err)
 		}
+		return nil, fmt.Errorf("opencode export failed: %w", err)
 	}
-	return findSessionFile(sid)
+	if len(bytes.TrimSpace(out)) == 0 {
+		if v := findSessionFile(sid); v != nil {
+			return v, fmt.Errorf("opencode export returned empty output (0 bytes); used local session file")
+		}
+		return nil, fmt.Errorf("opencode export returned empty output (0 bytes)")
+	}
+	var v map[string]any
+	if err := json.Unmarshal(out, &v); err != nil {
+		if fv := findSessionFile(sid); fv != nil {
+			return fv, fmt.Errorf("opencode export invalid JSON (%d bytes): %v; used local session file", len(out), err)
+		}
+		return nil, fmt.Errorf("opencode export invalid JSON (%d bytes): %v", len(out), err)
+	}
+	return v, nil
 }
 
 // LoadExport returns an already-saved export, or resolves --session/--title.
-// It makes no paid run calls.
-func LoadExport(opts ExportOptions) map[string]any {
+// It makes no paid run calls. A non-nil error with a non-nil export means the
+// export was unusable but a local session file fallback was found.
+func LoadExport(opts ExportOptions) (map[string]any, error) {
 	if opts.ExportJSON != "" {
-		v, err := LoadExportFile(opts.ExportJSON)
-		if err != nil {
-			return nil
-		}
-		return v
+		return LoadExportFile(opts.ExportJSON)
 	}
 	if opts.Session == "" && opts.Title == "" {
-		return nil
+		return nil, nil
 	}
 	sid := resolveSessionID(opts)
 	if sid == "" {
-		return nil
+		return nil, fmt.Errorf("could not resolve session id")
 	}
 	return exportSession(opts, sid)
 }
