@@ -204,3 +204,174 @@ func TestErrorsAndNotifications(t *testing.T) {
 		t.Fatalf("notification produced output: %q", out.String())
 	}
 }
+
+func responseMap(t *testing.T, resp any) map[string]any {
+	t.Helper()
+	b, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func TestPing(t *testing.T) {
+	m := responseMap(t, NewServer().HandleLine([]byte(`{"jsonrpc":"2.0","id":1,"method":"ping"}`)))
+	result, ok := m["result"].(map[string]any)
+	if !ok {
+		t.Fatalf("ping result missing: %v", m)
+	}
+	if len(result) != 0 {
+		t.Fatalf("ping result=%v, want empty object", result)
+	}
+}
+
+func TestProtocolVersionNegotiation(t *testing.T) {
+	s := NewServer()
+	for _, tc := range []struct{ requested, want string }{
+		{"2024-11-05", "2024-11-05"},
+		{"2025-03-26", "2025-03-26"},
+		{"2025-06-18", "2025-06-18"},
+		{"1999-01-01", "2025-06-18"},
+	} {
+		line := []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"` + tc.requested + `"}}`)
+		m := responseMap(t, s.HandleLine(line))
+		result := m["result"].(map[string]any)
+		if got := result["protocolVersion"]; got != tc.want {
+			t.Fatalf("requested %s got %v, want %s", tc.requested, got, tc.want)
+		}
+	}
+}
+
+func TestToolErrorReturnsResult(t *testing.T) {
+	line := []byte(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"cc_init","arguments":{}}}`)
+	m := responseMap(t, NewServer().HandleLine(line))
+	if _, ok := m["error"]; ok {
+		t.Fatalf("tool failure returned JSON-RPC error: %v", m)
+	}
+	result, ok := m["result"].(map[string]any)
+	if !ok {
+		t.Fatalf("tool failure result missing: %v", m)
+	}
+	if result["isError"] != true {
+		t.Fatalf("isError=%v, want true", result["isError"])
+	}
+	content := result["content"].([]any)
+	text := content[0].(map[string]any)["text"].(string)
+	if !strings.Contains(text, "repo is required") {
+		t.Fatalf("tool error text=%q", text)
+	}
+}
+
+func TestInvalidRequestKeepsID(t *testing.T) {
+	s := NewServer()
+	m := responseMap(t, s.HandleLine([]byte(`{"jsonrpc":"2.0","id":42,"method":5}`)))
+	e, ok := m["error"].(map[string]any)
+	if !ok || int(e["code"].(float64)) != -32600 {
+		t.Fatalf("wrong-typed method response=%v, want -32600", m)
+	}
+	if id, ok := m["id"].(float64); !ok || int(id) != 42 {
+		t.Fatalf("id=%v, want 42", m["id"])
+	}
+
+	m = responseMap(t, s.HandleLine([]byte(`{"jsonrpc":"1.0","id":"x","method":"ping"}`)))
+	e, ok = m["error"].(map[string]any)
+	if !ok || int(e["code"].(float64)) != -32600 {
+		t.Fatalf("bad jsonrpc response=%v, want -32600", m)
+	}
+	if m["id"] != "x" {
+		t.Fatalf("id=%v, want x", m["id"])
+	}
+}
+
+func TestLogUnderscoreKeys(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "fieldlog.jsonl")
+	req := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      8,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "cc_log",
+			"arguments": map[string]any{
+				"log":               logPath,
+				"agent":             "tester",
+				"project":           "proj",
+				"item":              "item-1",
+				"task_type":         "bugfix",
+				"difficulty_est":    "routine",
+				"model":             "test/model",
+				"tier":              "mid",
+				"result":            "pass",
+				"context_strategy":  "none",
+				"accepted_by_agent": true,
+			},
+		},
+	}
+	line, _ := json.Marshal(req)
+	m := responseMap(t, NewServer().HandleLine(line))
+	result, ok := m["result"].(map[string]any)
+	if !ok {
+		t.Fatalf("cc_log failed: %v", m)
+	}
+	if result["isError"] == true {
+		t.Fatalf("cc_log isError: %v", result["content"])
+	}
+	text := resultText(t, m)
+	if !strings.Contains(text, "logged run_id=") {
+		t.Fatalf("cc_log output=%q", text)
+	}
+	if _, err := os.Stat(logPath); err != nil {
+		t.Fatalf("log not written: %v", err)
+	}
+}
+
+func TestCompileCompactAndAudit(t *testing.T) {
+	ctxPath := setupContext(t)
+	call := func(audit bool) (map[string]any, string) {
+		args := map[string]any{
+			"context": ctxPath,
+			"task":    "fix cc log export truncation",
+			"budget":  2000,
+		}
+		if audit {
+			args["audit"] = true
+		}
+		req := map[string]any{
+			"jsonrpc": "2.0",
+			"id":      9,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": "cc_compile", "arguments": args},
+		}
+		line, _ := json.Marshal(req)
+		text := resultText(t, NewServer().HandleLine(line))
+		var out map[string]any
+		if err := json.Unmarshal([]byte(text), &out); err != nil {
+			t.Fatalf("compile output is not JSON: %v\n%s", err, text)
+		}
+		return out, text
+	}
+
+	compact, compactText := call(false)
+	for _, key := range []string{"compiled_context", "budget_usage", "selected_ids"} {
+		if _, ok := compact[key]; !ok {
+			t.Fatalf("compact output missing %s: %s", key, compactText)
+		}
+	}
+	if _, ok := compact["audit"]; ok {
+		t.Fatalf("compact output should omit audit: %s", compactText)
+	}
+	if _, ok := compact["excluded_ids"]; ok {
+		t.Fatalf("compact output should omit excluded_ids: %s", compactText)
+	}
+
+	full, fullText := call(true)
+	if _, ok := full["audit"]; !ok {
+		t.Fatalf("audit output missing audit: %s", fullText)
+	}
+	if len(fullText) <= len(compactText) {
+		t.Fatalf("audit output (%d B) not larger than compact (%d B)", len(fullText), len(compactText))
+	}
+}

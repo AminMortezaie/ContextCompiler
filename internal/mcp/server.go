@@ -47,6 +47,37 @@ func resultResponse(id json.RawMessage, result any) *rpcResponse {
 	return &rpcResponse{JSONRPC: "2.0", ID: id, Result: result}
 }
 
+var supportedProtocolVersions = []string{"2024-11-05", "2025-03-26", "2025-06-18"}
+
+const latestProtocolVersion = "2025-06-18"
+
+func rawID(obj map[string]any) json.RawMessage {
+	v, ok := obj["id"]
+	if !ok {
+		return nil
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
+func negotiateVersion(params json.RawMessage) string {
+	var p struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	if len(params) > 0 {
+		_ = json.Unmarshal(params, &p)
+	}
+	for _, v := range supportedProtocolVersions {
+		if p.ProtocolVersion == v {
+			return v
+		}
+	}
+	return latestProtocolVersion
+}
+
 // HandleLine parses and handles one JSON-RPC message. It returns nil for
 // notifications, which must not produce a response.
 func (s *Server) HandleLine(line []byte) any {
@@ -56,37 +87,49 @@ func (s *Server) HandleLine(line []byte) any {
 	}
 
 	var probe any
-	if err := json.Unmarshal(line, &probe); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(line))
+	dec.UseNumber()
+	if err := dec.Decode(&probe); err != nil {
 		return errorResponse(nil, -32700, "parse error")
 	}
-	if _, ok := probe.(map[string]any); !ok {
+	obj, ok := probe.(map[string]any)
+	if !ok {
 		return errorResponse(nil, -32600, "invalid request: not an object")
 	}
-
-	var req rpcRequest
-	if err := json.Unmarshal(line, &req); err != nil {
-		return errorResponse(nil, -32700, "parse error")
-	}
-	if len(req.ID) == 0 {
+	id := rawID(obj)
+	if len(id) == 0 {
 		return nil
 	}
-	if req.Method == "" {
-		return errorResponse(req.ID, -32600, "invalid request: missing method")
+	if v, ok := obj["jsonrpc"]; !ok || v != "2.0" {
+		return errorResponse(id, -32600, `invalid request: jsonrpc must be "2.0"`)
 	}
+	method, ok := obj["method"].(string)
+	if !ok || method == "" {
+		return errorResponse(id, -32600, "invalid request: missing method")
+	}
+	var params json.RawMessage
+	if p, ok := obj["params"]; ok {
+		if b, err := json.Marshal(p); err == nil {
+			params = b
+		}
+	}
+	req := rpcRequest{JSONRPC: "2.0", ID: id, Method: method, Params: params}
 
-	switch req.Method {
+	switch method {
 	case "initialize":
 		return resultResponse(req.ID, map[string]any{
-			"protocolVersion": "2024-11-05",
+			"protocolVersion": negotiateVersion(req.Params),
 			"capabilities":    map[string]any{"tools": map[string]any{}},
 			"serverInfo":      map[string]any{"name": "cc", "version": "v1"},
 		})
+	case "ping":
+		return resultResponse(req.ID, map[string]any{})
 	case "tools/list":
 		return resultResponse(req.ID, map[string]any{"tools": Tools})
 	case "tools/call":
 		return s.call(req)
 	default:
-		return errorResponse(req.ID, -32601, fmt.Sprintf("method not found: %s", req.Method))
+		return errorResponse(req.ID, -32601, fmt.Sprintf("method not found: %s", method))
 	}
 }
 
@@ -111,7 +154,10 @@ func (s *Server) call(req rpcRequest) any {
 		if msg == "" {
 			msg = fmt.Sprintf("tool %s failed with exit %d", params.Name, code)
 		}
-		return errorResponse(req.ID, -32603, msg)
+		return resultResponse(req.ID, map[string]any{
+			"content": []map[string]any{{"type": "text", "text": msg}},
+			"isError": true,
+		})
 	}
 	return resultResponse(req.ID, map[string]any{
 		"content": []map[string]any{{"type": "text", "text": stdout.String()}},

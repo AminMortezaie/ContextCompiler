@@ -2,9 +2,11 @@ package mcp
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/aminmortezaie/contextcompiler/internal/compilecmd"
 	"github.com/aminmortezaie/contextcompiler/internal/fieldlog"
@@ -43,6 +45,7 @@ var Tools = []ToolDef{
 			"task_file": prop("string", "read task text from a file"),
 			"budget":    prop("integer", "token budget (default 2000)"),
 			"out":       prop("string", "write JSON to this file instead of returning it"),
+			"audit":     prop("boolean", "return the full CLI JSON including audit and excluded ids"),
 		}, "task"),
 	},
 	{
@@ -128,7 +131,39 @@ func callTool(name string, args map[string]any, stdout, stderr *bytes.Buffer) in
 		argv = strFlag(argv, args, "task_file", "--task-file")
 		argv = intFlag(argv, args, "budget", "--budget")
 		argv = strFlag(argv, args, "out", "--out")
-		return compilecmd.Command(argv, stdout, stderr)
+
+		var cli bytes.Buffer
+		if code := compilecmd.Command(argv, &cli, stderr); code != 0 {
+			return code
+		}
+		if stringArg(args, "out") != "" {
+			return 0
+		}
+		if audit, _ := args["audit"].(bool); audit {
+			stdout.Write(cli.Bytes())
+			return 0
+		}
+		var full struct {
+			Context     string          `json:"compiled_context"`
+			Budget      json.RawMessage `json:"budget_usage"`
+			SelectedIDs []string        `json:"selected_ids"`
+		}
+		if err := json.Unmarshal(cli.Bytes(), &full); err != nil {
+			stdout.Write(cli.Bytes())
+			return 0
+		}
+		compact, err := json.MarshalIndent(map[string]any{
+			"compiled_context": full.Context,
+			"budget_usage":     full.Budget,
+			"selected_ids":     full.SelectedIDs,
+		}, "", "  ")
+		if err != nil {
+			stdout.Write(cli.Bytes())
+			return 0
+		}
+		stdout.Write(compact)
+		stdout.WriteByte('\n')
+		return 0
 	case "cc_plan":
 		var argv []string
 		argv = strFlag(argv, args, "task", "--task")
@@ -168,11 +203,12 @@ func logArgs(args map[string]any) []string {
 	var argv []string
 	for _, k := range keys {
 		v := args[k]
+		flag := "--" + strings.ReplaceAll(k, "_", "-")
 		if b, ok := v.(bool); ok {
-			argv = append(argv, "--"+k, strconv.FormatBool(b))
+			argv = append(argv, flag, strconv.FormatBool(b))
 			continue
 		}
-		argv = append(argv, "--"+k, fmt.Sprint(v))
+		argv = append(argv, flag, fmt.Sprint(v))
 	}
 	return argv
 }
