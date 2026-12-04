@@ -46,6 +46,54 @@ Optional, still no keys:
 make bench-multitask   # Phase 3 mock suite; Postgres warning + in-memory fallback is expected
 ```
 
+## Agent quickstart
+
+The `cc` CLI is the agent-facing path: scan a repo into a compact context graph, compile a
+task-specific slice, then plan and run subtasks with a cost report. No API key is needed for
+`init` or `compile`; `plan`/`do` call models unless you use `-dry-run` / `-draft`.
+
+```bash
+go build -o cc ./cmd/cc        # or: go run ./cmd/cc ...
+```
+
+1. **Scan a repo.** `cc init <repo>` walks the tree, builds the import graph, and writes
+   `<repo>/.cc/context.json` (files, modules, typed edges, cached module summaries).
+
+   ```bash
+   ./cc init /path/to/repo
+   ```
+
+2. **Compile a task slice.** `cc compile -repo . -task "..."` reads that graph and packs a
+   task-aware context under a token budget — smaller than dumping whole files.
+
+   ```bash
+   ./cc compile -repo /path/to/repo -task "Fix the parser and its tests" -budget 2000
+   ```
+
+3. **Run the whole loop.** `cc do "<task>" --repo .` re-inits if the context is stale, then
+   compiles, plans, runs, and prints actual cost, the Sonnet baseline, and savings.
+
+   ```bash
+   ./cc do "Fix the parser and its tests" --repo /path/to/repo
+   ```
+
+   Add `-dry-run` to print planned attempts without running anything, and `-draft plan.json`
+   to use a saved planner draft instead of calling a model — both work offline.
+
+4. **Expose it over MCP.** Any MCP client can launch `cc mcp` (stdio, newline-delimited
+   JSON-RPC 2.0). Example client config:
+
+   ```json
+   { "mcpServers": { "contextcompiler": { "command": "cc", "args": ["mcp"] } } }
+   ```
+
+   Tools: `cc_init` scans a repo into `.cc/context.json`; `cc_compile` compiles that context
+   for a task under a budget; `cc_plan` asks the planner for a subtask split; `cc_log`
+   appends one validated field-log row; `cc_report` aggregates a field log into cost and
+   savings stats.
+
+Flags, JSON-RPC details, and the cost model: [`docs/v1-orchestrator.md`](docs/v1-orchestrator.md).
+
 ## What feedback we want
 
 **Blunt try-path feedback**, not compliments. Did `clone → go test → make api → POST /v1/compile` work in under 10 minutes? Where did you get stuck (Go version, Makefile, curl path, missing dep, env surprise)? Did any sentence here overclaim what the LLM saw or what the compiler is?
@@ -267,7 +315,7 @@ Compile is local Go (no LLM spend); latency overhead is the measurable proxy for
 ```
   cmd/api/              # Phase 2 HTTP entrypoint
   cmd/bench/            # Phase 1 bakeoff; -suite / -ablations for Phase 3
-  cmd/cc/               # v1 orchestrator CLI (log / report / plan / run)
+  cmd/cc/               # v1 orchestrator CLI (init / compile / mcp / do / log / report / plan / run)
   configs/pricing.json  # checked-in token prices for cost baselines
   internal/api/
   internal/compiler/    # hybrid gather → expand → rank → pack + sufficiency
@@ -283,7 +331,10 @@ Compile is local Go (no LLM spend); latency overhead is the measurable proxy for
   migrations/001_init.sql
 ```
 
-`cmd/cc` is the v1 orchestrator CLI (`cc log`, `cc report`, `cc plan`,
-`cc run`). It appends validated v2 field-log rows, adds a priced
-counterfactual baseline, and reports actual vs baseline cost and time.
+`cmd/cc` is the v1 orchestrator CLI (`cc init`, `cc compile`, `cc mcp`,
+`cc do`, `cc log`, `cc report`, `cc plan`, `cc run`). `cc init` scans a repo
+into `.cc/context.json`; `cc compile` packs a task slice from that graph;
+`cc mcp` serves init/compile/plan/log/report over stdio; `cc do` runs the full
+init → compile → plan → run loop. It appends validated v2 field-log rows, adds
+a priced counterfactual baseline, and reports actual vs baseline cost and time.
 Go standard library only; see [`docs/v1-orchestrator.md`](docs/v1-orchestrator.md).
