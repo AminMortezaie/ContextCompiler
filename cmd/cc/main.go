@@ -1,0 +1,52 @@
+// Command cc is the ContextCompiler v1 orchestrator CLI.
+package main
+
+import (
+	"fmt"
+	"os"
+
+	"github.com/aminmortezaie/contextcompiler/internal/fieldlog"
+	"github.com/aminmortezaie/contextcompiler/internal/fieldreport"
+	"github.com/aminmortezaie/contextcompiler/internal/orchestrate"
+)
+
+func main() {
+	os.Exit(run(os.Args[1:]))
+}
+
+func run(args []string) int {
+	if len(args) == 0 {
+		usage(os.Stderr)
+		return 2
+	}
+	switch args[0] {
+	case "log":
+		return fieldlog.Command(args[1:], os.Stdout, os.Stderr)
+	case "report":
+		return fieldreport.Command(args[1:], os.Stdout, os.Stderr)
+	case "plan":
+		return orchestrate.CommandPlan(args[1:], os.Stdout, os.Stderr)
+	case "run":
+		return orchestrate.CommandRun(args[1:], os.Stdout, os.Stderr)
+	case "help", "-h", "--help":
+		usage(os.Stdout)
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "cc: unknown command %q\n", args[0])
+		usage(os.Stderr)
+		return 2
+	}
+}
+
+func usage(w *os.File) {
+	fmt.Fprint(w, `cc — ContextCompiler v1 orchestrator
+
+usage:
+  cc log [flags]       append one validated v2 field-log row
+  cc report [flags]    aggregate a field log (v1 and v2 rows)
+  cc plan [flags]      ask a strong planner for a split; apply the cost rule
+  cc run [flags]       execute a plan on the worker ladder
+
+Run "cc <command> -h" for flags.
+`)
+}
