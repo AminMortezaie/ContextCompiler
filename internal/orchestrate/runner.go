@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 
 var DefaultLadder = []string{
 	"opencode/deepseek-v4.1-flash-free",
+	"zai/glm-4.7-flash",
 	"opencode-go/deepseek-v4.1-flash",
 	"opencode-go/glm-5.3",
 }
@@ -47,6 +49,7 @@ type TaskResult struct {
 // implementation shells out to OpenCode and git.
 type Runner interface {
 	RunTask(ctx context.Context, req TaskRequest) (TaskResult, error)
+	Integrate(ctx context.Context, req TaskRequest) (conflicts int, err error)
 }
 
 type RunOptions struct {
@@ -119,6 +122,7 @@ func RunPlan(ctx context.Context, spec *Spec, opts RunOptions, runner Runner, st
 		return fmt.Errorf("no runner configured")
 	}
 
+	var conflicted []string
 	for _, sub := range spec.Subtasks {
 		branch := branchName(runID, sub.ID)
 		parent := ""
@@ -135,7 +139,23 @@ func RunPlan(ctx context.Context, spec *Spec, opts RunOptions, runner Runner, st
 			if res.Result == "" {
 				res.Result = "error"
 			}
+			conflicts := 0
+			var integrateErr error
+			if res.Result == "pass" {
+				conflicts, integrateErr = runner.Integrate(ctx, TaskRequest{
+					Subtask: sub, Model: model, Branch: branch, BaseBranch: opts.BaseBranch,
+					Dir: opts.Dir, Attempt: attempt, ParentRunID: parent,
+				})
+				if integrateErr == nil && conflicts > 0 {
+					conflicted = append(conflicted, fmt.Sprintf("%s (branch %s)", sub.ID, branch))
+				}
+			}
 			rec := buildAttemptRecord(sub, spec, opts, model, attempt, parent, res)
+			rec.Conflicts = &conflicts
+			if res.Result != "pass" && i+1 < len(models) {
+				next := models[i+1]
+				rec.EscalatedTo = &next
+			}
 			fieldlog.ComputeBaseline(rec, opts.Pricing, opts.BaselineModel)
 			if errs := fieldlog.Validate(rec); len(errs) > 0 {
 				return fmt.Errorf("log record invalid: %s", strings.Join(errs, "; "))
@@ -143,8 +163,11 @@ func RunPlan(ctx context.Context, spec *Spec, opts RunOptions, runner Runner, st
 			if err := fieldlog.Append(logPath(opts), rec); err != nil {
 				return err
 			}
-			fmt.Fprintf(stdout, "subtask=%s model=%s result=%s run_id=%s\n", sub.ID, model, res.Result, rec.RunID)
+			fmt.Fprintf(stdout, "subtask=%s model=%s result=%s run_id=%s conflicts=%d\n", sub.ID, model, res.Result, rec.RunID, conflicts)
 			parent = rec.RunID
+			if integrateErr != nil {
+				return fmt.Errorf("subtask %s integration failed: %w", sub.ID, integrateErr)
+			}
 			if res.Result == "pass" {
 				passed = true
 				break
@@ -153,6 +176,9 @@ func RunPlan(ctx context.Context, spec *Spec, opts RunOptions, runner Runner, st
 		if !passed {
 			return fmt.Errorf("subtask %s failed on every model in the ladder", sub.ID)
 		}
+	}
+	if len(conflicted) > 0 {
+		return fmt.Errorf("integration conflicts on %s", strings.Join(conflicted, ", "))
 	}
 	return nil
 }
@@ -262,13 +288,7 @@ func (r *OpenCodeRunner) RunTask(ctx context.Context, req TaskRequest) (TaskResu
 		return TaskResult{Result: "error", FailReason: "other", Notes: err.Error()}, nil
 	}
 	start := time.Now()
-	cmd := exec.CommandContext(ctx, fieldlog.ResolveOpenCodeBin(r.Bin), "run", "--model", req.Model, WorkerPrompt(req.Subtask))
-	cmd.Dir = dir
-	cmd.Env = os.Environ()
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err := cmd.Run()
+	out, err := captureOpenCode(ctx, r.Bin, dir, "run", "--model", req.Model, WorkerPrompt(req.Subtask))
 	wall := time.Since(start).Seconds()
 	res := TaskResult{WallTimeS: &wall}
 	if ctx.Err() != nil {
@@ -280,15 +300,136 @@ func (r *OpenCodeRunner) RunTask(ctx context.Context, req TaskRequest) (TaskResu
 	if err != nil {
 		res.Result = "fail"
 		res.FailReason = "other"
-		res.Notes = strings.TrimSpace(stderr.String())
-		if res.Notes == "" {
-			res.Notes = err.Error()
-		}
+		res.Notes = strings.TrimSpace(err.Error())
 		return res, nil
 	}
-	res.Result = "pass"
-	res.Notes = lastLine(stdout.String())
+	res.Notes = lastLine(string(out))
+	if !hasChanges(dir, req.BaseBranch) {
+		res.Result = "no_diff"
+		res.FailReason = "other"
+	} else {
+		res.Result = "pass"
+	}
+	fillActuals(&res, dir, r.Bin)
 	return res, nil
+}
+
+// Integrate merges the passing subtask branch back into the base branch. A
+// merge conflict is counted and aborted; the subtask branch is kept.
+func (r *OpenCodeRunner) Integrate(ctx context.Context, req TaskRequest) (int, error) {
+	dir := r.Dir
+	if dir == "" {
+		dir = req.Dir
+	}
+	if dir == "" {
+		dir = "."
+	}
+	base := req.BaseBranch
+	if base == "" {
+		base = "main"
+	}
+	if err := exec.CommandContext(ctx, "git", "-C", dir, "switch", base).Run(); err != nil {
+		return 0, err
+	}
+	var stderr bytes.Buffer
+	merge := exec.CommandContext(ctx, "git", "-C", dir, "merge", "--no-edit", req.Branch)
+	merge.Stdout = io.Discard
+	merge.Stderr = &stderr
+	if err := merge.Run(); err != nil {
+		out, _ := exec.Command("git", "-C", dir, "diff", "--name-only", "--diff-filter=U").Output()
+		conflicts := countLines(out)
+		_ = exec.Command("git", "-C", dir, "merge", "--abort").Run()
+		if conflicts == 0 {
+			msg := strings.TrimSpace(stderr.String())
+			if msg == "" {
+				msg = err.Error()
+			}
+			return 0, fmt.Errorf("%s", msg)
+		}
+		return conflicts, nil
+	}
+	return 0, nil
+}
+
+// captureOpenCode runs OpenCode with stdout redirected to a regular file. The
+// CLI does not reliably drain stdout when it is a pipe, so a temp file is used
+// instead (same pattern as fieldlog's export capture).
+func captureOpenCode(ctx context.Context, bin, dir string, args ...string) ([]byte, error) {
+	f, err := os.CreateTemp("", "cc-opencode-*.out")
+	if err != nil {
+		return nil, err
+	}
+	path := f.Name()
+	defer os.Remove(path)
+
+	cmd := exec.CommandContext(ctx, fieldlog.ResolveOpenCodeBin(bin), args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	cmd.Env = os.Environ()
+	var stderr bytes.Buffer
+	cmd.Stdout = f
+	cmd.Stderr = &stderr
+
+	runErr := cmd.Run()
+	if err := f.Close(); err != nil && runErr == nil {
+		runErr = err
+	}
+	out, readErr := os.ReadFile(path)
+	if readErr != nil {
+		return nil, readErr
+	}
+	if runErr != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return out, fmt.Errorf("%v: %s", runErr, msg)
+		}
+		return out, runErr
+	}
+	return out, nil
+}
+
+func hasChanges(dir, base string) bool {
+	if out, err := exec.Command("git", "-C", dir, "status", "--porcelain").Output(); err == nil {
+		if strings.TrimSpace(string(out)) != "" {
+			return true
+		}
+	}
+	if base == "" {
+		return false
+	}
+	out, err := exec.Command("git", "-C", dir, "rev-list", "--count", base+"..HEAD").Output()
+	if err != nil {
+		return false
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	return err == nil && n > 0
+}
+
+// fillActuals reads the just-finished OpenCode session through the free
+// session list/export path. Export errors leave the fields null and add a note.
+func fillActuals(res *TaskResult, dir, bin string) {
+	exp, err := fieldlog.LoadExport(fieldlog.ExportOptions{Dir: dir, Session: "latest", Bin: bin})
+	if err != nil {
+		if res.Notes != "" {
+			res.Notes += "; "
+		}
+		res.Notes += "actuals unavailable: " + err.Error()
+		return
+	}
+	scratch := fieldlog.NewRecord()
+	fieldlog.FillFromExport(scratch, exp)
+	res.TokensIn = scratch.TokensIn
+	res.TokensOut = scratch.TokensOut
+	res.TokensCached = scratch.TokensCached
+	res.CostUSD = scratch.CostUSD
+}
+
+func countLines(b []byte) int {
+	trimmed := strings.TrimSpace(string(b))
+	if trimmed == "" {
+		return 0
+	}
+	return len(strings.Split(trimmed, "\n"))
 }
 
 func ensureBranch(dir, branch, base string) error {

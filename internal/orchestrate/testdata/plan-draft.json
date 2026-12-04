@@ -1,0 +1,7 @@
+{
+  "subtasks": [
+    {"id": "t1", "description": "edit a.go", "target_files": ["a.go"], "est_tokens": 100},
+    {"id": "t2", "description": "edit b.go", "target_files": ["b.go"], "est_tokens": 100}
+  ],
+  "est_single_tokens": 3000
+}

@@ -126,6 +126,12 @@ func commandPlan(args []string, stdout, stderr io.Writer, plan PlanFunc) int {
 
 // CommandRun implements `cc run`.
 func CommandRun(args []string, stdout, stderr io.Writer) int {
+	return commandRun(args, stdout, stderr, nil)
+}
+
+// commandRun carries the runner seam: a nil runner with a real run constructs
+// an OpenCodeRunner, while tests inject a fake.
+func commandRun(args []string, stdout, stderr io.Writer, runner Runner) int {
 	fs := flag.NewFlagSet("cc run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	planPath := fs.String("plan", "", "plan spec JSON")
@@ -176,8 +182,7 @@ func CommandRun(args []string, stdout, stderr io.Writer) int {
 		Dir: *dir, BaseBranch: *baseBranch, StartModel: *startModel,
 		AllowKimi: *allowKimi, DryRun: *dryRun,
 	}
-	var runner Runner
-	if !*dryRun {
+	if runner == nil && !*dryRun {
 		runner = &OpenCodeRunner{Bin: *bin, Dir: *dir}
 	}
 	if err := RunPlan(context.Background(), &spec, opts, runner, stdout); err != nil {
