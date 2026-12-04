@@ -1,0 +1,5 @@
+build/
+*.log
+!keep.log
+**/generated/**
+/rootonly.txt
