@@ -1,0 +1,176 @@
+package initproj
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/aminmortezaie/contextcompiler/internal/fieldlog"
+	"github.com/aminmortezaie/contextcompiler/internal/pricing"
+	"github.com/aminmortezaie/contextcompiler/internal/state"
+)
+
+// Options controls one init run.
+type Options struct {
+	Out, Log    string
+	NoSummarize bool
+	Force       bool
+	summarizer  Summarizer
+}
+
+type runStats struct {
+	files, modules, edges, tokens int
+	out                           string
+}
+
+// Run scans root, writes project context, and appends one field-log row.
+func Run(ctx context.Context, root string, opts Options) error {
+	_, err := run(ctx, root, opts)
+	return err
+}
+
+func run(ctx context.Context, root string, opts Options) (runStats, error) {
+	if opts.Out == "" {
+		opts.Out = filepath.Join(root, ".cc")
+	}
+	if opts.Log == "" {
+		opts.Log = fieldlog.DefaultLogPath()
+	}
+	sum := opts.summarizer
+	if sum == nil {
+		sum = SummarizerFromEnv()
+	}
+	if sum.Name() == "" {
+		sum = NewDeterministic()
+	}
+
+	st := runStats{out: opts.Out}
+	fail := func(err error) (runStats, error) {
+		_ = appendFieldLog(opts, sum, st, "fail")
+		return st, err
+	}
+
+	scan, err := Scan(root)
+	if err != nil {
+		return fail(err)
+	}
+	st.files = len(scan.Files)
+	st.modules = len(scan.Modules)
+	for _, f := range scan.Files {
+		st.tokens += f.Tokens
+	}
+
+	imports, err := ParseAll(root, scan)
+	if err != nil {
+		return fail(err)
+	}
+	entities, edges := BuildGraph(root, scan, imports)
+	st.edges = len(edges)
+
+	summaries := map[string]string{}
+	if !opts.NoSummarize {
+		cache := loadCache(opts.Out)
+		model := sum.Name()
+		for _, m := range scan.Modules {
+			if !moduleHasSource(m) {
+				continue
+			}
+			hash := moduleContentHash(m)
+			if !opts.Force {
+				if e, ok := cache[m.Dir]; ok && e.Hash == hash && e.Model == model {
+					summaries[m.Dir] = e.Summary
+					continue
+				}
+			}
+			text, err := sum.Summarize(ctx, m.Dir, moduleHead(root, m))
+			if err != nil {
+				return fail(err)
+			}
+			summaries[m.Dir] = text
+			cache[m.Dir] = cacheEntry{Hash: hash, Summary: text, Model: model}
+		}
+		applyModuleSummaries(entities, summaries)
+		if err := saveCache(opts.Out, cache); err != nil {
+			return fail(err)
+		}
+	}
+
+	if err := WriteContext(opts.Out, scan, entities, edges); err != nil {
+		return fail(err)
+	}
+	if err := appendFieldLog(opts, sum, st, "pass"); err != nil {
+		return st, err
+	}
+	return st, nil
+}
+
+func applyModuleSummaries(entities []state.Entity, summaries map[string]string) {
+	for i := range entities {
+		id := entities[i].ID
+		if !strings.HasPrefix(id, "module:") {
+			continue
+		}
+		dir := strings.TrimPrefix(id, "module:")
+		if dir == "." {
+			dir = ""
+		}
+		entities[i].Text = summaries[dir]
+	}
+}
+
+func moduleHead(root string, m Module) string {
+	for _, f := range m.Files {
+		if f.Lang != "go" && f.Lang != "python" {
+			continue
+		}
+		src, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(f.Path)))
+		if err != nil {
+			continue
+		}
+		return headText(src)
+	}
+	return ""
+}
+
+func appendFieldLog(opts Options, sum Summarizer, st runStats, result string) error {
+	model := sum.Name()
+	if model == "" {
+		model = deterministicName
+	}
+	notes := fmt.Sprintf("files=%d modules=%d edges=%d", st.files, st.modules, st.edges)
+	tokens := st.tokens
+	rec := fieldlog.NewRecord()
+	rec.Agent = "cc"
+	rec.Project = "ContextCompiler"
+	rec.Item = "cc-init"
+	rec.TaskType = "docs"
+	rec.DifficultyEst = "routine"
+	rec.Model = model
+	rec.Result = result
+	rec.Context.Strategy = "none"
+	rec.EstTokens = &tokens
+	rec.Notes = &notes
+	if model == deterministicName {
+		rec.Tier = "free"
+	} else {
+		rec.Tier = fieldlog.InferTier(model)
+	}
+	if result == "fail" {
+		reason := "other"
+		rec.FailReason = &reason
+	}
+	fieldlog.FillDefaults(rec)
+
+	var table *pricing.Table
+	if t, err := pricing.Load("configs/pricing.json"); err == nil {
+		table = t
+	}
+	fieldlog.ComputeBaseline(rec, table, fieldlog.DefaultBaselineModel)
+
+	if errs := fieldlog.Validate(rec); len(errs) > 0 {
+		return fmt.Errorf("fieldlog: %s", strings.Join(errs, "; "))
+	}
+	return fieldlog.Append(opts.Log, rec)
+}
