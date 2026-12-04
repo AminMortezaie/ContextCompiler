@@ -41,3 +41,20 @@ func TestCostAndTime(t *testing.T) {
 		t.Fatalf("free cost=%v ok=%v", usd, ok)
 	}
 }
+
+func TestCostWithCachedAdditive(t *testing.T) {
+	tab, err := Load(filepath.Join("..", "..", "configs", "pricing.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		in     = int64(1_000_000)
+		out    = int64(1_000_000)
+		cached = int64(2_000_000)
+	)
+	want := float64(in)/1e6*2.0 + float64(cached)/1e6*0.1 + float64(out)/1e6*10.0
+	usd, ok := tab.CostWithCached("anthropic/claude-sonnet-5.5", in, out, cached)
+	if !ok || usd != want {
+		t.Fatalf("cached>in cost=%v ok=%v, want %v", usd, ok, want)
+	}
+}

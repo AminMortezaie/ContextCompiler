@@ -15,7 +15,7 @@ import (
 func Command(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("cc report", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	logPath := fs.String("log", fieldlog.DefaultLog, "field log JSONL")
+	logPath := fs.String("log", fieldlog.DefaultLogPath(), "field log JSONL")
 	pricingPath := fs.String("pricing", "configs/pricing.json", "pricing table")
 	baselineModel := fs.String("baseline-model", fieldlog.DefaultBaselineModel, "counterfactual model")
 	asJSON := fs.Bool("json", false, "emit JSON")

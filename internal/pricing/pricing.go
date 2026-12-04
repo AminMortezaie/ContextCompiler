@@ -64,15 +64,11 @@ func (t *Table) CostWithCached(model string, tokensIn, tokensOut, tokensCached i
 	if !found {
 		return 0, false
 	}
-	if tokensCached > tokensIn {
-		tokensCached = tokensIn
-	}
 	cachedRate := m.InputPerMTok
 	if m.CachedInputPerMTok != nil {
 		cachedRate = *m.CachedInputPerMTok
 	}
-	uncached := tokensIn - tokensCached
-	return float64(uncached)/1e6*m.InputPerMTok +
+	return float64(tokensIn)/1e6*m.InputPerMTok +
 		float64(tokensCached)/1e6*cachedRate +
 		float64(tokensOut)/1e6*m.OutputPerMTok, true
 }

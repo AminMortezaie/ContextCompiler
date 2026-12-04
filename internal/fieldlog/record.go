@@ -17,6 +17,14 @@ import (
 
 const DefaultLog = "/workspace/context-compiler-field-log/runs.jsonl"
 
+// DefaultLogPath is the --log default, honoring CC_FIELD_LOG.
+func DefaultLogPath() string {
+	if v := os.Getenv("CC_FIELD_LOG"); v != "" {
+		return v
+	}
+	return DefaultLog
+}
+
 const DefaultBaselineModel = "anthropic/claude-sonnet-5.5"
 
 var (

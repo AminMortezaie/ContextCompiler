@@ -129,7 +129,7 @@ func CommandRun(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("cc run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	planPath := fs.String("plan", "", "plan spec JSON")
-	logPath := fs.String("log", fieldlog.DefaultLog, "field log JSONL")
+	logPath := fs.String("log", fieldlog.DefaultLogPath(), "field log JSONL")
 	pricingPath := fs.String("pricing", "configs/pricing.json", "pricing table")
 	baselineModel := fs.String("baseline-model", fieldlog.DefaultBaselineModel, "counterfactual model")
 	agent := fs.String("agent", "cc", "agent name")
