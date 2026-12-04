@@ -3,6 +3,7 @@ package fieldlog
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -249,4 +250,105 @@ func removeFlag(args []string, name string) []string {
 		out = append(out, args[i])
 	}
 	return out
+}
+
+// writeExportStub writes a fake `opencode` that models the real CLI: when
+// stdout is a pipe it emits only the first 131072 bytes of a large export and
+// exits 0; when stdout is a regular file it emits the full valid document.
+func writeExportStub(t *testing.T) (stub, fullPath string) {
+	t.Helper()
+	dir := t.TempDir()
+	stub = filepath.Join(dir, "opencode-stub")
+	fullPath = stub + ".json"
+	pad := strings.Repeat("x", 400000)
+	doc := fmt.Sprintf(`{"info":{"id":"ses_stub_full","time":{"created":1764800000000,"updated":1764800600000},"tokens":{"input":987654,"output":654321,"reasoning":12345,"cache":{"write":0,"read":111222}},"cost":1.2345},"messages":[{"role":"user","content":"%s"}]}`, pad)
+	if err := os.WriteFile(fullPath, []byte(doc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	script := `#!/bin/sh
+case "$1" in
+export)
+  if [ -p /dev/stdout ]; then
+    head -c 131072 "$0.json"
+  else
+    cat "$0.json"
+  fi
+  ;;
+session)
+  echo "[]"
+  ;;
+*)
+  exit 2
+  ;;
+esac
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return stub, fullPath
+}
+
+func TestExportCapturesFullFileNotPipe(t *testing.T) {
+	stub, fullPath := writeExportStub(t)
+	t.Setenv("OPENCODE_BIN", stub)
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+
+	b, err := os.ReadFile(fullPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b) < 300000 {
+		t.Fatalf("stub export too small: %d bytes", len(b))
+	}
+
+	log := filepath.Join(t.TempDir(), "runs.jsonl")
+	var out, errb bytes.Buffer
+	args := append(baseArgs(log), "--session", "ses_stub_0001")
+	if code := Command(args, &out, &errb); code != 0 {
+		t.Fatalf("exit %d: %s", code, errb.String())
+	}
+	if errb.Len() != 0 {
+		t.Fatalf("unexpected stderr: %s", errb.String())
+	}
+	row := readRows(t, log)[0]
+	if row["tokens_in"] != float64(987654) || row["tokens_out"] != float64(666666) {
+		t.Fatalf("tokens=%v/%v, want full-export 987654/666666", row["tokens_in"], row["tokens_out"])
+	}
+	if row["tokens_cached"] != float64(111222) {
+		t.Fatalf("cached=%v", row["tokens_cached"])
+	}
+	if math.Abs(row["cost_usd"].(float64)-1.2345) > 1e-9 {
+		t.Fatalf("cost=%v", row["cost_usd"])
+	}
+	if math.Abs(row["wall_min"].(float64)-10.0) > 1e-9 {
+		t.Fatalf("wall=%v", row["wall_min"])
+	}
+	if row["baseline"] == nil || row["savings_usd"] == nil {
+		t.Fatalf("baseline/savings not filled: %v", row)
+	}
+}
+
+func TestExportJSONInvalidFailsWithoutRow(t *testing.T) {
+	_, fullPath := writeExportStub(t)
+	b, err := os.ReadFile(fullPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := filepath.Join(t.TempDir(), "truncated.json")
+	if err := os.WriteFile(bad, b[:131072], 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	log := filepath.Join(t.TempDir(), "runs.jsonl")
+	var out, errb bytes.Buffer
+	args := append(baseArgs(log), "--export-json", bad)
+	if code := Command(args, &out, &errb); code == 0 {
+		t.Fatal("expected non-zero exit")
+	}
+	if !strings.Contains(errb.String(), "cc log:") || !strings.Contains(errb.String(), "invalid JSON") {
+		t.Fatalf("stderr=%q", errb.String())
+	}
+	if _, err := os.Stat(log); !os.IsNotExist(err) {
+		t.Fatalf("log should not exist: %v", err)
+	}
 }
