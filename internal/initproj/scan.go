@@ -75,6 +75,9 @@ func Scan(root string) (*ScanResult, error) {
 			}
 			return nil
 		}
+		if d.Name() == ".git" {
+			return nil
+		}
 		if rules.ignored(rel, false) {
 			return nil
 		}

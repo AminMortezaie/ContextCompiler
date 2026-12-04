@@ -33,6 +33,7 @@ func BuildGraph(root string, scan *ScanResult, imports map[string][]string) ([]s
 			ID:    id,
 			Kind:  state.KindDocument,
 			Title: title,
+			Text:  moduleFallbackText(root, m),
 			Meta: map[string]string{
 				"tokens": strconv.Itoa(m.Tokens),
 				"files":  strconv.Itoa(len(m.Files)),
@@ -105,6 +106,42 @@ func buildImportEdges(root string, scan *ScanResult, imports map[string][]string
 	}
 	sort.Slice(edges, func(i, j int) bool { return edges[i].ID < edges[j].ID })
 	return edges
+}
+
+// moduleFallbackText builds a deterministic, model-free summary from the
+// leading source lines plus the module file list. It is replaced by a model
+// summary when cc init runs with summarization enabled.
+func moduleFallbackText(root string, m Module) string {
+	var heads []string
+	for _, f := range m.Files {
+		if f.Lang != "go" && f.Lang != "python" {
+			continue
+		}
+		src, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(f.Path)))
+		if err != nil {
+			continue
+		}
+		if h := headText(src); h != "" {
+			heads = append(heads, h)
+		}
+		if len(heads) >= 2 {
+			break
+		}
+	}
+	var b strings.Builder
+	if len(heads) > 0 {
+		b.WriteString(strings.Join(heads, "\n"))
+		b.WriteString("\n")
+	}
+	if len(m.Files) > 0 {
+		names := make([]string, 0, len(m.Files))
+		for _, f := range m.Files {
+			names = append(names, f.Path)
+		}
+		b.WriteString("files: ")
+		b.WriteString(strings.Join(names, ", "))
+	}
+	return truncateText(b.String(), 800)
 }
 
 func moduleEntityID(dir string) string {

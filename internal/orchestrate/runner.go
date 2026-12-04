@@ -97,15 +97,39 @@ func Ladder(opts RunOptions) ([]string, error) {
 	return nil, fmt.Errorf("start model %q is not on the ladder", opts.StartModel)
 }
 
+// AttemptSummary is the per-attempt cost/token view of a run.
+type AttemptSummary struct {
+	SubtaskID       string
+	Model           string
+	Result          string
+	TokensIn        int
+	TokensOut       int
+	EstTokens       int
+	CostUSD         *float64
+	BaselineCostUSD *float64
+}
+
+// RunSummary is the aggregate result of RunPlanSummary.
+type RunSummary struct {
+	Attempts []AttemptSummary
+}
+
 // RunPlan executes each subtask on the ladder, logging every attempt through
 // the same fieldlog append/validate/baseline path as `cc log`.
 func RunPlan(ctx context.Context, spec *Spec, opts RunOptions, runner Runner, stdout io.Writer) error {
+	_, err := RunPlanSummary(ctx, spec, opts, runner, stdout)
+	return err
+}
+
+// RunPlanSummary is RunPlan plus a per-attempt summary for cost reporting.
+func RunPlanSummary(ctx context.Context, spec *Spec, opts RunOptions, runner Runner, stdout io.Writer) (RunSummary, error) {
+	var summary RunSummary
 	if errs := ValidateSpec(spec); len(errs) > 0 {
-		return fmt.Errorf("invalid plan: %s", strings.Join(errs, "; "))
+		return summary, fmt.Errorf("invalid plan: %s", strings.Join(errs, "; "))
 	}
 	models, err := Ladder(opts)
 	if err != nil {
-		return err
+		return summary, err
 	}
 	runID := fieldlog.MakeRunID(opts.Agent)
 
@@ -116,10 +140,10 @@ func RunPlan(ctx context.Context, spec *Spec, opts RunOptions, runner Runner, st
 				fmt.Fprintf(stdout, "dry-run subtask=%s model=%s attempt=%d branch=%s\n", sub.ID, model, i+1, branch)
 			}
 		}
-		return nil
+		return summary, nil
 	}
 	if runner == nil {
-		return fmt.Errorf("no runner configured")
+		return summary, fmt.Errorf("no runner configured")
 	}
 
 	var conflicted []string
@@ -158,15 +182,16 @@ func RunPlan(ctx context.Context, spec *Spec, opts RunOptions, runner Runner, st
 			}
 			fieldlog.ComputeBaseline(rec, opts.Pricing, opts.BaselineModel)
 			if errs := fieldlog.Validate(rec); len(errs) > 0 {
-				return fmt.Errorf("log record invalid: %s", strings.Join(errs, "; "))
+				return summary, fmt.Errorf("log record invalid: %s", strings.Join(errs, "; "))
 			}
 			if err := fieldlog.Append(logPath(opts), rec); err != nil {
-				return err
+				return summary, err
 			}
+			summary.Attempts = append(summary.Attempts, summarizeAttempt(rec, sub))
 			fmt.Fprintf(stdout, "subtask=%s model=%s result=%s run_id=%s conflicts=%d\n", sub.ID, model, res.Result, rec.RunID, conflicts)
 			parent = rec.RunID
 			if integrateErr != nil {
-				return fmt.Errorf("subtask %s integration failed: %w", sub.ID, integrateErr)
+				return summary, fmt.Errorf("subtask %s integration failed: %w", sub.ID, integrateErr)
 			}
 			if res.Result == "pass" {
 				passed = true
@@ -174,13 +199,37 @@ func RunPlan(ctx context.Context, spec *Spec, opts RunOptions, runner Runner, st
 			}
 		}
 		if !passed {
-			return fmt.Errorf("subtask %s failed on every model in the ladder", sub.ID)
+			return summary, fmt.Errorf("subtask %s failed on every model in the ladder", sub.ID)
 		}
 	}
 	if len(conflicted) > 0 {
-		return fmt.Errorf("integration conflicts on %s", strings.Join(conflicted, ", "))
+		return summary, fmt.Errorf("integration conflicts on %s", strings.Join(conflicted, ", "))
 	}
-	return nil
+	return summary, nil
+}
+
+func summarizeAttempt(rec *fieldlog.Record, sub Subtask) AttemptSummary {
+	a := AttemptSummary{
+		SubtaskID: sub.ID,
+		Model:     rec.Model,
+		Result:    rec.Result,
+		EstTokens: sub.EstTokens,
+	}
+	if rec.TokensIn != nil {
+		a.TokensIn = *rec.TokensIn
+	}
+	if rec.TokensOut != nil {
+		a.TokensOut = *rec.TokensOut
+	}
+	if rec.CostUSD != nil {
+		c := *rec.CostUSD
+		a.CostUSD = &c
+	}
+	if rec.Baseline != nil && rec.Baseline.EstCostUSD != nil {
+		c := *rec.Baseline.EstCostUSD
+		a.BaselineCostUSD = &c
+	}
+	return a
 }
 
 func buildAttemptRecord(sub Subtask, spec *Spec, opts RunOptions, model string, attempt int, parent string, res TaskResult) *fieldlog.Record {

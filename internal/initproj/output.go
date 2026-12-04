@@ -9,20 +9,25 @@ import (
 	"github.com/aminmortezaie/contextcompiler/internal/state"
 )
 
-type contextModule struct {
+// ContextModule is one module entry in context.json.
+type ContextModule struct {
 	Dir     string `json:"dir"`
 	Tokens  int    `json:"tokens"`
 	Files   int    `json:"files"`
 	Summary string `json:"summary"`
 }
 
-type contextJSON struct {
+// ContextFile is the on-disk <repo>/.cc/context.json shape.
+type ContextFile struct {
 	Root     string          `json:"root"`
 	Files    []FileInfo      `json:"files"`
-	Modules  []contextModule `json:"modules"`
+	Modules  []ContextModule `json:"modules"`
 	Entities []state.Entity  `json:"entities"`
 	Edges    []memory.Edge   `json:"edges"`
 }
+
+type contextModule = ContextModule
+type contextJSON = ContextFile
 
 // ensureOutDir creates outDir and drops a .gitignore so the output stays out of
 // source control even when a custom --out is inside the repo.
@@ -33,13 +38,26 @@ func ensureOutDir(outDir string) error {
 	return os.WriteFile(filepath.Join(outDir, ".gitignore"), []byte("*\n"), 0o644)
 }
 
+// ReadContext reads and decodes a context.json written by WriteContext.
+func ReadContext(path string) (*ContextFile, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var cf ContextFile
+	if err := json.Unmarshal(data, &cf); err != nil {
+		return nil, err
+	}
+	return &cf, nil
+}
+
 // WriteContext writes <outDir>/context.json with the scan, entities, and edges.
 func WriteContext(outDir string, scan *ScanResult, entities []state.Entity, edges []memory.Edge) error {
 	if err := ensureOutDir(outDir); err != nil {
 		return err
 	}
 
-	payload := contextJSON{
+	payload := ContextFile{
 		Root:     scan.Root,
 		Files:    scan.Files,
 		Entities: entities,
@@ -49,10 +67,10 @@ func WriteContext(outDir string, scan *ScanResult, entities []state.Entity, edge
 	for _, e := range entities {
 		textByID[e.ID] = e.Text
 	}
-	payload.Modules = make([]contextModule, 0, len(scan.Modules))
+	payload.Modules = make([]ContextModule, 0, len(scan.Modules))
 	for _, m := range scan.Modules {
 		id := moduleEntityID(m.Dir)
-		payload.Modules = append(payload.Modules, contextModule{
+		payload.Modules = append(payload.Modules, ContextModule{
 			Dir:     m.Dir,
 			Tokens:  m.Tokens,
 			Files:   len(m.Files),

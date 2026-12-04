@@ -1,17 +1,23 @@
 # v1 orchestrator (`cc`)
 
 `cc` is the small Go CLI for the first ContextCompiler orchestration slice:
-record field-log runs, compare them with a priced counterfactual baseline, ask a
-strong planner to split a task, and run the resulting subtasks on a cheap worker
-ladder. Go standard library only.
+scan a repo into compact project context, compile a task-specific slice from
+that graph, expose the same operations over MCP, record field-log runs, compare
+them with a priced counterfactual baseline, ask a strong planner to split a
+task, and run the resulting subtasks on a cheap worker ladder. Go standard
+library only.
 
 ## Commands
 
 ```bash
-go run ./cmd/cc log [flags]       # append one validated v2 row
-go run ./cmd/cc report [flags]    # aggregate v1 + v2 rows
-go run ./cmd/cc plan [flags]      # planner call + deterministic split decision
-go run ./cmd/cc run [flags]       # execute a plan JSON on the worker ladder
+go run ./cmd/cc init [flags] <repo>  # scan repo -> .cc/context.json
+go run ./cmd/cc compile [flags]      # compile .cc/context.json for a task
+go run ./cmd/cc mcp                  # stdio MCP server for init/compile/plan/log/report
+go run ./cmd/cc do [flags] <task>    # init-if-stale, compile, plan, run, cost report
+go run ./cmd/cc log [flags]          # append one validated v2 row
+go run ./cmd/cc report [flags]       # aggregate v1 + v2 rows
+go run ./cmd/cc plan [flags]         # planner call + deterministic split decision
+go run ./cmd/cc run [flags]          # execute a plan JSON on the worker ladder
 ```
 
 `cc log` appends only under an exclusive lock, validates before any write,
@@ -82,6 +88,75 @@ is used.
 go run ./cmd/cc run --plan /tmp/plan.json --dry-run
 go run ./cmd/cc run --plan /tmp/plan.json --dir . --base-branch main
 ```
+
+## `cc init`
+
+`cc init <repo>` scans the repository, builds a typed import graph, optionally
+summarizes each module, and writes `<repo>/.cc/context.json` (files, modules,
+entities, edges). It needs no model or network. Flags:
+
+- `-out DIR` — output directory (default `<repo>/.cc`).
+- `-no-summarize` — skip module summaries.
+- `-force` — ignore the cached summaries and recompute them.
+- `-log PATH` — field-log JSONL path for the init row.
+
+```bash
+go run ./cmd/cc init /path/to/repo
+```
+
+## `cc compile`
+
+`cc compile` reads `<repo>/.cc/context.json` (or an explicit `-context PATH`) and
+packs a task-aware context under `-budget` (default 2000 tokens). It prints the
+compiled JSON to stdout, or writes it with `-out FILE`. `-task` and `-task-file`
+supply the task text. The HTTP API accepts the same file through
+`state.context_path` on `POST /v1/compile`.
+
+```bash
+go run ./cmd/cc compile -repo /path/to/repo -task "Fix the parser and its tests" -budget 2000
+```
+
+## `cc mcp`
+
+`cc mcp` is a stdio MCP server. It reads newline-delimited JSON-RPC 2.0 on stdin
+and writes one response per request on stdout. It supports `initialize` (with
+`protocolVersion` negotiation across `2024-11-05`, `2025-03-26`, `2025-06-18`),
+`ping`, `tools/list`, and `tools/call`; notifications get no response. Tool
+failures come back as a normal result with `"isError": true` and the CLI error
+text in `content`, not as a JSON-RPC error.
+
+| Tool | Wraps | Purpose |
+|------|-------|---------|
+| `cc_init` | `cc init` | Scan a repo into `.cc/context.json`. |
+| `cc_compile` | `cc compile` | Compile that context for a task under a budget. |
+| `cc_plan` | `cc plan` | Ask the planner for a subtask split and apply the cost rule. |
+| `cc_log` | `cc log` | Append one validated field-log row. |
+| `cc_report` | `cc report` | Aggregate a field log into cost/savings stats. |
+
+MCP client config:
+
+```json
+{ "mcpServers": { "contextcompiler": { "command": "cc", "args": ["mcp"] } } }
+```
+
+Run it by hand with `go run ./cmd/cc mcp` and send JSON-RPC lines on stdin.
+
+## `cc do`
+
+`cc do "<task>" --repo .` runs the whole loop: re-run `cc init` if the stored
+context is missing or stale (file hashes changed), compile the task slice, ask
+the planner for a split, execute the subtasks on the worker ladder, then print a
+cost report: actual cost and tokens, the Sonnet baseline, and the savings.
+`-dry-run` prints the planner prompt (or planned attempts) without calling a
+model or running anything; `-draft FILE` builds the plan from a saved planner
+draft instead of calling the planner.
+
+```bash
+go run ./cmd/cc do "Fix the parser and its tests" --repo /path/to/repo --draft /tmp/draft.json --dry-run
+```
+
+The planner call is not logged, so the report labels planner cost as unknown and
+excludes it from both actual and baseline.
 
 ## New log fields
 
