@@ -18,6 +18,10 @@ case "$cmd" in
       printf 'touched\n' > "$CC_FAKE_TOUCH"
     fi
     if [ -n "$CC_FAKE_LARGE" ]; then
+      if [ ! -f /dev/stdout ]; then
+        printf 'large output requires a regular stdout file\n' >&2
+        exit 1
+      fi
       i=0
       while [ $i -lt 4000 ]; do
         printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n'
