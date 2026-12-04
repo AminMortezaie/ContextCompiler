@@ -1,0 +1,79 @@
+{
+  "as_of": "2026-12-04",
+  "unit": "USD per 1M tokens",
+  "notes": "Per-1M-token list prices. OpenCode Zen rows use the currently displayed price (including listed discounts). Claude rows use Anthropic's current model pricing. output_tokens_per_s is a labelled assumption, not a published rate.",
+  "models": {
+    "opencode/deepseek-v4.1-flash-free": {
+      "input_per_mtok": 0,
+      "output_per_mtok": 0,
+      "cached_input_per_mtok": 0,
+      "cached_write_per_mtok": null,
+      "output_tokens_per_s": 60,
+      "output_tokens_per_s_assumed": true,
+      "source": "https://opencode.ai/docs/zen/",
+      "as_of": "2026-12-04",
+      "verified": true,
+      "notes": "Listed as Free in the OpenCode Zen pricing table."
+    },
+    "opencode-go/deepseek-v4.1-flash": {
+      "input_per_mtok": 0.12,
+      "output_per_mtok": 0.48,
+      "cached_input_per_mtok": 0.0024,
+      "cached_write_per_mtok": null,
+      "output_tokens_per_s": 80,
+      "output_tokens_per_s_assumed": true,
+      "source": "https://opencode.ai/docs/zen/",
+      "as_of": "2026-12-04",
+      "verified": true,
+      "notes": "Displayed at 60% off; struck-through list prices were $0.30 input and $1.20 output."
+    },
+    "opencode-go/glm-5.3": {
+      "input_per_mtok": 0.56,
+      "output_per_mtok": 1.76,
+      "cached_input_per_mtok": 0.104,
+      "cached_write_per_mtok": null,
+      "output_tokens_per_s": 70,
+      "output_tokens_per_s_assumed": true,
+      "source": "https://opencode.ai/docs/zen/",
+      "as_of": "2026-12-04",
+      "verified": true,
+      "notes": "Displayed at 60% off; struck-through list prices were $1.40 input and $4.40 output."
+    },
+    "opencode-go/kimi-k3.1-pro": {
+      "input_per_mtok": 2.0,
+      "output_per_mtok": 10.0,
+      "cached_input_per_mtok": 0.2,
+      "cached_write_per_mtok": 2.0,
+      "output_tokens_per_s": 50,
+      "output_tokens_per_s_assumed": true,
+      "source": "https://opencode.ai/docs/zen/",
+      "as_of": "2026-12-04",
+      "verified": true,
+      "notes": "No discount shown on this row on 2026-12-04."
+    },
+    "anthropic/claude-sonnet-5.5": {
+      "input_per_mtok": 2.0,
+      "output_per_mtok": 10.0,
+      "cached_input_per_mtok": 0.1,
+      "cached_write_per_mtok": 2.5,
+      "output_tokens_per_s": 50,
+      "output_tokens_per_s_assumed": true,
+      "source": "https://docs.anthropic.com/en/docs/about-claude/pricing",
+      "as_of": "2026-12-04",
+      "verified": true,
+      "notes": "Current Sonnet generation on the Anthropic pricing page. Time rate is assumed."
+    },
+    "anthropic/claude-opus-5.5": {
+      "input_per_mtok": 4.0,
+      "output_per_mtok": 20.0,
+      "cached_input_per_mtok": 0.2,
+      "cached_write_per_mtok": 5.0,
+      "output_tokens_per_s": 40,
+      "output_tokens_per_s_assumed": true,
+      "source": "https://docs.anthropic.com/en/docs/about-claude/pricing",
+      "as_of": "2026-12-04",
+      "verified": true,
+      "notes": "Current Opus generation on the Anthropic pricing page. Time rate is assumed."
+    }
+  }
+}

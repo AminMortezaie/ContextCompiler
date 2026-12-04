@@ -267,6 +267,8 @@ Compile is local Go (no LLM spend); latency overhead is the measurable proxy for
 ```
   cmd/api/              # Phase 2 HTTP entrypoint
   cmd/bench/            # Phase 1 bakeoff; -suite / -ablations for Phase 3
+  cmd/cc/               # v1 orchestrator CLI (log / report / plan / run)
+  configs/pricing.json  # checked-in token prices for cost baselines
   internal/api/
   internal/compiler/    # hybrid gather → expand → rank → pack + sufficiency
   internal/memory/      # Layer + optional GraphStore (v0 in-memory)
@@ -281,8 +283,7 @@ Compile is local Go (no LLM spend); latency overhead is the measurable proxy for
   migrations/001_init.sql
 ```
 
-`tools/cc_log/` is a standalone Python 3 (stdlib-only) helper for appending
-ContextCompiler field-log v2 runs to `runs.jsonl` (append-only), including
-`tokens_*` / `cost_usd` filled from OpenCode `session list` / `export` and a
-`tier` inferred from `--model` when omitted. See `tools/cc_log/README.md`. The
-rest of this repo is Go.
+`cmd/cc` is the v1 orchestrator CLI (`cc log`, `cc report`, `cc plan`,
+`cc run`). It appends the same v2 field-log rows as the old Python helper, adds
+a priced counterfactual baseline, and reports actual vs baseline cost and time.
+Go standard library only; see [`docs/v1-orchestrator.md`](docs/v1-orchestrator.md).
