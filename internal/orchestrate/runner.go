@@ -52,6 +52,9 @@ type TaskResult struct {
 	CostUSD      *float64
 	WallTimeS    *float64
 	Notes        string
+	// providerFailure records that the OpenCode process itself reported a
+	// provider/auth/region error. Verification output is excluded from it.
+	providerFailure bool
 }
 
 // Runner is the only worker-execution seam. Tests use a fake; the real
@@ -160,6 +163,9 @@ func RunPlanSummary(ctx context.Context, spec *Spec, opts RunOptions, runner Run
 			}
 		}
 		return summary, nil
+	}
+	if opts.Dir != "" && dirtyWorktree(opts.Dir) {
+		return summary, fmt.Errorf("cc run: refuse to run on a dirty worktree; commit or stash first")
 	}
 	if runner == nil {
 		return summary, fmt.Errorf("no runner configured")
@@ -456,6 +462,7 @@ func (r *OpenCodeRunner) RunTask(ctx context.Context, req TaskRequest) (TaskResu
 	if text != "" {
 		notes = append(notes, lastLine(text))
 	}
+	res.providerFailure = isProviderError(strings.Join(notes, "; "))
 	if !hasChanges(dir, req.BaseBranch) {
 		res.Result = "no_diff"
 		res.FailReason = "other"
@@ -497,6 +504,19 @@ func resetToBase(dir, base string) error {
 		return err
 	}
 	return exec.Command("git", "-C", dir, "clean", "-fd").Run()
+}
+
+// dirtyWorktree reports whether dir is inside a git worktree with uncommitted
+// or untracked files. A non-git directory is not considered dirty.
+func dirtyWorktree(dir string) bool {
+	if err := exec.Command("git", "-C", dir, "rev-parse", "--is-inside-work-tree").Run(); err != nil {
+		return false
+	}
+	out, err := exec.Command("git", "-C", dir, "status", "--porcelain").Output()
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(out)) != ""
 }
 
 // commitChanges commits the worker's tree on the current subtask branch,
@@ -641,20 +661,20 @@ func fileExists(path string) bool {
 }
 
 // isFastProviderFailure marks a model unusable for the rest of the run when it
-// fails almost immediately with a provider/auth/region error.
+// fails almost immediately with a provider/auth/region error. Only the OpenCode
+// process error/output counts; verification output never does.
 func isFastProviderFailure(res TaskResult) bool {
 	if res.Result == "pass" || res.WallTimeS == nil || *res.WallTimeS >= 30 {
 		return false
 	}
-	return isProviderError(res.Notes)
+	return res.providerFailure
 }
 
 func isProviderError(text string) bool {
 	lower := strings.ToLower(text)
 	for _, needle := range []string{
-		"no active subscription", "subscription", "unauthorized", "401", "403",
-		"invalid api key", "not available in your region", "privacy", "region",
-		"model not found", "providermodelnotfounderror",
+		"no active subscription", "unauthorized", "invalid api key",
+		"not available in your region", "model not found", "providermodelnotfounderror",
 	} {
 		if strings.Contains(lower, needle) {
 			return true

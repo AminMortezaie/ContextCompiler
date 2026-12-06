@@ -583,7 +583,8 @@ func TestCommandRunPassesContextFile(t *testing.T) {
 	})
 	var stdout, stderr bytes.Buffer
 	code := commandRun([]string{
-		"--plan", plan, "--log", filepath.Join(t.TempDir(), "runs.jsonl"), "--context", contextFile,
+		"--plan", plan, "--log", filepath.Join(t.TempDir(), "runs.jsonl"), "--dir", t.TempDir(),
+		"--context", contextFile,
 	}, &stdout, &stderr, runner)
 	if code != 0 {
 		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
@@ -638,7 +639,7 @@ func TestRunPlanSkipsUnavailableModel(t *testing.T) {
 		calls = append(calls, req.Subtask.ID+":"+req.Model)
 		if req.Model == "bad-model" {
 			wall := 0.5
-			return TaskResult{Result: "no_diff", FailReason: "other", WallTimeS: &wall, Notes: "401 unauthorized"}, nil
+			return TaskResult{Result: "no_diff", FailReason: "other", WallTimeS: &wall, Notes: "401 unauthorized", providerFailure: true}, nil
 		}
 		wall := 5.0
 		return TaskResult{Result: "pass", WallTimeS: &wall}, nil
@@ -659,6 +660,56 @@ func TestRunPlanSkipsUnavailableModel(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "unavailable") {
 		t.Fatalf("stdout should note the skip: %q", stdout.String())
+	}
+}
+
+func TestRunPlanRefusesDirtyWorktree(t *testing.T) {
+	dir := newRepo(t)
+	dirty := filepath.Join(dir, "user-dirty.txt")
+	if err := os.WriteFile(dirty, []byte("keep me\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	spec := &Spec{Subtasks: []Subtask{
+		{ID: "a", Description: "d", TargetFiles: []string{"a.go"}, EstTokens: 10},
+	}}
+	runner := funcRunner(func(context.Context, TaskRequest) (TaskResult, error) {
+		t.Fatal("runner must not start on a dirty worktree")
+		return TaskResult{}, nil
+	})
+	var stdout bytes.Buffer
+	_, err := RunPlanSummary(context.Background(), spec, RunOptions{
+		LogPath: filepath.Join(t.TempDir(), "runs.jsonl"), Agent: "tester", Project: "p",
+		TaskType: "logic", Difficulty: "routine", Dir: dir, BaseBranch: "main",
+	}, runner, &stdout)
+	if err == nil || !strings.Contains(err.Error(), "refuse to run on a dirty worktree") {
+		t.Fatalf("err=%v", err)
+	}
+	if _, statErr := os.Stat(dirty); statErr != nil {
+		t.Fatalf("dirty file was removed: %v", statErr)
+	}
+}
+
+func TestIsFastProviderFailureIgnoresVerificationOutput(t *testing.T) {
+	wall := 0.4
+	res := TaskResult{
+		Result: "fail", WallTimeS: &wall,
+		Notes: "verify: go test ./...: --- FAIL: TestRegion status 403",
+	}
+	if isFastProviderFailure(res) {
+		t.Fatalf("verification output marked the model unavailable: %q", res.Notes)
+	}
+}
+
+func TestIsProviderErrorMatchesSpecificPhrases(t *testing.T) {
+	for _, text := range []string{"not available in your region", "invalid api key"} {
+		if !isProviderError(text) {
+			t.Fatalf("%q should match a provider error", text)
+		}
+	}
+	for _, text := range []string{"TestRegion", "status 403"} {
+		if isProviderError(text) {
+			t.Fatalf("%q should not match a provider error", text)
+		}
 	}
 }
 
