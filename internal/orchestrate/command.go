@@ -187,6 +187,12 @@ func commandRun(args []string, stdout, stderr io.Writer, runner Runner) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	abs, err := filepath.Abs(*dir)
+	if err != nil {
+		fmt.Fprintf(stderr, "cc run: %v\n", err)
+		return 1
+	}
+	*dir = abs
 	if *project == "" {
 		*project = defaultProject(*dir)
 	}

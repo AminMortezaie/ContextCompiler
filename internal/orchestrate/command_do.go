@@ -53,6 +53,19 @@ func commandDo(args []string, stdout, stderr io.Writer, plan PlanFunc, runner Ru
 		}
 		return 2
 	}
+	abs, err := filepath.Abs(*repo)
+	if err != nil {
+		fmt.Fprintf(stderr, "cc do: %v\n", err)
+		return 1
+	}
+	*repo = abs
+	if *dir != "" {
+		if abs, err = filepath.Abs(*dir); err != nil {
+			fmt.Fprintf(stderr, "cc do: %v\n", err)
+			return 1
+		}
+		*dir = abs
+	}
 	if *project == "" {
 		*project = defaultProject(*repo)
 	}

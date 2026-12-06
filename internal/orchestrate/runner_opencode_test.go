@@ -233,6 +233,34 @@ func TestOpenCodeRunnerVerificationFailureFails(t *testing.T) {
 	}
 }
 
+func TestOpenCodeRunnerVerificationNoteUsesOutputTail(t *testing.T) {
+	dir := newRepo(t)
+	bin := fakeOpenCode(t)
+	t.Setenv("CC_FAKE_TOUCH", filepath.Join(dir, "touched.txt"))
+
+	cmd := `printf 'useless%s\n' '-start-marker'; i=0; while [ $i -lt 100 ]; do printf 'padding-%s\n' "$i"; i=$((i+1)); done; printf 'TAIL%s\n' '-MARKER-42'; exit 1`
+	r := &OpenCodeRunner{Bin: bin, Dir: dir}
+	res, err := r.RunTask(context.Background(), TaskRequest{
+		Subtask: Subtask{ID: "t1", Description: "d", TargetFiles: []string{"touched.txt"}, TestCmd: cmd},
+		Model:   "m", Branch: "cc/run/t1", BaseBranch: "main", Dir: dir, Attempt: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Result != "fail" {
+		t.Fatalf("result=%q notes=%q", res.Result, res.Notes)
+	}
+	if !strings.Contains(res.Notes, "TAIL-MARKER-42") {
+		t.Fatalf("notes should include the output tail: %q", res.Notes)
+	}
+	if strings.Contains(res.Notes, "useless-start-marker") {
+		t.Fatalf("notes should not keep the useless first line: %q", res.Notes)
+	}
+	if strings.Contains(res.Notes, "\n") {
+		t.Fatalf("notes should be a single line: %q", res.Notes)
+	}
+}
+
 func TestOpenCodeRunnerTimeoutAcceptedWhenVerificationPasses(t *testing.T) {
 	dir := newRepo(t)
 	bin := fakeOpenCode(t)
@@ -372,6 +400,33 @@ func TestModelEnvSelection(t *testing.T) {
 	}
 }
 
+func TestChildEnvSetsSinglePWD(t *testing.T) {
+	t.Setenv("PWD", "/stale/place")
+	dir := t.TempDir()
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(cwd, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	env := childEnv("other/model", rel)
+	var pwds []string
+	for _, e := range env {
+		if strings.HasPrefix(e, "PWD=") {
+			pwds = append(pwds, strings.TrimPrefix(e, "PWD="))
+		}
+	}
+	if len(pwds) != 1 {
+		t.Fatalf("PWD entries=%v want exactly one", pwds)
+	}
+	if pwds[0] != dir {
+		t.Fatalf("PWD=%q want absolute %q", pwds[0], dir)
+	}
+}
+
 func envValue(env []string, key string) (string, bool) {
 	prefix := key + "="
 	for i := len(env) - 1; i >= 0; i-- {
@@ -443,6 +498,15 @@ func TestOpenCodeRunnerAttachesContextAndPromptFiles(t *testing.T) {
 	}
 	if !foundContext {
 		t.Fatalf("context file missing from argv: %v", got)
+	}
+	foundDir := false
+	for i, a := range got {
+		if a == "--dir" && i+1 < len(got) && got[i+1] == dir {
+			foundDir = true
+		}
+	}
+	if !foundDir {
+		t.Fatalf("--dir %q missing from argv: %v", dir, got)
 	}
 	pb, err := os.ReadFile(promptCopy)
 	if err != nil {

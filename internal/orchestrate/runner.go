@@ -410,6 +410,9 @@ func (r *OpenCodeRunner) RunTask(ctx context.Context, req TaskRequest) (TaskResu
 	if dir == "" {
 		dir = "."
 	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
 	if err := ensureBranch(dir, req.Branch, req.BaseBranch); err != nil {
 		return TaskResult{Result: "error", FailReason: "other", Notes: err.Error()}, nil
 	}
@@ -431,13 +434,13 @@ func (r *OpenCodeRunner) RunTask(ctx context.Context, req TaskRequest) (TaskResu
 		return TaskResult{Result: "error", FailReason: "other", Notes: err.Error()}, nil
 	}
 	defer os.Remove(promptPath)
-	args := []string{"run", "--auto", "--model", req.Model, "-f", promptPath}
+	args := []string{"run", "--auto", "--model", req.Model, "--dir", dir, "-f", promptPath}
 	if req.ContextFile != "" {
 		args = append(args, "-f", req.ContextFile)
 	}
 	args = append(args, "--", WorkerBriefMessage)
 	start := time.Now()
-	out, err := captureOpenCode(runCtx, r.Bin, dir, childEnv(req.Model), args...)
+	out, err := captureOpenCode(runCtx, r.Bin, dir, childEnv(req.Model, dir), args...)
 	wall := time.Since(start).Seconds()
 	res := TaskResult{WallTimeS: &wall}
 	text := strings.TrimSpace(string(out))
@@ -551,12 +554,21 @@ func runVerification(ctx context.Context, req TaskRequest, dir string) (ran, ok 
 	out, err := cmd.CombinedOutput()
 	note = "verify: " + strings.Join(argv, " ")
 	if err != nil {
-		if tail := lastLine(string(out)); tail != "" {
+		if tail := outputTail(out, 400); tail != "" {
 			note += ": " + tail
 		}
 		return true, false, note
 	}
 	return true, true, note
+}
+
+// outputTail keeps the last max bytes of command output on one trimmed line so
+// a failure note shows what actually went wrong instead of the first line.
+func outputTail(b []byte, max int) string {
+	if len(b) > max {
+		b = b[len(b)-max:]
+	}
+	return strings.TrimSpace(strings.Join(strings.Fields(string(b)), " "))
 }
 
 // verificationCommand picks a focused command: an explicit test_cmd, then Go
@@ -670,8 +682,15 @@ func modelEnv(model string, base []string, getenv func(string) string) []string 
 	return base
 }
 
-func childEnv(model string) []string {
-	return modelEnv(model, os.Environ(), os.Getenv)
+func childEnv(model, dir string) []string {
+	env := modelEnv(model, os.Environ(), os.Getenv)
+	if dir != "" {
+		if abs, err := filepath.Abs(dir); err == nil {
+			dir = abs
+		}
+		env = setEnv(env, "PWD", dir)
+	}
+	return env
 }
 
 func setEnv(base []string, key, value string) []string {

@@ -593,6 +593,38 @@ func TestCommandRunPassesContextFile(t *testing.T) {
 	}
 }
 
+func TestCommandRunResolvesRelativeDir(t *testing.T) {
+	spec := &Spec{Subtasks: []Subtask{{ID: "a", Description: "d", TargetFiles: []string{"a.go"}, EstTokens: 10}}}
+	plan := writeSpecFile(t, spec)
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	rel, err := filepath.Rel(cwd, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	runner := funcRunner(func(_ context.Context, req TaskRequest) (TaskResult, error) {
+		got = req.Dir
+		return TaskResult{Result: "pass"}, nil
+	})
+	var stdout, stderr bytes.Buffer
+	code := commandRun([]string{
+		"--plan", plan, "--log", filepath.Join(t.TempDir(), "runs.jsonl"), "--dir", rel,
+	}, &stdout, &stderr, runner)
+	if code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	if !filepath.IsAbs(got) {
+		t.Fatalf("runner dir=%q must be absolute", got)
+	}
+	if got != dir {
+		t.Fatalf("runner dir=%q want=%q", got, dir)
+	}
+}
+
 func intPtr(v int) *int { return &v }
 
 func TestRunPlanSkipsUnavailableModel(t *testing.T) {

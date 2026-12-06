@@ -43,7 +43,7 @@ func PlannerPrompt(task, contextText string) string {
 }
 
 func (p *OpenCodePlanner) Plan(ctx context.Context, task, contextText string) (PlanDraft, error) {
-	out, err := captureOpenCode(ctx, p.Bin, p.Dir, childEnv(p.Model), "run", "--auto", "--model", p.Model, PlannerPrompt(task, contextText))
+	out, err := captureOpenCode(ctx, p.Bin, p.Dir, childEnv(p.Model, p.Dir), "run", "--auto", "--model", p.Model, PlannerPrompt(task, contextText))
 	if err != nil {
 		p.logCall("fail", err)
 		return PlanDraft{}, fmt.Errorf("planner: %w", err)
