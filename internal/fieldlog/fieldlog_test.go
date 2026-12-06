@@ -240,6 +240,43 @@ func TestFixtureCountsReasoningAsOutput(t *testing.T) {
 	}
 }
 
+func TestDefaultLogPath(t *testing.T) {
+	custom := filepath.Join(t.TempDir(), "custom.jsonl")
+	t.Setenv("CC_FIELD_LOG", custom)
+	if got := DefaultLogPath(); got != custom {
+		t.Fatalf("env path = %q, want %q", got, custom)
+	}
+
+	t.Setenv("CC_FIELD_LOG", "")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	want := filepath.Join(home, ".cc", "runs.jsonl")
+	if got := DefaultLogPath(); got != want {
+		t.Fatalf("default = %q, want %q (box-only path must not be the default)", got, want)
+	}
+}
+
+func TestAppendCreatesParent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing", "dir", "runs.jsonl")
+	rec := NewRecord()
+	rec.Agent = "tester"
+	rec.RunID = "run-1"
+	if err := Append(path, rec); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var row map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(string(b))), &row); err != nil {
+		t.Fatal(err)
+	}
+	if row["run_id"] != "run-1" {
+		t.Fatalf("row = %v", row)
+	}
+}
+
 func removeFlag(args []string, name string) []string {
 	out := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
