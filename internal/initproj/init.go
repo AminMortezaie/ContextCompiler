@@ -14,10 +14,12 @@ import (
 
 // Options controls one init run.
 type Options struct {
-	Out, Log    string
-	NoSummarize bool
-	Force       bool
-	summarizer  Summarizer
+	Out, Log         string
+	NoSummarize      bool
+	Force            bool
+	MaxFileBytes     int64
+	NoDefaultIgnores bool
+	summarizer       Summarizer
 }
 
 type runStats struct {
@@ -57,7 +59,10 @@ func run(ctx context.Context, root string, opts Options) (runStats, error) {
 		return st, err
 	}
 
-	scan, err := Scan(root)
+	scan, err := ScanWithOptions(root, ScanOptions{
+		NoDefaultIgnores: opts.NoDefaultIgnores,
+		MaxFileBytes:     opts.MaxFileBytes,
+	})
 	if err != nil {
 		return fail(err)
 	}

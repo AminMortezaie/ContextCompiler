@@ -406,3 +406,75 @@ func TestCommand(t *testing.T) {
 		}
 	})
 }
+
+func TestCommandDefaultIgnoreFlags(t *testing.T) {
+	root := writeScanTree(t, map[string]string{
+		"main.go":           "package main\n",
+		"package-lock.json": "{}\n",
+		"big.js":            strings.Repeat("a", 200),
+	})
+	readFiles := func(out string) map[string]bool {
+		data, err := os.ReadFile(filepath.Join(out, "context.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload contextJSON
+		if err := json.Unmarshal(data, &payload); err != nil {
+			t.Fatal(err)
+		}
+		got := make(map[string]bool, len(payload.Files))
+		for _, f := range payload.Files {
+			got[f.Path] = true
+		}
+		return got
+	}
+
+	var stdout, stderr bytes.Buffer
+	out := t.TempDir()
+	if code := Command([]string{root, "--no-summarize", "--out", out, "--log", filepath.Join(t.TempDir(), "log.jsonl")}, &stdout, &stderr); code != 0 {
+		t.Fatalf("default exit = %d; stderr=%s", code, stderr.String())
+	}
+	got := readFiles(out)
+	if !got["main.go"] || !got["big.js"] || got["package-lock.json"] {
+		t.Fatalf("default ignore flags wrong: %v", got)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	out = t.TempDir()
+	if code := Command([]string{
+		root, "--no-summarize", "--out", out, "--log", filepath.Join(t.TempDir(), "log.jsonl"),
+		"--no-default-ignores", "--max-file-bytes", "100",
+	}, &stdout, &stderr); code != 0 {
+		t.Fatalf("no-default exit = %d; stderr=%s", code, stderr.String())
+	}
+	got = readFiles(out)
+	if !got["main.go"] || !got["package-lock.json"] || !got["big.js"] {
+		t.Fatalf("no-default ignore flags wrong: %v", got)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	out = t.TempDir()
+	if code := Command([]string{
+		root, "--no-summarize", "--out", out, "--log", filepath.Join(t.TempDir(), "log.jsonl"),
+		"--max-file-bytes", "100",
+	}, &stdout, &stderr); code != 0 {
+		t.Fatalf("max-bytes exit = %d; stderr=%s", code, stderr.String())
+	}
+	got = readFiles(out)
+	if !got["main.go"] || got["package-lock.json"] || got["big.js"] {
+		t.Fatalf("max-file-bytes flag wrong: %v", got)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Command([]string{"-h"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("help exit = %d", code)
+	}
+	for _, flag := range []string{"no-default-ignores", "max-file-bytes"} {
+		if !strings.Contains(stderr.String(), flag) {
+			t.Fatalf("help does not document -%s:\n%s", flag, stderr.String())
+		}
+	}
+}

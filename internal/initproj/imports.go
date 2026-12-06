@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -78,6 +79,44 @@ func parsePythonLine(line string) []string {
 	return nil
 }
 
+// JavaScriptParser extracts ES import / dynamic import / CommonJS require
+// specifiers. It is regex-based so it also handles .jsx/.ts/.tsx files.
+type JavaScriptParser struct{}
+
+var jsSpecRe = regexp.MustCompile(`(?m)(?:import\s+(?:[^'"();]*?\s+from\s+)?|require\s*\(\s*|import\s*\(\s*)["']([^"']+)["']`)
+
+func (JavaScriptParser) ParseImports(_ string, src []byte) ([]string, error) {
+	matches := jsSpecRe.FindAllStringSubmatch(string(src), -1)
+	out := make([]string, 0, len(matches))
+	for _, m := range matches {
+		if len(m) > 1 && m[1] != "" {
+			out = append(out, m[1])
+		}
+	}
+	return out, nil
+}
+
+// HTMLParser extracts relative <script src> and <link href> asset references.
+type HTMLParser struct{}
+
+var (
+	htmlScriptRe = regexp.MustCompile(`(?i)<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']`)
+	htmlLinkRe   = regexp.MustCompile(`(?i)<link\b[^>]*\bhref\s*=\s*["']([^"']+)["']`)
+)
+
+func (HTMLParser) ParseImports(_ string, src []byte) ([]string, error) {
+	s := string(src)
+	var out []string
+	for _, re := range []*regexp.Regexp{htmlScriptRe, htmlLinkRe} {
+		for _, m := range re.FindAllStringSubmatch(s, -1) {
+			if len(m) > 1 && m[1] != "" {
+				out = append(out, m[1])
+			}
+		}
+	}
+	return out, nil
+}
+
 // ParserFor returns the parser for a scanned language.
 func ParserFor(lang string) (Parser, bool) {
 	switch lang {
@@ -85,6 +124,10 @@ func ParserFor(lang string) (Parser, bool) {
 		return GoParser{}, true
 	case "python":
 		return PythonParser{}, true
+	case "javascript", "typescript":
+		return JavaScriptParser{}, true
+	case "html":
+		return HTMLParser{}, true
 	}
 	return nil, false
 }
@@ -153,6 +196,10 @@ func (r *resolver) resolve(importer, raw string) (string, bool) {
 		return r.resolveGo(raw)
 	case "python":
 		return r.resolvePython(importer, raw)
+	case "javascript", "typescript":
+		return r.resolveJS(importer, raw)
+	case "html":
+		return r.resolveHTML(importer, raw)
 	}
 	return "", false
 }
@@ -219,6 +266,75 @@ func (r *resolver) resolvePython(importer, raw string) (string, bool) {
 		return "file:" + file, true
 	}
 	return r.packageTarget(candidate)
+}
+
+var jsResolveExts = []string{".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"}
+
+func (r *resolver) resolveJS(importer, raw string) (string, bool) {
+	raw = stripQuery(raw)
+	if raw == "" || (!strings.HasPrefix(raw, "./") && !strings.HasPrefix(raw, "../")) {
+		return "", false
+	}
+	base := path.Clean(path.Join(path.Dir(importer), raw))
+	if base == "." || strings.HasPrefix(base, "../") {
+		return "", false
+	}
+	return r.fileOrIndex("file:"+base, base)
+}
+
+// htmlAssetExts are the asset types HTML files link as import-graph edges.
+var htmlAssetExts = map[string]bool{
+	".css": true, ".js": true, ".mjs": true, ".cjs": true,
+}
+
+func (r *resolver) resolveHTML(importer, raw string) (string, bool) {
+	raw = strings.TrimSpace(stripQuery(raw))
+	if raw == "" || strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "#") {
+		return "", false
+	}
+	low := strings.ToLower(raw)
+	for _, prefix := range []string{"http:", "https:", "//", "data:", "mailto:", "tel:", "javascript:"} {
+		if strings.HasPrefix(low, prefix) {
+			return "", false
+		}
+	}
+	base := path.Clean(path.Join(path.Dir(importer), raw))
+	if base == "." || strings.HasPrefix(base, "../") {
+		return "", false
+	}
+	if !htmlAssetExts[strings.ToLower(path.Ext(base))] {
+		return "", false
+	}
+	if !r.files[base] {
+		return "", false
+	}
+	return "file:" + base, true
+}
+
+// fileOrIndex resolves a JS specifier, trying the exact path, common source
+// extensions, and directory index files.
+func (r *resolver) fileOrIndex(prefix, base string) (string, bool) {
+	if r.files[base] {
+		return prefix, true
+	}
+	for _, ext := range jsResolveExts {
+		if r.files[base+ext] {
+			return "file:" + base + ext, true
+		}
+	}
+	for _, ext := range jsResolveExts {
+		if r.files[base+"/index"+ext] {
+			return "file:" + base + "/index" + ext, true
+		}
+	}
+	return "", false
+}
+
+func stripQuery(raw string) string {
+	if i := strings.IndexAny(raw, "?#"); i >= 0 {
+		return raw[:i]
+	}
+	return raw
 }
 
 func (r *resolver) packageTarget(dir string) (string, bool) {

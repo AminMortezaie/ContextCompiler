@@ -2,12 +2,30 @@ package compiler
 
 import (
 	"fmt"
+	"path"
 	"sort"
 	"strings"
 
 	"github.com/aminmortezaie/contextcompiler/internal/memory"
+	"github.com/aminmortezaie/contextcompiler/internal/state"
 	"github.com/aminmortezaie/contextcompiler/internal/tokens"
 )
+
+// reservedBudgetShare is the fraction of the token budget held back for test
+// files related to retrieved sources and for frontend/template files, so dense
+// recurrent source files cannot crowd them out.
+const reservedBudgetShare = 0.30
+
+// frontendExts are non-Python/non-Go source types that belong in the reserve:
+// CSS/HTML/JS/TS and template languages.
+var frontendExts = map[string]bool{
+	".css": true, ".html": true, ".htm": true,
+	".js": true, ".mjs": true, ".cjs": true, ".jsx": true,
+	".ts": true, ".tsx": true,
+	".vue": true, ".svelte": true,
+	".tmpl": true, ".tpl": true, ".hbs": true, ".handlebars": true,
+	".ejs": true, ".erb": true, ".liquid": true, ".j2": true, ".jinja": true,
+}
 
 type packResult struct {
 	text     string
@@ -38,7 +56,8 @@ func (c packCand) auditID() string {
 }
 
 // budgetPack density-packs nodes, then incident edges (fact snippets), then
-// episode provenance snippets, under the same token budget.
+// episode provenance snippets, under the same token budget. A share of the
+// budget is reserved for related test files and frontend/template files.
 func budgetPack(ranked []scoredEnt, edges []memory.Edge, episodes []memory.Episode, tokenBudget int, rankOrderOnly bool) packResult {
 	cands := make([]packCand, 0, len(ranked)+len(edges)+len(episodes))
 	for _, r := range ranked {
@@ -102,6 +121,31 @@ func budgetPack(ranked []scoredEnt, edges []memory.Edge, episodes []memory.Episo
 		})
 	}
 
+	var nodes, others []packCand
+	for _, c := range cands {
+		if c.kind == "node" {
+			nodes = append(nodes, c)
+		} else {
+			others = append(others, c)
+		}
+	}
+
+	sourceStems, sourceTokens := retrievedSourceIndex(nodes)
+	var normal, reserved []packCand
+	for _, c := range nodes {
+		if isReserveNode(c, sourceStems, sourceTokens) {
+			reserved = append(reserved, c)
+		} else {
+			normal = append(normal, c)
+		}
+	}
+
+	reserveCap := 0
+	if len(reserved) > 0 && tokenBudget > 0 {
+		reserveCap = int(float64(tokenBudget) * reservedBudgetShare)
+	}
+	normalLimit := tokenBudget - reserveCap
+
 	var b strings.Builder
 	used := 0
 	var selected []string
@@ -109,29 +153,7 @@ func budgetPack(ranked []scoredEnt, edges []memory.Edge, episodes []memory.Episo
 	var fit []AuditEntry
 	selectedSet := make(map[string]bool)
 
-	for _, c := range cands {
-		if c.kind == "edge" && used > 0 && !selectedSet[c.edge.FromID] && !selectedSet[c.edge.ToID] {
-			continue
-		}
-		if used+c.tok > tokenBudget && used > 0 {
-			reason := fmt.Sprintf("budget-fit drop density=%.4f", c.density)
-			if rankOrderOnly {
-				reason = "rank-order budget drop"
-			}
-			id := c.auditID()
-			if id == "" {
-				continue
-			}
-			a := AuditEntry{ID: id, Action: "exclude", Reason: reason, Score: c.score, Source: c.source}
-			if c.kind == "edge" {
-				a.EdgeID = c.edge.ID
-			}
-			if c.kind == "snippet" {
-				a.EpisodeID = c.ep.ID
-			}
-			fit = append(fit, a)
-			continue
-		}
+	keep := func(c packCand) {
 		b.WriteString(c.text)
 		used += c.tok
 		switch c.kind {
@@ -160,5 +182,173 @@ func budgetPack(ranked []scoredEnt, edges []memory.Edge, episodes []memory.Episo
 			})
 		}
 	}
+
+	drop := func(c packCand) {
+		reason := fmt.Sprintf("budget-fit drop density=%.4f", c.density)
+		if rankOrderOnly {
+			reason = "rank-order budget drop"
+		}
+		id := c.auditID()
+		if id == "" {
+			return
+		}
+		a := AuditEntry{ID: id, Action: "exclude", Reason: reason, Score: c.score, Source: c.source}
+		if c.kind == "edge" {
+			a.EdgeID = c.edge.ID
+		}
+		if c.kind == "snippet" {
+			a.EpisodeID = c.ep.ID
+		}
+		fit = append(fit, a)
+	}
+
+	// Phase 1: ordinary nodes may only use the non-reserved share.
+	var overflow []packCand
+	for _, c := range normal {
+		if used+c.tok > normalLimit && used > 0 {
+			overflow = append(overflow, c)
+			continue
+		}
+		keep(c)
+	}
+	// Phase 2: test/frontend reserve candidates.
+	for _, c := range reserved {
+		if used+c.tok > tokenBudget && used > 0 {
+			drop(c)
+			continue
+		}
+		keep(c)
+	}
+	// Phase 3: leftovers if the reserve was not fully consumed.
+	for _, c := range overflow {
+		if used+c.tok > tokenBudget && used > 0 {
+			drop(c)
+			continue
+		}
+		keep(c)
+	}
+	// Phase 4: incident edges and episode snippets.
+	for _, c := range others {
+		if c.kind == "edge" && used > 0 && !selectedSet[c.edge.FromID] && !selectedSet[c.edge.ToID] {
+			continue
+		}
+		if used+c.tok > tokenBudget && used > 0 {
+			drop(c)
+			continue
+		}
+		keep(c)
+	}
+
 	return packResult{text: b.String(), selected: selected, edges: packedEdges, audit: fit}
+}
+
+// entityFilePath returns a repo-relative path for file-backed entities.
+func entityFilePath(e state.Entity) string {
+	if p, ok := strings.CutPrefix(e.ID, "file:"); ok {
+		return p
+	}
+	t := e.Title
+	if t != "" && !strings.ContainsAny(t, " \t") && path.Ext(t) != "" {
+		return t
+	}
+	return ""
+}
+
+// retrievedSourceIndex gathers the stems and path tokens of retrieved,
+// non-test file entities so related test files can be identified.
+func retrievedSourceIndex(nodes []packCand) (map[string]bool, map[string]bool) {
+	stems := make(map[string]bool)
+	tokens := make(map[string]bool)
+	for _, c := range nodes {
+		p := entityFilePath(c.e)
+		if p == "" || isTestPath(p) {
+			continue
+		}
+		stems[sourceStem(p)] = true
+		for _, t := range pathTokens(p) {
+			tokens[t] = true
+		}
+	}
+	return stems, tokens
+}
+
+func isReserveNode(c packCand, sourceStems, sourceTokens map[string]bool) bool {
+	p := entityFilePath(c.e)
+	if p == "" {
+		return false
+	}
+	ext := strings.ToLower(path.Ext(p))
+	if isTestPath(p) {
+		if sourceStems[testStem(p)] {
+			return true
+		}
+		for _, t := range pathTokens(p) {
+			if sourceTokens[t] {
+				return true
+			}
+		}
+		return false
+	}
+	return ext != ".py" && ext != ".go" && frontendExts[ext]
+}
+
+func isTestPath(p string) bool {
+	low := strings.ToLower(filepathSlash(p))
+	base := path.Base(low)
+	dir := path.Dir(low)
+	for _, seg := range strings.Split(dir, "/") {
+		switch seg {
+		case "test", "tests", "__tests__", "spec", "specs":
+			return true
+		}
+	}
+	if strings.HasPrefix(base, "test_") || strings.HasPrefix(base, "spec_") {
+		return true
+	}
+	for _, marker := range []string{"_test.", ".test.", "_spec.", ".spec."} {
+		if strings.Contains(base, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func sourceStem(p string) string {
+	base := path.Base(strings.ToLower(filepathSlash(p)))
+	if i := strings.LastIndex(base, "."); i > 0 {
+		base = base[:i]
+	}
+	return base
+}
+
+func testStem(p string) string {
+	stem := sourceStem(p)
+	stem = strings.TrimPrefix(stem, "test_")
+	stem = strings.TrimPrefix(stem, "spec_")
+	stem = strings.TrimSuffix(stem, "_test")
+	stem = strings.TrimSuffix(stem, "_spec")
+	stem = strings.TrimSuffix(stem, ".test")
+	stem = strings.TrimSuffix(stem, ".spec")
+	return stem
+}
+
+func pathTokens(p string) []string {
+	var out []string
+	for _, part := range strings.FieldsFunc(strings.ToLower(filepathSlash(p)), func(r rune) bool {
+		return r == '/' || r == '_' || r == '-' || r == '.'
+	}) {
+		if len(part) < 3 {
+			continue
+		}
+		switch part {
+		case "test", "tests", "spec", "specs", "src", "lib", "index", "main", "file", "files":
+			continue
+		}
+		out = append(out, part)
+	}
+	return out
+}
+
+func filepathSlash(p string) string {
+	return strings.ReplaceAll(p, "\\", "/")
 }
