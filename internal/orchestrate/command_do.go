@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/aminmortezaie/contextcompiler/internal/compilecmd"
 	"github.com/aminmortezaie/contextcompiler/internal/fieldlog"
@@ -41,6 +42,9 @@ func commandDo(args []string, stdout, stderr io.Writer, plan PlanFunc, runner Ru
 	baseBranch := fs.String("base-branch", "main", "branch to create subtask branches from")
 	bin := fs.String("opencode-bin", "", "opencode binary")
 	dir := fs.String("dir", "", "working directory for opencode run (default -repo)")
+	timeout := fs.Duration("timeout", 10*time.Minute, "per-attempt OpenCode timeout")
+	verifyTimeout := fs.Duration("verify-timeout", 300*time.Second, "per-attempt verification timeout")
+	noVerify := fs.Bool("no-verify", false, "skip verification and use the diff check")
 	if err := fs.Parse(reorderDoArgs(args)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -155,6 +159,7 @@ func commandDo(args []string, stdout, stderr io.Writer, plan PlanFunc, runner Ru
 		LogPath: *logPath, Pricing: table, BaselineModel: *baselineModel,
 		Agent: "cc", Project: "context-compiler", TaskType: "logic", Difficulty: "routine",
 		Dir: workDir, BaseBranch: *baseBranch, DryRun: *dryRun,
+		Timeout: *timeout, VerifyTimeout: *verifyTimeout, NoVerify: *noVerify,
 	}
 	if runner == nil && !*dryRun {
 		runner = &OpenCodeRunner{Bin: *bin, Dir: workDir}
@@ -359,6 +364,8 @@ func reorderDoArgs(args []string) []string {
 		"-base-branch": true, "--base-branch": true,
 		"-opencode-bin": true, "--opencode-bin": true,
 		"-dir": true, "--dir": true,
+		"-timeout": true, "--timeout": true,
+		"-verify-timeout": true, "--verify-timeout": true,
 	}
 	flags := make([]string, 0, len(args))
 	positional := make([]string, 0, 1)

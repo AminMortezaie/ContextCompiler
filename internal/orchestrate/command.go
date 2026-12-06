@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"time"
 
 	"github.com/aminmortezaie/contextcompiler/internal/fieldlog"
 	"github.com/aminmortezaie/contextcompiler/internal/pricing"
@@ -152,6 +153,9 @@ func commandRun(args []string, stdout, stderr io.Writer, runner Runner) int {
 	startModel := fs.String("start-model", "", "start at this ladder model")
 	dryRun := fs.Bool("dry-run", false, "print planned attempts without running anything")
 	bin := fs.String("opencode-bin", "", "opencode binary")
+	timeout := fs.Duration("timeout", 10*time.Minute, "per-attempt OpenCode timeout")
+	verifyTimeout := fs.Duration("verify-timeout", 300*time.Second, "per-attempt verification timeout")
+	noVerify := fs.Bool("no-verify", false, "skip verification and use the diff check")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -189,6 +193,7 @@ func commandRun(args []string, stdout, stderr io.Writer, runner Runner) int {
 		Agent: *agent, Project: *project, TaskType: *taskType, Difficulty: *difficulty,
 		Dir: *dir, BaseBranch: *baseBranch, StartModel: *startModel,
 		AllowKimi: *allowKimi, DryRun: *dryRun,
+		Timeout: *timeout, VerifyTimeout: *verifyTimeout, NoVerify: *noVerify,
 	}
 	if runner == nil && !*dryRun {
 		runner = &OpenCodeRunner{Bin: *bin, Dir: *dir}

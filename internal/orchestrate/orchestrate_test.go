@@ -569,3 +569,38 @@ func TestCommandRunFakeRunnerWritesLogRows(t *testing.T) {
 }
 
 func intPtr(v int) *int { return &v }
+
+func TestRunPlanSkipsUnavailableModel(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "runs.jsonl")
+	spec := &Spec{Subtasks: []Subtask{
+		{ID: "a", Description: "d", TargetFiles: []string{"a.go"}, EstTokens: 10},
+		{ID: "b", Description: "d", TargetFiles: []string{"b.go"}, EstTokens: 10},
+	}}
+	var calls []string
+	runner := funcRunner(func(_ context.Context, req TaskRequest) (TaskResult, error) {
+		calls = append(calls, req.Subtask.ID+":"+req.Model)
+		if req.Model == "bad-model" {
+			wall := 0.5
+			return TaskResult{Result: "no_diff", FailReason: "other", WallTimeS: &wall, Notes: "401 unauthorized"}, nil
+		}
+		wall := 5.0
+		return TaskResult{Result: "pass", WallTimeS: &wall}, nil
+	})
+	var stdout bytes.Buffer
+	err := RunPlan(context.Background(), spec, RunOptions{
+		LogPath: log, Pricing: testTable(t), BaselineModel: "anthropic/claude-sonnet-5.5",
+		Agent: "tester", Project: "p", TaskType: "logic", Difficulty: "routine",
+		Dir: t.TempDir(), BaseBranch: "main",
+		Ladder: []string{"bad-model", "good-model"},
+	}, runner, &stdout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"a:bad-model", "a:good-model", "b:good-model"}
+	if strings.Join(calls, ",") != strings.Join(want, ",") {
+		t.Fatalf("calls=%v want=%v", calls, want)
+	}
+	if !strings.Contains(stdout.String(), "unavailable") {
+		t.Fatalf("stdout should note the skip: %q", stdout.String())
+	}
+}

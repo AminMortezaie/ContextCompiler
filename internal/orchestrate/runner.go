@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -32,6 +33,12 @@ type TaskRequest struct {
 	Dir         string
 	Attempt     int
 	ParentRunID string
+	// Timeout bounds the OpenCode child process; zero uses the 10m default.
+	Timeout time.Duration
+	// VerifyTimeout bounds each verification command; zero uses 300s.
+	VerifyTimeout time.Duration
+	// NoVerify disables the verification step and falls back to the diff check.
+	NoVerify bool
 }
 
 type TaskResult struct {
@@ -66,6 +73,9 @@ type RunOptions struct {
 	StartModel    string
 	AllowKimi     bool
 	DryRun        bool
+	Timeout       time.Duration
+	VerifyTimeout time.Duration
+	NoVerify      bool
 }
 
 // Ladder returns the worker model order. Kimi is appended only when explicitly
@@ -147,15 +157,26 @@ func RunPlanSummary(ctx context.Context, spec *Spec, opts RunOptions, runner Run
 	}
 
 	var conflicted []string
+	unavailable := map[string]bool{}
 	for _, sub := range spec.Subtasks {
 		branch := branchName(runID, sub.ID)
 		parent := ""
 		passed := false
-		for i, model := range models {
+		available := make([]string, 0, len(models))
+		for _, m := range models {
+			if !unavailable[m] {
+				available = append(available, m)
+			}
+		}
+		if len(available) == 0 {
+			return summary, fmt.Errorf("subtask %s failed: every model is unavailable", sub.ID)
+		}
+		for i, model := range available {
 			attempt := i + 1
 			res, runErr := runner.RunTask(ctx, TaskRequest{
 				Subtask: sub, Model: model, Branch: branch, BaseBranch: opts.BaseBranch,
 				Dir: opts.Dir, Attempt: attempt, ParentRunID: parent,
+				Timeout: opts.Timeout, VerifyTimeout: opts.VerifyTimeout, NoVerify: opts.NoVerify,
 			})
 			if runErr != nil {
 				res = TaskResult{Result: "error", FailReason: "other", Notes: runErr.Error()}
@@ -169,6 +190,7 @@ func RunPlanSummary(ctx context.Context, spec *Spec, opts RunOptions, runner Run
 				conflicts, integrateErr = runner.Integrate(ctx, TaskRequest{
 					Subtask: sub, Model: model, Branch: branch, BaseBranch: opts.BaseBranch,
 					Dir: opts.Dir, Attempt: attempt, ParentRunID: parent,
+					Timeout: opts.Timeout, VerifyTimeout: opts.VerifyTimeout, NoVerify: opts.NoVerify,
 				})
 				if integrateErr == nil && conflicts > 0 {
 					conflicted = append(conflicted, fmt.Sprintf("%s (branch %s)", sub.ID, branch))
@@ -176,9 +198,13 @@ func RunPlanSummary(ctx context.Context, spec *Spec, opts RunOptions, runner Run
 			}
 			rec := buildAttemptRecord(sub, spec, opts, model, attempt, parent, res)
 			rec.Conflicts = &conflicts
-			if res.Result != "pass" && i+1 < len(models) {
-				next := models[i+1]
+			if res.Result != "pass" && i+1 < len(available) {
+				next := available[i+1]
 				rec.EscalatedTo = &next
+			}
+			if isFastProviderFailure(res) {
+				unavailable[model] = true
+				fmt.Fprintf(stdout, "model=%s unavailable for the rest of this run (provider/auth/region error)\n", model)
 			}
 			fieldlog.ComputeBaseline(rec, opts.Pricing, opts.BaselineModel)
 			if errs := fieldlog.Validate(rec); len(errs) > 0 {
@@ -336,31 +362,266 @@ func (r *OpenCodeRunner) RunTask(ctx context.Context, req TaskRequest) (TaskResu
 	if err := ensureBranch(dir, req.Branch, req.BaseBranch); err != nil {
 		return TaskResult{Result: "error", FailReason: "other", Notes: err.Error()}, nil
 	}
+	// A later ladder step must start from the base, not the previous model's
+	// dirty or committed attempt. The first attempt keeps any pre-existing tree.
+	if req.Attempt > 1 {
+		if err := resetToBase(dir, req.BaseBranch); err != nil {
+			return TaskResult{Result: "error", FailReason: "other", Notes: err.Error()}, nil
+		}
+	}
+	timeout := req.Timeout
+	if timeout <= 0 {
+		timeout = 10 * time.Minute
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	start := time.Now()
-	out, err := captureOpenCode(ctx, r.Bin, dir, "run", "--model", req.Model, WorkerPrompt(req.Subtask))
+	out, err := captureOpenCode(runCtx, r.Bin, dir, childEnv(req.Model), "run", "--auto", "--model", req.Model, WorkerPrompt(req.Subtask))
 	wall := time.Since(start).Seconds()
 	res := TaskResult{WallTimeS: &wall}
-	if ctx.Err() != nil {
-		res.Result = "timeout"
-		res.FailReason = "other"
-		res.Notes = ctx.Err().Error()
-		return res, nil
+	text := strings.TrimSpace(string(out))
+	var notes []string
+	if runCtx.Err() == context.DeadlineExceeded {
+		notes = append(notes, "timeout after "+timeout.String())
+	} else if ctx.Err() != nil {
+		notes = append(notes, "canceled: "+ctx.Err().Error())
 	}
 	if err != nil {
-		res.Result = "fail"
-		res.FailReason = "other"
-		res.Notes = strings.TrimSpace(err.Error())
-		return res, nil
+		notes = append(notes, strings.TrimSpace(err.Error()))
 	}
-	res.Notes = lastLine(string(out))
+	if text != "" {
+		notes = append(notes, lastLine(text))
+	}
 	if !hasChanges(dir, req.BaseBranch) {
 		res.Result = "no_diff"
 		res.FailReason = "other"
-	} else {
-		res.Result = "pass"
+		res.Notes = strings.Join(notes, "; ")
+		fillActuals(&res, dir, r.Bin)
+		return res, nil
 	}
+	ran, ok, verifyNote := runVerification(ctx, req, dir)
+	if verifyNote != "" {
+		notes = append(notes, verifyNote)
+	}
+	if ran && !ok {
+		res.Result = "fail"
+		res.FailReason = "other"
+		res.Notes = strings.Join(notes, "; ")
+		fillActuals(&res, dir, r.Bin)
+		return res, nil
+	}
+	// Passing work is committed before Integrate so the merge carries it.
+	if err := commitChanges(dir, req.Subtask, req.Model); err != nil {
+		res.Result = "error"
+		res.FailReason = "other"
+		res.Notes = strings.Join(append(notes, "commit: "+err.Error()), "; ")
+		fillActuals(&res, dir, r.Bin)
+		return res, nil
+	}
+	res.Result = "pass"
+	res.Notes = strings.Join(notes, "; ")
 	fillActuals(&res, dir, r.Bin)
 	return res, nil
+}
+
+// resetToBase makes the subtask worktree match its base between ladder steps.
+func resetToBase(dir, base string) error {
+	if base == "" {
+		return nil
+	}
+	if err := exec.Command("git", "-C", dir, "reset", "--hard", base).Run(); err != nil {
+		return err
+	}
+	return exec.Command("git", "-C", dir, "clean", "-fd").Run()
+}
+
+// commitChanges commits the worker's tree on the current subtask branch,
+// falling back to a local identity when the repo has none configured.
+func commitChanges(dir string, sub Subtask, model string) error {
+	if err := exec.Command("git", "-C", dir, "add", "-A").Run(); err != nil {
+		return err
+	}
+	args := []string{"-C", dir}
+	if strings.TrimSpace(gitConfig(dir, "user.name")) == "" {
+		args = append(args, "-c", "user.name=cc")
+	}
+	if strings.TrimSpace(gitConfig(dir, "user.email")) == "" {
+		args = append(args, "-c", "user.email=cc@localhost")
+	}
+	msg := fmt.Sprintf("cc: %s", sub.ID)
+	if model != "" {
+		msg += " (" + model + ")"
+	}
+	args = append(args, "commit", "-m", msg)
+	out, err := exec.Command("git", args...).CombinedOutput()
+	if err != nil && strings.Contains(string(out), "nothing to commit") {
+		return nil
+	}
+	return err
+}
+
+func gitConfig(dir, key string) string {
+	out, err := exec.Command("git", "-C", dir, "config", key).Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// runVerification executes the subtask's verification command when one can be
+// determined. ran is false when there is no detector and the caller falls back
+// to the diff check.
+func runVerification(ctx context.Context, req TaskRequest, dir string) (ran, ok bool, note string) {
+	if req.NoVerify {
+		return false, false, ""
+	}
+	argv := verificationCommand(req.Subtask, dir)
+	if len(argv) == 0 {
+		return false, false, ""
+	}
+	timeout := req.VerifyTimeout
+	if timeout <= 0 {
+		timeout = 300 * time.Second
+	}
+	vctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(vctx, argv[0], argv[1:]...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	note = "verify: " + strings.Join(argv, " ")
+	if err != nil {
+		if tail := lastLine(string(out)); tail != "" {
+			note += ": " + tail
+		}
+		return true, false, note
+	}
+	return true, true, note
+}
+
+// verificationCommand picks a focused command: an explicit test_cmd, then Go
+// tests for Go target files or a Go module, then Python test files. It returns
+// nil for JS test files and anything else, which keeps the diff fallback.
+func verificationCommand(sub Subtask, dir string) []string {
+	if cmd := strings.TrimSpace(sub.TestCmd); cmd != "" {
+		return []string{"sh", "-c", cmd}
+	}
+	goTarget := false
+	for _, f := range sub.TargetFiles {
+		if strings.HasSuffix(f, "_test.go") {
+			goTarget = true
+		}
+	}
+	if goTarget || fileExists(filepath.Join(dir, "go.mod")) {
+		return append([]string{"go", "test"}, goPackageDirs(sub.TargetFiles)...)
+	}
+	if tests := pythonTestFiles(sub.TargetFiles, dir); len(tests) > 0 {
+		return append([]string{"python3", "-m", "pytest", "-x", "-q"}, tests...)
+	}
+	return nil
+}
+
+func goPackageDirs(files []string) []string {
+	seen := map[string]bool{}
+	var dirs []string
+	for _, f := range files {
+		if !strings.HasSuffix(f, ".go") {
+			continue
+		}
+		d := filepath.Dir(f)
+		if d == "" {
+			d = "."
+		}
+		d = "./" + strings.TrimPrefix(d, "./")
+		if d == "./." {
+			d = "."
+		}
+		if seen[d] {
+			continue
+		}
+		seen[d] = true
+		dirs = append(dirs, d)
+	}
+	if len(dirs) == 0 {
+		return []string{"."}
+	}
+	return dirs
+}
+
+func pythonTestFiles(files []string, dir string) []string {
+	var tests []string
+	for _, f := range files {
+		base := filepath.Base(f)
+		if !strings.HasPrefix(base, "test_") || !strings.HasSuffix(base, ".py") {
+			continue
+		}
+		if !fileExists(filepath.Join(dir, f)) {
+			continue
+		}
+		tests = append(tests, f)
+	}
+	return tests
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// isFastProviderFailure marks a model unusable for the rest of the run when it
+// fails almost immediately with a provider/auth/region error.
+func isFastProviderFailure(res TaskResult) bool {
+	if res.Result == "pass" || res.WallTimeS == nil || *res.WallTimeS >= 30 {
+		return false
+	}
+	return isProviderError(res.Notes)
+}
+
+func isProviderError(text string) bool {
+	lower := strings.ToLower(text)
+	for _, needle := range []string{
+		"no active subscription", "subscription", "unauthorized", "401", "403",
+		"invalid api key", "not available in your region", "privacy", "region",
+		"model not found", "providermodelnotfounderror",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// modelEnv selects the API key like oc-run.sh; opencode-go models failed under cc because the child inherited the ambient OPENCODE_API_KEY instead of OPENCODE_API_KEY_3.
+func modelEnv(model string, base []string, getenv func(string) string) []string {
+	switch {
+	case strings.HasPrefix(model, "opencode-go/"):
+		if k := getenv("OPENCODE_API_KEY_3"); k != "" {
+			base = setEnv(base, "OPENCODE_API_KEY", k)
+		}
+	case strings.HasPrefix(model, "opencode/"), strings.HasPrefix(model, "zai/"):
+		k := getenv("OPENCODE_API_KEY")
+		if k == "" {
+			k = getenv("OPENCODE_API_KEY_2")
+		}
+		if k != "" {
+			base = setEnv(base, "OPENCODE_API_KEY", k)
+		}
+	}
+	return base
+}
+
+func childEnv(model string) []string {
+	return modelEnv(model, os.Environ(), os.Getenv)
+}
+
+func setEnv(base []string, key, value string) []string {
+	out := base[:0:0]
+	prefix := key + "="
+	for _, e := range base {
+		if !strings.HasPrefix(e, prefix) {
+			out = append(out, e)
+		}
+	}
+	return append(out, prefix+value)
 }
 
 // Integrate merges the passing subtask branch back into the base branch. A
@@ -400,36 +661,50 @@ func (r *OpenCodeRunner) Integrate(ctx context.Context, req TaskRequest) (int, e
 	return 0, nil
 }
 
-// captureOpenCode runs OpenCode with stdout redirected to a regular file. The
-// CLI does not reliably drain stdout when it is a pipe, so a temp file is used
-// instead (same pattern as fieldlog's export capture).
-func captureOpenCode(ctx context.Context, bin, dir string, args ...string) ([]byte, error) {
+// captureOpenCode runs OpenCode with stdout and stderr redirected to regular
+// files. The CLI does not reliably drain stdout when it is a pipe, and a stderr
+// pipe would make a timed-out child's lingering descendants block Wait.
+func captureOpenCode(ctx context.Context, bin, dir string, env []string, args ...string) ([]byte, error) {
 	f, err := os.CreateTemp("", "cc-opencode-*.out")
 	if err != nil {
 		return nil, err
 	}
 	path := f.Name()
 	defer os.Remove(path)
+	ef, err := os.CreateTemp("", "cc-opencode-*.err")
+	if err != nil {
+		f.Close()
+		os.Remove(path)
+		return nil, err
+	}
+	epath := ef.Name()
+	defer os.Remove(epath)
 
 	cmd := exec.CommandContext(ctx, fieldlog.ResolveOpenCodeBin(bin), args...)
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	cmd.Env = os.Environ()
-	var stderr bytes.Buffer
+	if env == nil {
+		env = os.Environ()
+	}
+	cmd.Env = env
 	cmd.Stdout = f
-	cmd.Stderr = &stderr
+	cmd.Stderr = ef
 
 	runErr := cmd.Run()
 	if err := f.Close(); err != nil && runErr == nil {
+		runErr = err
+	}
+	if err := ef.Close(); err != nil && runErr == nil {
 		runErr = err
 	}
 	out, readErr := os.ReadFile(path)
 	if readErr != nil {
 		return nil, readErr
 	}
+	stderr, _ := os.ReadFile(epath)
 	if runErr != nil {
-		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+		if msg := strings.TrimSpace(string(stderr)); msg != "" {
 			return out, fmt.Errorf("%v: %s", runErr, msg)
 		}
 		return out, runErr

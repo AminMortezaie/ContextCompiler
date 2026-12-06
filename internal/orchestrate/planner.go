@@ -22,8 +22,9 @@ func PlannerPrompt(task, contextText string) string {
 	var b strings.Builder
 	b.WriteString("You are the strong planner for a coding task. Split only when separate file sets can be worked on independently. ")
 	b.WriteString("Return one JSON object and no prose with this shape:\n")
-	b.WriteString(`{"subtasks":[{"id":"t1","description":"exact change","target_files":["path/to/file"],"est_tokens":1000}],"est_single_tokens":2000}`)
+	b.WriteString(`{"subtasks":[{"id":"t1","description":"exact change","target_files":["path/to/file"],"est_tokens":1000,"test_cmd":"go test ./pkg"}],"est_single_tokens":2000}`)
 	b.WriteString("\nUse exact repository-relative target file paths. est_tokens is an integer estimate. ")
+	b.WriteString("test_cmd is optional: when the change has a focused verification command, include the exact shell command. ")
 	b.WriteString("est_single_tokens is the estimated total for one agent doing all of it.\n\nTASK:\n")
 	b.WriteString(task)
 	if strings.TrimSpace(contextText) != "" {
@@ -34,7 +35,7 @@ func PlannerPrompt(task, contextText string) string {
 }
 
 func (p *OpenCodePlanner) Plan(ctx context.Context, task, contextText string) (PlanDraft, error) {
-	out, err := captureOpenCode(ctx, p.Bin, p.Dir, "run", "--model", p.Model, PlannerPrompt(task, contextText))
+	out, err := captureOpenCode(ctx, p.Bin, p.Dir, childEnv(p.Model), "run", "--auto", "--model", p.Model, PlannerPrompt(task, contextText))
 	if err != nil {
 		return PlanDraft{}, fmt.Errorf("planner: %w", err)
 	}

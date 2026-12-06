@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const fakeOpenCodeScript = `#!/bin/sh
@@ -16,6 +17,13 @@ case "$cmd" in
   run)
     if [ -n "$CC_FAKE_TOUCH" ]; then
       printf 'touched\n' > "$CC_FAKE_TOUCH"
+    fi
+    if [ -n "$CC_FAKE_SLEEP" ]; then
+      sleep "$CC_FAKE_SLEEP"
+    fi
+    if [ -n "$CC_FAKE_EXIT" ]; then
+      printf '%s\n' "$CC_FAKE_MSG"
+      exit "$CC_FAKE_EXIT"
     fi
     if [ -n "$CC_FAKE_LARGE" ]; then
       if [ ! -f /dev/stdout ]; then
@@ -188,4 +196,174 @@ func TestOpenCodePlannerFakeBinaryLargeOutput(t *testing.T) {
 	if draft.EstSingleTokens == nil || *draft.EstSingleTokens != 10 {
 		t.Fatalf("est_single_tokens=%v", draft.EstSingleTokens)
 	}
+}
+
+func TestOpenCodeRunnerVerificationFailureFails(t *testing.T) {
+	dir := newRepo(t)
+	bin := fakeOpenCode(t)
+	t.Setenv("CC_FAKE_TOUCH", filepath.Join(dir, "touched.txt"))
+
+	r := &OpenCodeRunner{Bin: bin, Dir: dir}
+	res, err := r.RunTask(context.Background(), TaskRequest{
+		Subtask: Subtask{ID: "t1", Description: "d", TargetFiles: []string{"touched.txt"}, TestCmd: "false"},
+		Model:   "m", Branch: "cc/run/t1", BaseBranch: "main", Dir: dir, Attempt: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Result != "fail" {
+		t.Fatalf("result=%q notes=%q", res.Result, res.Notes)
+	}
+	if !strings.Contains(res.Notes, "verify: sh -c false") {
+		t.Fatalf("notes should name verification: %q", res.Notes)
+	}
+}
+
+func TestOpenCodeRunnerTimeoutAcceptedWhenVerificationPasses(t *testing.T) {
+	dir := newRepo(t)
+	bin := fakeOpenCode(t)
+	t.Setenv("CC_FAKE_TOUCH", filepath.Join(dir, "touched.txt"))
+	t.Setenv("CC_FAKE_SLEEP", "5")
+
+	r := &OpenCodeRunner{Bin: bin, Dir: dir}
+	res, err := r.RunTask(context.Background(), TaskRequest{
+		Subtask: Subtask{ID: "t1", Description: "d", TargetFiles: []string{"touched.txt"}, TestCmd: "true"},
+		Model:   "m", Branch: "cc/run/t1", BaseBranch: "main", Dir: dir, Attempt: 1,
+		Timeout: 150 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Result != "pass" {
+		t.Fatalf("result=%q notes=%q", res.Result, res.Notes)
+	}
+	if !strings.Contains(res.Notes, "timeout") {
+		t.Fatalf("notes should mention timeout: %q", res.Notes)
+	}
+}
+
+func TestOpenCodeRunnerNonZeroExitAcceptedWhenVerificationPasses(t *testing.T) {
+	dir := newRepo(t)
+	bin := fakeOpenCode(t)
+	t.Setenv("CC_FAKE_TOUCH", filepath.Join(dir, "touched.txt"))
+	t.Setenv("CC_FAKE_EXIT", "1")
+	t.Setenv("CC_FAKE_MSG", "provider hiccup")
+
+	r := &OpenCodeRunner{Bin: bin, Dir: dir}
+	res, err := r.RunTask(context.Background(), TaskRequest{
+		Subtask: Subtask{ID: "t1", Description: "d", TargetFiles: []string{"touched.txt"}, TestCmd: "true"},
+		Model:   "m", Branch: "cc/run/t1", BaseBranch: "main", Dir: dir, Attempt: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Result != "pass" {
+		t.Fatalf("result=%q notes=%q", res.Result, res.Notes)
+	}
+	if !strings.Contains(res.Notes, "exit status 1") {
+		t.Fatalf("notes should mention the non-zero exit: %q", res.Notes)
+	}
+}
+
+func TestOpenCodeRunnerCommitsPassingBranch(t *testing.T) {
+	dir := newRepo(t)
+	bin := fakeOpenCode(t)
+	t.Setenv("CC_FAKE_TOUCH", filepath.Join(dir, "touched.txt"))
+
+	r := &OpenCodeRunner{Bin: bin, Dir: dir}
+	res, err := r.RunTask(context.Background(), TaskRequest{
+		Subtask: Subtask{ID: "t1", Description: "d", TargetFiles: []string{"touched.txt"}, TestCmd: "true"},
+		Model:   "m", Branch: "cc/run/t1", BaseBranch: "main", Dir: dir, Attempt: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Result != "pass" {
+		t.Fatalf("result=%q notes=%q", res.Result, res.Notes)
+	}
+	if branch := strings.TrimSpace(gitRun(t, dir, "rev-parse", "--abbrev-ref", "HEAD")); branch != "cc/run/t1" {
+		t.Fatalf("HEAD branch=%q", branch)
+	}
+	if subj := strings.TrimSpace(gitRun(t, dir, "log", "-1", "--format=%s")); subj != "cc: t1 (m)" {
+		t.Fatalf("commit subject=%q", subj)
+	}
+	if status := strings.TrimSpace(gitRun(t, dir, "status", "--porcelain")); status != "" {
+		t.Fatalf("tree should be committed: %q", status)
+	}
+}
+
+func TestOpenCodeRunnerResetsDirtyTreeBetweenLadderSteps(t *testing.T) {
+	dir := newRepo(t)
+	bin := fakeOpenCode(t)
+	first := filepath.Join(dir, "first.txt")
+	second := filepath.Join(dir, "second.txt")
+
+	r := &OpenCodeRunner{Bin: bin, Dir: dir}
+	t.Setenv("CC_FAKE_TOUCH", first)
+	res, err := r.RunTask(context.Background(), TaskRequest{
+		Subtask: Subtask{ID: "t1", Description: "d", TargetFiles: []string{"first.txt"}, TestCmd: "false"},
+		Model:   "m1", Branch: "cc/run/t1", BaseBranch: "main", Dir: dir, Attempt: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Result != "fail" {
+		t.Fatalf("first attempt result=%q notes=%q", res.Result, res.Notes)
+	}
+
+	t.Setenv("CC_FAKE_TOUCH", second)
+	res, err = r.RunTask(context.Background(), TaskRequest{
+		Subtask: Subtask{ID: "t1", Description: "d", TargetFiles: []string{"second.txt"}, TestCmd: "true"},
+		Model:   "m2", Branch: "cc/run/t1", BaseBranch: "main", Dir: dir, Attempt: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Result != "pass" {
+		t.Fatalf("second attempt result=%q notes=%q", res.Result, res.Notes)
+	}
+	if _, err := os.Stat(first); !os.IsNotExist(err) {
+		t.Fatal("first attempt's dirty file survived the reset")
+	}
+	if _, err := os.Stat(second); err != nil {
+		t.Fatalf("second attempt file missing: %v", err)
+	}
+}
+
+func TestModelEnvSelection(t *testing.T) {
+	base := []string{"OPENCODE_API_KEY=ambient", "PATH=/bin"}
+	cases := []struct {
+		name  string
+		model string
+		env   map[string]string
+		want  string
+	}{
+		{"go key3", "opencode-go/deepseek-v4.1-flash", map[string]string{"OPENCODE_API_KEY_3": "go-key"}, "go-key"},
+		{"go no key3 keeps ambient", "opencode-go/glm-5.3", map[string]string{}, "ambient"},
+		{"free primary", "opencode/deepseek-v4.1-flash-free", map[string]string{"OPENCODE_API_KEY": "free-key"}, "free-key"},
+		{"free fallback", "zai/glm-4.7-flash", map[string]string{"OPENCODE_API_KEY_2": "backup-key"}, "backup-key"},
+		{"unknown keeps ambient", "other/model", map[string]string{"OPENCODE_API_KEY_2": "backup-key"}, "ambient"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			getenv := func(k string) string { return tc.env[k] }
+			got := modelEnv(tc.model, append([]string{}, base...), getenv)
+			if v, _ := envValue(got, "OPENCODE_API_KEY"); v != tc.want {
+				t.Fatalf("OPENCODE_API_KEY=%q want=%q", v, tc.want)
+			}
+			if _, ok := envValue(got, "PATH"); !ok {
+				t.Fatal("unrelated env was dropped")
+			}
+		})
+	}
+}
+
+func envValue(env []string, key string) (string, bool) {
+	prefix := key + "="
+	for i := len(env) - 1; i >= 0; i-- {
+		if strings.HasPrefix(env[i], prefix) {
+			return strings.TrimPrefix(env[i], prefix), true
+		}
+	}
+	return "", false
 }
