@@ -89,6 +89,7 @@ type scoredEnt struct {
 	score  float64
 	reason string
 	source string
+	kwHits int
 }
 
 type candidate struct {

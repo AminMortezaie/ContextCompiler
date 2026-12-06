@@ -212,8 +212,30 @@ func budgetPack(ranked []scoredEnt, edges []memory.Edge, episodes []memory.Episo
 		}
 		keep(c)
 	}
-	// Phase 2: test/frontend reserve candidates.
+	// Phase 2: select reserve files by rank score, not density. The top 3
+	// keyword-hit files per class (at least the required top 2) are guaranteed
+	// a place; their text is truncated so a large file is never dropped for size.
+	const reservePerClass = 3
+	const mustKeepBudgetDiv = 32
+	mustKeep := selectReserveMustKeep(reserved, reservePerClass)
+	mustSet := make(map[string]bool, len(mustKeep))
+	mustShare := 1
+	if len(mustKeep) > 0 {
+		// The guaranteed files together take only a small slice of the budget,
+		// leaving room for the density pass below.
+		mustShare = tokenBudget / mustKeepBudgetDiv / len(mustKeep)
+		if mustShare < 1 {
+			mustShare = 1
+		}
+	}
+	for _, c := range mustKeep {
+		mustSet[c.e.ID] = true
+		keep(truncateCand(c, mustShare))
+	}
 	for _, c := range reserved {
+		if mustSet[c.e.ID] {
+			continue
+		}
 		if used+c.tok > tokenBudget && used > 0 {
 			drop(c)
 			continue
@@ -291,6 +313,89 @@ func isReserveNode(c packCand, sourceStems, sourceTokens map[string]bool) bool {
 		return false
 	}
 	return ext != ".py" && ext != ".go" && frontendExts[ext]
+}
+
+// reserveClassOf labels a reserve candidate by kind so each frontend flavour
+// (css, html, template, js, ts) and tests get their own small quota.
+func reserveClassOf(c packCand) string {
+	p := entityFilePath(c.e)
+	if p == "" {
+		return ""
+	}
+	if isTestPath(p) {
+		return "test"
+	}
+	ext := strings.ToLower(path.Ext(p))
+	if ext != ".py" && ext != ".go" && frontendExts[ext] {
+		switch ext {
+		case ".html", ".htm":
+			low := filepathSlash(p)
+			if strings.Contains(low, "/templates/") || strings.Contains(low, "/template/") {
+				return "template"
+			}
+			return "html"
+		case ".css":
+			return "css"
+		case ".js", ".mjs", ".cjs", ".jsx":
+			return "js"
+		case ".ts", ".tsx":
+			return "ts"
+		default:
+			return "template"
+		}
+	}
+	return ""
+}
+
+// selectReserveMustKeep returns up to perClass highest-score candidates from
+// each reserve class that have at least one keyword hit.
+func selectReserveMustKeep(reserved []packCand, perClass int) []packCand {
+	sorted := append([]packCand(nil), reserved...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		if sorted[i].score == sorted[j].score {
+			return sorted[i].density > sorted[j].density
+		}
+		return sorted[i].score > sorted[j].score
+	})
+	counts := make(map[string]int, 2)
+	var out []packCand
+	for _, c := range sorted {
+		if c.kwHits <= 0 {
+			continue
+		}
+		cl := reserveClassOf(c)
+		if cl == "" || counts[cl] >= perClass {
+			continue
+		}
+		counts[cl]++
+		out = append(out, c)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].score == out[j].score {
+			return out[i].density > out[j].density
+		}
+		return out[i].score > out[j].score
+	})
+	return out
+}
+
+// truncateCand shortens a candidate's packed text to at most maxTok tokens.
+func truncateCand(c packCand, maxTok int) packCand {
+	if maxTok < 1 {
+		maxTok = 1
+	}
+	if c.tok <= maxTok {
+		return c
+	}
+	limit := maxTok * tokens.CharsPerToken
+	if limit < len(c.text) {
+		c.text = c.text[:limit]
+	}
+	c.tok = tokens.Estimate(c.text)
+	if c.tok <= 0 {
+		c.tok = 1
+	}
+	return c
 }
 
 func isTestPath(p string) bool {

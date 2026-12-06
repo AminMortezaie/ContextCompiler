@@ -128,7 +128,7 @@ func rankCandidates(cands []candidate, contract TaskContract, edges []memory.Edg
 		}
 
 		d := draft{
-			scoredEnt: scoredEnt{e: e, score: score, reason: strings.Join(reasons, ","), source: c.source},
+			scoredEnt: scoredEnt{e: e, score: score, reason: strings.Join(reasons, ","), source: c.source, kwHits: kwHits},
 		}
 		drafts = append(drafts, d)
 		scoreByID[e.ID] = score
