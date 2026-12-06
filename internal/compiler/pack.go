@@ -5,6 +5,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/aminmortezaie/contextcompiler/internal/memory"
 	"github.com/aminmortezaie/contextcompiler/internal/state"
@@ -334,18 +335,38 @@ func testStem(p string) string {
 
 func pathTokens(p string) []string {
 	var out []string
-	for _, part := range strings.FieldsFunc(strings.ToLower(filepathSlash(p)), func(r rune) bool {
+	for _, part := range strings.FieldsFunc(filepathSlash(p), func(r rune) bool {
 		return r == '/' || r == '_' || r == '-' || r == '.'
 	}) {
-		if len(part) < 3 {
-			continue
+		for _, seg := range splitCamel(part) {
+			seg = strings.ToLower(seg)
+			if len(seg) < 3 {
+				continue
+			}
+			switch seg {
+			case "test", "tests", "spec", "specs", "src", "lib", "index", "main", "file", "files":
+				continue
+			}
+			out = append(out, seg)
 		}
-		switch part {
-		case "test", "tests", "spec", "specs", "src", "lib", "index", "main", "file", "files":
-			continue
-		}
-		out = append(out, part)
 	}
+	return out
+}
+
+// splitCamel splits a path segment on camelCase boundaries (e.g. boardJS →
+// board, JS; jobPosting → job, Posting).
+func splitCamel(s string) []string {
+	rs := []rune(s)
+	var out []string
+	start := 0
+	for i := 1; i < len(rs); i++ {
+		prev, cur := rs[i-1], rs[i]
+		if unicode.IsUpper(cur) && (unicode.IsLower(prev) || unicode.IsDigit(prev)) {
+			out = append(out, string(rs[start:i]))
+			start = i
+		}
+	}
+	out = append(out, string(rs[start:]))
 	return out
 }
 
