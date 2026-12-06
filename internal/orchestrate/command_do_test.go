@@ -117,6 +117,46 @@ func TestDoOfflineEndToEnd(t *testing.T) {
 	}
 }
 
+func TestDoResolvesRelativeRepoAndDir(t *testing.T) {
+	clearOpenCodeEnv(t)
+	repo := copyFixture(t, filepath.Join("..", "initproj", "testdata", "repo1"))
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(cwd, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(t.TempDir(), "log.jsonl")
+
+	plan := func(context.Context, string, string) (PlanDraft, error) {
+		return PlanDraft{
+			Subtasks:        []Subtask{{ID: "t1", Description: "edit main", TargetFiles: []string{"main.go"}, EstTokens: 100}},
+			EstSingleTokens: intPtr(1000),
+		}, nil
+	}
+	var gotDir string
+	runner := funcRunner(func(_ context.Context, req TaskRequest) (TaskResult, error) {
+		gotDir = req.Dir
+		return TaskResult{Result: "pass"}, nil
+	})
+
+	var stdout, stderr bytes.Buffer
+	code := commandDo([]string{
+		"fix main", "--repo", rel, "--dir", rel, "--log", log, "--pricing", prices,
+	}, &stdout, &stderr, plan, runner)
+	if code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	if !filepath.IsAbs(gotDir) {
+		t.Fatalf("runner dir=%q must be absolute", gotDir)
+	}
+	if gotDir != repo {
+		t.Fatalf("runner dir=%q want=%q", gotDir, repo)
+	}
+}
+
 func TestDoReinitWhenStale(t *testing.T) {
 	clearOpenCodeEnv(t)
 	repo := copyFixture(t, filepath.Join("..", "initproj", "testdata", "repo1"))

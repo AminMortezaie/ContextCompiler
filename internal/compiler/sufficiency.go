@@ -124,6 +124,45 @@ func checkSufficiency(selected []string, selectedEdges []PackedEdge, packed stri
 	return Sufficiency{Sufficient: ok, Missing: missing, Checks: checks}
 }
 
+// topTargetK is how many retrieved targets are treated as must-pack; dropping
+// any of them for budget makes the compile insufficient.
+const topTargetK = 5
+
+// markDroppedTopTargets fails sufficiency when a retrieved top-K target was
+// dropped for budget, and lists the dropped paths.
+func markDroppedTopTargets(suff Sufficiency, ranked []scoredEnt, selected []string) Sufficiency {
+	sel := make(map[string]bool, len(selected))
+	for _, id := range selected {
+		sel[id] = true
+	}
+	var dropped []string
+	for i, r := range ranked {
+		if i >= topTargetK {
+			break
+		}
+		if sel[r.e.ID] {
+			continue
+		}
+		p := entityFilePath(r.e)
+		if p == "" {
+			p = strings.TrimPrefix(r.e.ID, "file:")
+		}
+		dropped = append(dropped, p)
+	}
+	if len(dropped) == 0 {
+		return suff
+	}
+	suff.Sufficient = false
+	suff.DroppedTargets = dropped
+	suff.Missing = append(suff.Missing, "top_targets_packed")
+	suff.Checks = append(suff.Checks, SufficiencyCheck{
+		Name:   "top_targets_packed",
+		OK:     false,
+		Detail: "dropped for budget: " + strings.Join(dropped, ", "),
+	})
+	return suff
+}
+
 func focusKinds(c TaskContract, q string) []string {
 	// Kitchen-sink default RequiredKinds are not a coverage contract.
 	// Derive a focused set from the question; fall back to a small core

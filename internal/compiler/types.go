@@ -29,6 +29,9 @@ type Sufficiency struct {
 	Sufficient bool               `json:"sufficient"`
 	Missing    []string           `json:"missing,omitempty"`
 	Checks     []SufficiencyCheck `json:"checks,omitempty"`
+	// DroppedTargets lists repo paths of retrieved top targets that did not fit
+	// the token budget (path only). Non-empty implies Sufficient is false.
+	DroppedTargets []string `json:"dropped_targets,omitempty"`
 }
 
 // SufficiencyCheck is one coverage predicate.
@@ -86,6 +89,7 @@ type scoredEnt struct {
 	score  float64
 	reason string
 	source string
+	kwHits int
 }
 
 type candidate struct {

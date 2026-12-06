@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/aminmortezaie/contextcompiler/internal/compilecmd"
 	"github.com/aminmortezaie/contextcompiler/internal/fieldlog"
@@ -41,10 +42,35 @@ func commandDo(args []string, stdout, stderr io.Writer, plan PlanFunc, runner Ru
 	baseBranch := fs.String("base-branch", "main", "branch to create subtask branches from")
 	bin := fs.String("opencode-bin", "", "opencode binary")
 	dir := fs.String("dir", "", "working directory for opencode run (default -repo)")
+	timeout := fs.Duration("timeout", 10*time.Minute, "per-attempt OpenCode timeout")
+	verifyTimeout := fs.Duration("verify-timeout", 300*time.Second, "per-attempt verification timeout")
+	noVerify := fs.Bool("no-verify", false, "skip verification and use the diff check")
+	project := fs.String("project", "", "project name (default: $CC_PROJECT or repo dir base name)")
+	maxUSD := fs.Float64("max-usd", 0, "stop the ladder when actual spend reaches this USD amount (0 = no cap)")
 	if err := fs.Parse(reorderDoArgs(args)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
+		return 2
+	}
+	abs, err := filepath.Abs(*repo)
+	if err != nil {
+		fmt.Fprintf(stderr, "cc do: %v\n", err)
+		return 1
+	}
+	*repo = abs
+	if *dir != "" {
+		if abs, err = filepath.Abs(*dir); err != nil {
+			fmt.Fprintf(stderr, "cc do: %v\n", err)
+			return 1
+		}
+		*dir = abs
+	}
+	if *project == "" {
+		*project = defaultProject(*repo)
+	}
+	if *maxUSD < 0 {
+		fmt.Fprintln(stderr, "cc do: --max-usd must be non-negative")
 		return 2
 	}
 
@@ -122,7 +148,10 @@ func commandDo(args []string, stdout, stderr io.Writer, plan PlanFunc, runner Ru
 		}
 	} else {
 		if plan == nil {
-			p := &OpenCodePlanner{Bin: *bin, Model: *plannerModel, Dir: workDir}
+			p := &OpenCodePlanner{
+				Bin: *bin, Model: *plannerModel, Dir: workDir, LogPath: *logPath,
+				Agent: "cc", Project: *project, TaskType: "mgmt", Difficulty: "routine",
+			}
 			plan = p.Plan
 		}
 		draft, err = plan(ctx, taskText, result.Context)
@@ -131,6 +160,7 @@ func commandDo(args []string, stdout, stderr io.Writer, plan PlanFunc, runner Ru
 			return 1
 		}
 	}
+	plannerSpend := recordCostFor(appendedRecords(*logPath, logStart), "cc-plan")
 
 	var table *pricing.Table
 	var priceErr error
@@ -153,8 +183,10 @@ func commandDo(args []string, stdout, stderr io.Writer, plan PlanFunc, runner Ru
 
 	opts := RunOptions{
 		LogPath: *logPath, Pricing: table, BaselineModel: *baselineModel,
-		Agent: "cc", Project: "context-compiler", TaskType: "logic", Difficulty: "routine",
+		Agent: "cc", Project: *project, TaskType: "logic", Difficulty: "routine",
 		Dir: workDir, BaseBranch: *baseBranch, DryRun: *dryRun,
+		Timeout: *timeout, VerifyTimeout: *verifyTimeout, NoVerify: *noVerify,
+		ContextFile: tmpPath, SpentUSD: plannerSpend, MaxUSD: *maxUSD,
 	}
 	if runner == nil && !*dryRun {
 		runner = &OpenCodeRunner{Bin: *bin, Dir: workDir}
@@ -213,8 +245,10 @@ func printCostReport(w io.Writer, spec *Spec, rows []fieldlog.Record, table *pri
 	var tokensIn, tokensOut int
 	var initActual, initBaseline float64
 	var workActual, workBaseline float64
+	var plannerActual float64
 	initSeen, initBaselineSeen := false, false
 	workSeen, workBaselineSeen := false, false
+	plannerSeen := false
 	haveBaseline, estimated := false, false
 
 	for _, rec := range rows {
@@ -255,6 +289,11 @@ func printCostReport(w io.Writer, spec *Spec, rows []fieldlog.Record, table *pri
 			}
 			continue
 		}
+		if rec.Item == "cc-plan" {
+			plannerSeen = true
+			plannerActual += lineActual
+			continue
+		}
 		workSeen = true
 		workActual += lineActual
 		if haveLineBaseline {
@@ -278,7 +317,9 @@ func printCostReport(w io.Writer, spec *Spec, rows []fieldlog.Record, table *pri
 		}
 		fmt.Fprintln(w)
 	}
-	if plannerRan {
+	if plannerSeen {
+		fmt.Fprintf(w, "  planner: $%.6f\n", plannerActual)
+	} else if plannerRan {
 		fmt.Fprintln(w, "planner cost: unknown (planner call is not logged; excluded from actual and baseline)")
 	}
 	if estimated {
@@ -298,6 +339,17 @@ func intVal(v *int) int {
 		return 0
 	}
 	return *v
+}
+
+// recordCostFor sums known actual cost for rows with the given item.
+func recordCostFor(rows []fieldlog.Record, item string) float64 {
+	var total float64
+	for _, rec := range rows {
+		if rec.Item == item && rec.CostUSD != nil {
+			total += *rec.CostUSD
+		}
+	}
+	return total
 }
 
 // logLineCount counts complete lines already present in the field log so a
@@ -359,6 +411,10 @@ func reorderDoArgs(args []string) []string {
 		"-base-branch": true, "--base-branch": true,
 		"-opencode-bin": true, "--opencode-bin": true,
 		"-dir": true, "--dir": true,
+		"-timeout": true, "--timeout": true,
+		"-verify-timeout": true, "--verify-timeout": true,
+		"-project": true, "--project": true,
+		"-max-usd": true, "--max-usd": true,
 	}
 	flags := make([]string, 0, len(args))
 	positional := make([]string, 0, 1)

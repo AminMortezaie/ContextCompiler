@@ -1,12 +1,24 @@
 package compiler
 
 import (
+	"math"
 	"sort"
 	"strings"
 
 	"github.com/aminmortezaie/contextcompiler/internal/embed"
 	"github.com/aminmortezaie/contextcompiler/internal/memory"
 	"github.com/aminmortezaie/contextcompiler/internal/state"
+)
+
+// Keyword score weights. A path-token hit is a much stronger signal than an
+// incidental hit in a long summary, and the body contribution is capped so a
+// large module cannot accumulate score by repeating generic words.
+const (
+	keywordPathWeight = 8.0
+	keywordBodyWeight = 3.0
+	keywordPathCap    = 24.0
+	keywordBodyCap    = 6.0
+	keywordTotalCap   = 24.0
 )
 
 // maxBruteVector skips on-the-fly cosine when the allowed set is huge.
@@ -47,8 +59,9 @@ func gatherCandidates(allowed []state.Entity, contract TaskContract, opts Option
 	}
 
 	// 1. Lexical: keyword + project-hint hits (and ID hint matches).
+	kwWeights := keywordWeights(ents, contract.Keywords)
 	for _, e := range ents {
-		lex := lexicalScore(e, contract)
+		lex := lexicalScore(e, contract, kwWeights)
 		if lex > 0 {
 			add(e, SourceLexical, 0, 0)
 		}
@@ -143,19 +156,11 @@ func skipNoise(entities []state.Entity) []state.Entity {
 	return out
 }
 
-func lexicalScore(e state.Entity, c TaskContract) float64 {
+func lexicalScore(e state.Entity, c TaskContract, kwWeights map[string]float64) float64 {
+	score, _ := keywordScore(e, c, kwWeights)
 	titleLower := strings.ToLower(e.Title)
 	textLower := strings.ToLower(e.Text)
 	idLower := strings.ToLower(e.ID)
-	score := 0.0
-	for _, kw := range c.Keywords {
-		if kw == "" {
-			continue
-		}
-		if strings.Contains(titleLower, kw) || strings.Contains(textLower, kw) {
-			score += 3
-		}
-	}
 	for _, ph := range c.ProjectHints {
 		if ph == "" {
 			continue
@@ -166,6 +171,95 @@ func lexicalScore(e state.Entity, c TaskContract) float64 {
 		}
 	}
 	return score
+}
+
+// keywordWeights returns an IDF-style weight per keyword over the given
+// entity set: keywords that hit a large share of candidates count less than
+// rare ones. The weight is kept in [1, 2] so ranking stays comparable.
+func keywordWeights(ents []state.Entity, keywords []string) map[string]float64 {
+	n := len(ents)
+	df := make(map[string]int, len(keywords))
+	for _, kw := range keywords {
+		if kw == "" {
+			continue
+		}
+		for _, e := range ents {
+			if keywordHit(e, kw) {
+				df[kw]++
+			}
+		}
+	}
+	out := make(map[string]float64, len(keywords))
+	for _, kw := range keywords {
+		if kw == "" {
+			continue
+		}
+		w := 1.0
+		if n > 0 && df[kw] > 0 {
+			w += 0.5 * math.Log2(float64(n+1)/float64(df[kw]+1))
+		}
+		if w > 2 {
+			w = 2
+		}
+		if w < 1 {
+			w = 1
+		}
+		out[kw] = w
+	}
+	return out
+}
+
+func keywordHit(e state.Entity, kw string) bool {
+	return strings.Contains(strings.ToLower(e.Title), kw) ||
+		strings.Contains(strings.ToLower(e.Text), kw)
+}
+
+// keywordScore scores keyword matches for one entity. A keyword that matches a
+// path token scores keywordPathWeight; a title/body hit scores
+// keywordBodyWeight. Path and body contributions are each capped per file, and
+// the total is capped so repeated generic hits cannot dominate.
+func keywordScore(e state.Entity, c TaskContract, kwWeights map[string]float64) (float64, int) {
+	tokens := pathTokens(entityFilePath(e))
+	titleLower := strings.ToLower(e.Title)
+	textLower := strings.ToLower(e.Text)
+	var pathScore, bodyScore float64
+	hits := 0
+	for _, kw := range c.Keywords {
+		if kw == "" {
+			continue
+		}
+		w := kwWeights[kw]
+		if w == 0 {
+			w = 1
+		}
+		pathHit := false
+		for _, tok := range tokens {
+			if tok == kw {
+				pathHit = true
+				break
+			}
+		}
+		if pathHit {
+			pathScore += keywordPathWeight * w
+			hits++
+			continue
+		}
+		if strings.Contains(titleLower, kw) || strings.Contains(textLower, kw) {
+			bodyScore += keywordBodyWeight * w
+			hits++
+		}
+	}
+	if pathScore > keywordPathCap {
+		pathScore = keywordPathCap
+	}
+	if bodyScore > keywordBodyCap {
+		bodyScore = keywordBodyCap
+	}
+	score := pathScore + bodyScore
+	if score > keywordTotalCap {
+		score = keywordTotalCap
+	}
+	return score, hits
 }
 
 func seedIDs(c TaskContract) []string {

@@ -568,4 +568,203 @@ func TestCommandRunFakeRunnerWritesLogRows(t *testing.T) {
 	}
 }
 
+func TestCommandRunPassesContextFile(t *testing.T) {
+	spec := &Spec{Subtasks: []Subtask{{ID: "a", Description: "d", TargetFiles: []string{"a.go"}, EstTokens: 10}}}
+	plan := writeSpecFile(t, spec)
+	contextFile := filepath.Join(t.TempDir(), "ctx.txt")
+	if err := os.WriteFile(contextFile, []byte("compiled context"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	wall := 1.0
+	runner := funcRunner(func(_ context.Context, req TaskRequest) (TaskResult, error) {
+		got = req.ContextFile
+		return TaskResult{Result: "pass", WallTimeS: &wall}, nil
+	})
+	var stdout, stderr bytes.Buffer
+	code := commandRun([]string{
+		"--plan", plan, "--log", filepath.Join(t.TempDir(), "runs.jsonl"), "--dir", t.TempDir(),
+		"--context", contextFile,
+	}, &stdout, &stderr, runner)
+	if code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	if got != contextFile {
+		t.Fatalf("context=%q want=%q", got, contextFile)
+	}
+}
+
+func TestCommandRunResolvesRelativeDir(t *testing.T) {
+	spec := &Spec{Subtasks: []Subtask{{ID: "a", Description: "d", TargetFiles: []string{"a.go"}, EstTokens: 10}}}
+	plan := writeSpecFile(t, spec)
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	rel, err := filepath.Rel(cwd, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	runner := funcRunner(func(_ context.Context, req TaskRequest) (TaskResult, error) {
+		got = req.Dir
+		return TaskResult{Result: "pass"}, nil
+	})
+	var stdout, stderr bytes.Buffer
+	code := commandRun([]string{
+		"--plan", plan, "--log", filepath.Join(t.TempDir(), "runs.jsonl"), "--dir", rel,
+	}, &stdout, &stderr, runner)
+	if code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	if !filepath.IsAbs(got) {
+		t.Fatalf("runner dir=%q must be absolute", got)
+	}
+	if got != dir {
+		t.Fatalf("runner dir=%q want=%q", got, dir)
+	}
+}
+
 func intPtr(v int) *int { return &v }
+
+func TestRunPlanSkipsUnavailableModel(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "runs.jsonl")
+	spec := &Spec{Subtasks: []Subtask{
+		{ID: "a", Description: "d", TargetFiles: []string{"a.go"}, EstTokens: 10},
+		{ID: "b", Description: "d", TargetFiles: []string{"b.go"}, EstTokens: 10},
+	}}
+	var calls []string
+	runner := funcRunner(func(_ context.Context, req TaskRequest) (TaskResult, error) {
+		calls = append(calls, req.Subtask.ID+":"+req.Model)
+		if req.Model == "bad-model" {
+			wall := 0.5
+			return TaskResult{Result: "no_diff", FailReason: "other", WallTimeS: &wall, Notes: "401 unauthorized", providerFailure: true}, nil
+		}
+		wall := 5.0
+		return TaskResult{Result: "pass", WallTimeS: &wall}, nil
+	})
+	var stdout bytes.Buffer
+	err := RunPlan(context.Background(), spec, RunOptions{
+		LogPath: log, Pricing: testTable(t), BaselineModel: "anthropic/claude-sonnet-5.5",
+		Agent: "tester", Project: "p", TaskType: "logic", Difficulty: "routine",
+		Dir: t.TempDir(), BaseBranch: "main",
+		Ladder: []string{"bad-model", "good-model"},
+	}, runner, &stdout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"a:bad-model", "a:good-model", "b:good-model"}
+	if strings.Join(calls, ",") != strings.Join(want, ",") {
+		t.Fatalf("calls=%v want=%v", calls, want)
+	}
+	if !strings.Contains(stdout.String(), "unavailable") {
+		t.Fatalf("stdout should note the skip: %q", stdout.String())
+	}
+}
+
+func TestRunPlanRefusesDirtyWorktree(t *testing.T) {
+	dir := newRepo(t)
+	dirty := filepath.Join(dir, "user-dirty.txt")
+	if err := os.WriteFile(dirty, []byte("keep me\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	spec := &Spec{Subtasks: []Subtask{
+		{ID: "a", Description: "d", TargetFiles: []string{"a.go"}, EstTokens: 10},
+	}}
+	runner := funcRunner(func(context.Context, TaskRequest) (TaskResult, error) {
+		t.Fatal("runner must not start on a dirty worktree")
+		return TaskResult{}, nil
+	})
+	var stdout bytes.Buffer
+	_, err := RunPlanSummary(context.Background(), spec, RunOptions{
+		LogPath: filepath.Join(t.TempDir(), "runs.jsonl"), Agent: "tester", Project: "p",
+		TaskType: "logic", Difficulty: "routine", Dir: dir, BaseBranch: "main",
+	}, runner, &stdout)
+	if err == nil || !strings.Contains(err.Error(), "refuse to run on a dirty worktree") {
+		t.Fatalf("err=%v", err)
+	}
+	if _, statErr := os.Stat(dirty); statErr != nil {
+		t.Fatalf("dirty file was removed: %v", statErr)
+	}
+}
+
+func TestIsFastProviderFailureIgnoresVerificationOutput(t *testing.T) {
+	wall := 0.4
+	res := TaskResult{
+		Result: "fail", WallTimeS: &wall,
+		Notes: "verify: go test ./...: --- FAIL: TestRegion status 403",
+	}
+	if isFastProviderFailure(res) {
+		t.Fatalf("verification output marked the model unavailable: %q", res.Notes)
+	}
+}
+
+func TestIsProviderErrorMatchesSpecificPhrases(t *testing.T) {
+	for _, text := range []string{"not available in your region", "invalid api key"} {
+		if !isProviderError(text) {
+			t.Fatalf("%q should match a provider error", text)
+		}
+	}
+	for _, text := range []string{"TestRegion", "status 403"} {
+		if isProviderError(text) {
+			t.Fatalf("%q should not match a provider error", text)
+		}
+	}
+}
+
+func TestDefaultProjectFromRepoDir(t *testing.T) {
+	t.Setenv("CC_PROJECT", "")
+	dir := t.TempDir()
+	if got := defaultProject(dir); got != filepath.Base(dir) {
+		t.Fatalf("default project=%q want=%q", got, filepath.Base(dir))
+	}
+	t.Setenv("CC_PROJECT", "custom-project")
+	if got := defaultProject(dir); got != "custom-project" {
+		t.Fatalf("CC_PROJECT not honored: %q", got)
+	}
+}
+
+func TestMaxUSDStopsLadderAfterAttempt(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "runs.jsonl")
+	spec := &Spec{Subtasks: []Subtask{{ID: "a", Description: "d", TargetFiles: []string{"a.go"}, EstTokens: 10}}}
+	var calls int
+	runner := funcRunner(func(context.Context, TaskRequest) (TaskResult, error) {
+		calls++
+		cost := 0.6
+		wall := 5.0
+		return TaskResult{Result: "fail", FailReason: "other", CostUSD: &cost, WallTimeS: &wall}, nil
+	})
+	var stdout bytes.Buffer
+	err := RunPlan(context.Background(), spec, RunOptions{
+		LogPath: log, Agent: "tester", Project: "p", TaskType: "logic", Difficulty: "routine",
+		Dir: t.TempDir(), BaseBranch: "main", Ladder: []string{"m1", "m2", "m3"},
+		MaxUSD: 1.0,
+	}, runner, &stdout)
+	if err == nil || !strings.Contains(err.Error(), "spend cap reached") || !strings.Contains(err.Error(), "--max-usd") {
+		t.Fatalf("err=%v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("calls=%d want 2 before the cap stops the ladder", calls)
+	}
+	if rows := readLog(t, log); len(rows) != 2 {
+		t.Fatalf("rows=%d want 2", len(rows))
+	}
+}
+
+func TestMaxUSDIncludesPlannerSpend(t *testing.T) {
+	spec := &Spec{Subtasks: []Subtask{{ID: "a", Description: "d", TargetFiles: []string{"a.go"}, EstTokens: 10}}}
+	runner := funcRunner(func(context.Context, TaskRequest) (TaskResult, error) {
+		t.Fatal("runner must not be called when the planner already hit the cap")
+		return TaskResult{}, nil
+	})
+	var stdout bytes.Buffer
+	err := RunPlan(context.Background(), spec, RunOptions{
+		LogPath: filepath.Join(t.TempDir(), "runs.jsonl"), Agent: "tester", Project: "p",
+		TaskType: "logic", Difficulty: "routine", Dir: t.TempDir(),
+		Ladder: []string{"m1"}, SpentUSD: 1.5, MaxUSD: 1.0,
+	}, runner, &stdout)
+	if err == nil || !strings.Contains(err.Error(), "planner cost") {
+		t.Fatalf("err=%v", err)
+	}
+}

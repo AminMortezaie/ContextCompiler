@@ -16,6 +16,7 @@ type Subtask struct {
 	Description string   `json:"description"`
 	TargetFiles []string `json:"target_files"`
 	EstTokens   int      `json:"est_tokens"`
+	TestCmd     string   `json:"test_cmd,omitempty"`
 }
 
 type PlanDraft struct {
@@ -76,6 +77,7 @@ func BuildSpec(draft PlanDraft, opts SpecOptions) (*Spec, error) {
 			Description: s.Description,
 			TargetFiles: dedupe(s.TargetFiles),
 			EstTokens:   s.EstTokens,
+			TestCmd:     strings.TrimSpace(s.TestCmd),
 		})
 		sumTokens += s.EstTokens
 	}
@@ -125,6 +127,7 @@ func BuildSpec(draft PlanDraft, opts SpecOptions) (*Spec, error) {
 			Description: opts.Task,
 			TargetFiles: unionFiles(subs),
 			EstTokens:   singleTokens,
+			TestCmd:     joinTestCmds(subs),
 		}}
 	}
 	return spec, nil
@@ -172,6 +175,22 @@ func unionFiles(subs []Subtask) []string {
 		all = append(all, s.TargetFiles...)
 	}
 	return dedupe(all)
+}
+
+// joinTestCmds keeps a collapsed task's verification: distinct subtask test
+// commands are chained so all of them must pass.
+func joinTestCmds(subs []Subtask) string {
+	var cmds []string
+	seen := map[string]bool{}
+	for _, s := range subs {
+		cmd := strings.TrimSpace(s.TestCmd)
+		if cmd == "" || seen[cmd] {
+			continue
+		}
+		seen[cmd] = true
+		cmds = append(cmds, cmd)
+	}
+	return strings.Join(cmds, " && ")
 }
 
 func MarshalSpec(spec *Spec) ([]byte, error) {

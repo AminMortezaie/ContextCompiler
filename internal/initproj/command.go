@@ -21,10 +21,12 @@ func Command(args []string, stdout, stderr io.Writer) int {
 	}
 
 	var (
-		out         = fs.String("out", "", "output directory (default <repo>/.cc)")
-		logPath     = fs.String("log", fieldlog.DefaultLogPath(), "field-log JSONL path")
-		noSummarize = fs.Bool("no-summarize", false, "skip module summaries")
-		force       = fs.Bool("force", false, "ignore the summary cache")
+		out              = fs.String("out", "", "output directory (default <repo>/.cc)")
+		logPath          = fs.String("log", fieldlog.DefaultLogPath(), "field-log JSONL path")
+		noSummarize      = fs.Bool("no-summarize", false, "skip module summaries")
+		force            = fs.Bool("force", false, "ignore the summary cache")
+		maxFileBytes     = fs.Int64("max-file-bytes", defaultMaxFileBytes, "skip html/js/json/css/csv/txt/svg files larger than this (0 disables the cap)")
+		noDefaultIgnores = fs.Bool("no-default-ignores", false, "do not skip lockfiles, build dirs, minified/oversize files, or large fixture data")
 	)
 
 	if err := fs.Parse(reorderInitArgs(args)); err != nil {
@@ -38,11 +40,17 @@ func Command(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	maxBytes := *maxFileBytes
+	if maxBytes == 0 {
+		maxBytes = -1 // ScanOptions: negative disables the cap
+	}
 	opts := Options{
-		Out:         *out,
-		Log:         *logPath,
-		NoSummarize: *noSummarize,
-		Force:       *force,
+		Out:              *out,
+		Log:              *logPath,
+		NoSummarize:      *noSummarize,
+		Force:            *force,
+		MaxFileBytes:     maxBytes,
+		NoDefaultIgnores: *noDefaultIgnores,
 	}
 	st, err := run(context.Background(), fs.Arg(0), opts)
 	if err != nil {
@@ -59,6 +67,7 @@ func Command(args []string, stdout, stderr io.Writer) int {
 func reorderInitArgs(args []string) []string {
 	valueFlags := map[string]bool{
 		"-out": true, "--out": true, "-log": true, "--log": true,
+		"-max-file-bytes": true, "--max-file-bytes": true,
 	}
 	flags := make([]string, 0, len(args))
 	positional := make([]string, 0, 1)

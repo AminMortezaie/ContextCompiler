@@ -14,10 +14,12 @@ import (
 
 // Options controls one init run.
 type Options struct {
-	Out, Log    string
-	NoSummarize bool
-	Force       bool
-	summarizer  Summarizer
+	Out, Log         string
+	NoSummarize      bool
+	Force            bool
+	MaxFileBytes     int64
+	NoDefaultIgnores bool
+	summarizer       Summarizer
 }
 
 type runStats struct {
@@ -53,11 +55,13 @@ func run(ctx context.Context, root string, opts Options) (runStats, error) {
 		}
 	}
 	fail := func(err error) (runStats, error) {
-		logRow("fail")
 		return st, err
 	}
 
-	scan, err := Scan(root)
+	scan, err := ScanWithOptions(root, ScanOptions{
+		NoDefaultIgnores: opts.NoDefaultIgnores,
+		MaxFileBytes:     opts.MaxFileBytes,
+	})
 	if err != nil {
 		return fail(err)
 	}
@@ -105,7 +109,9 @@ func run(ctx context.Context, root string, opts Options) (runStats, error) {
 	if err := WriteContext(opts.Out, scan, entities, edges); err != nil {
 		return fail(err)
 	}
-	logRow("pass")
+	if st.files > 0 {
+		logRow("pass")
+	}
 	return st, nil
 }
 
@@ -155,8 +161,14 @@ func appendFieldLog(opts Options, sum Summarizer, st runStats, result string) er
 	rec.Context.Strategy = "none"
 	rec.EstTokens = &tokens
 	rec.Notes = &notes
-	if model == deterministicName {
+	deterministic := model == deterministicName
+	if deterministic {
 		rec.Tier = "free"
+		zero := 0.0
+		rec.CostUSD = &zero
+		// A local deterministic scan is not an LLM call: keep a baseline object
+		// with no estimate so fieldreport does not price it as Sonnet.
+		rec.Baseline = &fieldlog.Baseline{Model: model, Method: "none"}
 	} else {
 		rec.Tier = fieldlog.InferTier(model)
 	}
@@ -166,11 +178,13 @@ func appendFieldLog(opts Options, sum Summarizer, st runStats, result string) er
 	}
 	fieldlog.FillDefaults(rec)
 
-	var table *pricing.Table
-	if t, err := pricing.LoadDefault(); err == nil {
-		table = t
+	if !deterministic {
+		var table *pricing.Table
+		if t, err := pricing.LoadDefault(); err == nil {
+			table = t
+		}
+		fieldlog.ComputeBaseline(rec, table, fieldlog.DefaultBaselineModel)
 	}
-	fieldlog.ComputeBaseline(rec, table, fieldlog.DefaultBaselineModel)
 
 	if errs := fieldlog.Validate(rec); len(errs) > 0 {
 		return fmt.Errorf("fieldlog: %s", strings.Join(errs, "; "))
