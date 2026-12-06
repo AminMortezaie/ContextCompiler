@@ -57,6 +57,7 @@ func Compile(entities []state.Entity, contract TaskContract, opts Options) Resul
 	}
 
 	suff := checkSufficiency(packed.selected, packed.edges, packed.text, allowed, contract)
+	suff = markDroppedTopTargets(suff, ranked, packed.selected)
 	if !opts.Ablation.NoAudit {
 		for _, miss := range suff.Missing {
 			audit = append(audit, AuditEntry{

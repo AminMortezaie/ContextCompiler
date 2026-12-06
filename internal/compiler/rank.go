@@ -63,9 +63,14 @@ func rankCandidates(cands []candidate, contract TaskContract, edges []memory.Edg
 	}
 
 	seed := make(map[string]bool)
+	kwEnts := make([]state.Entity, len(cands))
+	for i, c := range cands {
+		kwEnts[i] = c.e
+	}
+	kwWeights := keywordWeights(kwEnts, contract.Keywords)
 	for _, c := range cands {
 		if c.source == SourceLexical || c.source == SourceGraph || c.source == SourceVector {
-			if lexicalScore(c.e, contract) > 0 || c.source == SourceGraph {
+			if lexicalScore(c.e, contract, kwWeights) > 0 || c.source == SourceGraph {
 				seed[c.e.ID] = true
 			}
 		}
@@ -94,13 +99,8 @@ func rankCandidates(cands []candidate, contract TaskContract, edges []memory.Edg
 
 		titleLower := strings.ToLower(e.Title)
 		textLower := strings.ToLower(e.Text)
-		kwHits := 0
-		for _, kw := range contract.Keywords {
-			if strings.Contains(titleLower, kw) || strings.Contains(textLower, kw) {
-				kwHits++
-				score += 3.0
-			}
-		}
+		kwScore, kwHits := keywordScore(e, contract, kwWeights)
+		score += kwScore
 		if kwHits > 0 {
 			reasons = append(reasons, fmt.Sprintf("keyword-hits=%d", kwHits))
 		}
@@ -128,7 +128,7 @@ func rankCandidates(cands []candidate, contract TaskContract, edges []memory.Edg
 		}
 
 		d := draft{
-			scoredEnt: scoredEnt{e: e, score: score, reason: strings.Join(reasons, ","), source: c.source},
+			scoredEnt: scoredEnt{e: e, score: score, reason: strings.Join(reasons, ","), source: c.source, kwHits: kwHits},
 		}
 		drafts = append(drafts, d)
 		scoreByID[e.ID] = score

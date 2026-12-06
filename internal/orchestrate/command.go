@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"time"
 
 	"github.com/aminmortezaie/contextcompiler/internal/fieldlog"
 	"github.com/aminmortezaie/contextcompiler/internal/pricing"
@@ -34,8 +36,14 @@ func commandPlan(args []string, stdout, stderr io.Writer, plan PlanFunc) int {
 	dryRun := fs.Bool("dry-run", false, "print the planner prompt and do not call a model")
 	dir := fs.String("dir", "", "working directory for opencode run")
 	bin := fs.String("opencode-bin", "", "opencode binary")
+	logPath := fs.String("log", fieldlog.DefaultLogPath(), "field log JSONL for the planner row")
+	agent := fs.String("agent", "cc", "agent name for the planner row")
+	project := fs.String("project", "", "project name (default: $CC_PROJECT or repo dir base name)")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	if *project == "" {
+		*project = defaultProject(*dir)
 	}
 
 	taskText := *task
@@ -80,7 +88,10 @@ func commandPlan(args []string, stdout, stderr io.Writer, plan PlanFunc) int {
 		}
 	} else {
 		if plan == nil {
-			p := &OpenCodePlanner{Bin: *bin, Model: *plannerModel, Dir: *dir}
+			p := &OpenCodePlanner{
+				Bin: *bin, Model: *plannerModel, Dir: *dir, LogPath: *logPath,
+				Agent: *agent, Project: *project, TaskType: "mgmt", Difficulty: "routine",
+			}
 			plan = p.Plan
 		}
 		var err error
@@ -128,6 +139,22 @@ func commandPlan(args []string, stdout, stderr io.Writer, plan PlanFunc) int {
 	return 0
 }
 
+// defaultProject resolves the project name: $CC_PROJECT, else the base name of
+// the (absolute) repo directory.
+func defaultProject(dir string) string {
+	if v := os.Getenv("CC_PROJECT"); v != "" {
+		return v
+	}
+	if dir == "" {
+		dir = "."
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return filepath.Base(dir)
+	}
+	return filepath.Base(abs)
+}
+
 // CommandRun implements `cc run`.
 func CommandRun(args []string, stdout, stderr io.Writer) int {
 	return commandRun(args, stdout, stderr, nil)
@@ -143,7 +170,7 @@ func commandRun(args []string, stdout, stderr io.Writer, runner Runner) int {
 	pricingPath := fs.String("pricing", "", "pricing table (default: $CC_PRICING, configs/pricing.json, or embedded)")
 	baselineModel := fs.String("baseline-model", fieldlog.DefaultBaselineModel, "counterfactual model")
 	agent := fs.String("agent", "cc", "agent name")
-	project := fs.String("project", "context-compiler", "project name")
+	project := fs.String("project", "", "project name (default: $CC_PROJECT or repo dir base name)")
 	taskType := fs.String("task-type", "logic", "task type for log rows")
 	difficulty := fs.String("difficulty-est", "routine", "difficulty for log rows")
 	dir := fs.String("dir", ".", "repository working directory")
@@ -152,8 +179,39 @@ func commandRun(args []string, stdout, stderr io.Writer, runner Runner) int {
 	startModel := fs.String("start-model", "", "start at this ladder model")
 	dryRun := fs.Bool("dry-run", false, "print planned attempts without running anything")
 	bin := fs.String("opencode-bin", "", "opencode binary")
+	contextFile := fs.String("context", "", "compiled context file attached to worker attempts")
+	maxUSD := fs.Float64("max-usd", 0, "stop the ladder when actual spend reaches this USD amount (0 = no cap)")
+	timeout := fs.Duration("timeout", 10*time.Minute, "per-attempt OpenCode timeout")
+	verifyTimeout := fs.Duration("verify-timeout", 300*time.Second, "per-attempt verification timeout")
+	noVerify := fs.Bool("no-verify", false, "skip verification and use the diff check")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	abs, err := filepath.Abs(*dir)
+	if err != nil {
+		fmt.Fprintf(stderr, "cc run: %v\n", err)
+		return 1
+	}
+	*dir = abs
+	if *project == "" {
+		*project = defaultProject(*dir)
+	}
+	if *maxUSD < 0 {
+		fmt.Fprintln(stderr, "cc run: --max-usd must be non-negative")
+		return 2
+	}
+	contextPath := ""
+	if *contextFile != "" {
+		abs, err := filepath.Abs(*contextFile)
+		if err != nil {
+			fmt.Fprintf(stderr, "cc run: %v\n", err)
+			return 1
+		}
+		if _, err := os.Stat(abs); err != nil {
+			fmt.Fprintf(stderr, "cc run: context: %v\n", err)
+			return 1
+		}
+		contextPath = abs
 	}
 	if *planPath == "" {
 		fmt.Fprintln(stderr, "cc run: --plan is required")
@@ -189,6 +247,8 @@ func commandRun(args []string, stdout, stderr io.Writer, runner Runner) int {
 		Agent: *agent, Project: *project, TaskType: *taskType, Difficulty: *difficulty,
 		Dir: *dir, BaseBranch: *baseBranch, StartModel: *startModel,
 		AllowKimi: *allowKimi, DryRun: *dryRun,
+		Timeout: *timeout, VerifyTimeout: *verifyTimeout, NoVerify: *noVerify,
+		ContextFile: contextPath, MaxUSD: *maxUSD,
 	}
 	if runner == nil && !*dryRun {
 		runner = &OpenCodeRunner{Bin: *bin, Dir: *dir}

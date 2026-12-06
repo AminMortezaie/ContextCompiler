@@ -13,12 +13,37 @@ import (
 	"github.com/aminmortezaie/contextcompiler/internal/tokens"
 )
 
+const (
+	defaultMaxFileBytes int64 = 512000
+	fixtureDataMaxBytes int64 = 64000
+)
+
+// ScanOptions controls default noise ignores and the size cap.
+type ScanOptions struct {
+	// NoDefaultIgnores disables lockfile/dir/minified/oversize/fixture skips.
+	NoDefaultIgnores bool
+	// MaxFileBytes caps large html/js/json/css/csv/txt/svg files. Zero uses the
+	// default (512000); a negative value disables the cap.
+	MaxFileBytes int64
+}
+
+func (o ScanOptions) maxFileBytes() int64 {
+	switch {
+	case o.MaxFileBytes == 0:
+		return defaultMaxFileBytes
+	case o.MaxFileBytes < 0:
+		return 0
+	default:
+		return o.MaxFileBytes
+	}
+}
+
 // FileInfo describes one kept file in the scanned repo.
 type FileInfo struct {
-	Path   string
-	Lang   string
-	Tokens int
-	Hash   string
+	Path   string `json:"path"`
+	Lang   string `json:"lang"`
+	Tokens int    `json:"tokens"`
+	Hash   string `json:"hash"`
 }
 
 // Module groups the kept files below one repo-relative directory.
@@ -38,17 +63,51 @@ type ScanResult struct {
 var junkExts = []string{
 	".png", ".jpg", ".gif", ".ico", ".pdf", ".zip", ".gz",
 	".exe", ".dll", ".so", ".a", ".o", ".pyc", ".class", ".jar",
-	".woff", ".woff2", ".ttf", ".min.js", ".min.css",
+	".woff", ".woff2", ".ttf",
 }
 
-var skipDirs = map[string]bool{
-	".git": true, ".cc": true, "vendor": true, "node_modules": true,
+var alwaysSkipDirs = map[string]bool{
+	".git": true, ".cc": true, "vendor": true,
 }
 
-// Scan walks root, honoring .gitignore files, and returns kept files grouped
-// by directory. Binary/junk files and vendor/.git/node_modules are skipped.
+var defaultNoiseDirs = map[string]bool{
+	"_next": true, "node_modules": true, ".next": true,
+	"dist": true, "build": true, "__pycache__": true,
+}
+
+var defaultLockfiles = map[string]bool{
+	"package-lock.json": true,
+	"yarn.lock":         true,
+	"pnpm-lock.yaml":    true,
+	"go.sum":            true,
+	"poetry.lock":       true,
+	"cargo.lock":        true,
+	"uv.lock":           true,
+}
+
+var cappedExts = map[string]bool{
+	".html": true, ".htm": true, ".js": true, ".json": true,
+	".css": true, ".csv": true, ".txt": true, ".svg": true,
+}
+
+var fixtureDataExts = map[string]bool{
+	".json": true, ".csv": true, ".html": true, ".txt": true,
+}
+
+// Scan walks root with default noise ignores.
 func Scan(root string) (*ScanResult, error) {
+	return ScanWithOptions(root, ScanOptions{})
+}
+
+// ScanWithOptions walks root, honoring .gitignore files, and returns kept files
+// grouped by directory. Binary/junk files, .git/.cc/vendor, and (unless
+// disabled) lockfiles, build dirs, minified/oversize files, and large fixture
+// data are skipped.
+func ScanWithOptions(root string, opts ScanOptions) (*ScanResult, error) {
 	root = filepath.Clean(root)
+	maxBytes := opts.maxFileBytes()
+	defaultIgnores := !opts.NoDefaultIgnores
+
 	var rules ignoreList
 	var files []FileInfo
 
@@ -75,7 +134,9 @@ func Scan(root string) (*ScanResult, error) {
 		}
 		if d.IsDir() {
 			if rel != "" {
-				if skipDirs[d.Name()] || rules.ignored(rel, true) {
+				if alwaysSkipDirs[d.Name()] ||
+					(defaultIgnores && defaultNoiseDirs[d.Name()]) ||
+					rules.ignored(rel, true) {
 					return filepath.SkipDir
 				}
 			}
@@ -85,6 +146,7 @@ func Scan(root string) (*ScanResult, error) {
 			return nil
 		}
 		if d.Name() == ".git" {
+			// A .git file (worktree/submodule pointer) is never context.
 			return nil
 		}
 		if rules.ignored(rel, false) {
@@ -92,6 +154,21 @@ func Scan(root string) (*ScanResult, error) {
 		}
 		if !d.Type().IsRegular() {
 			return nil
+		}
+		if defaultIgnores {
+			name := strings.ToLower(d.Name())
+			if defaultLockfiles[name] || isMinified(name) {
+				return nil
+			}
+			if fi, e := d.Info(); e == nil {
+				size := fi.Size()
+				if maxBytes > 0 && size > maxBytes && cappedExts[extOf(rel)] {
+					return nil
+				}
+				if size > fixtureDataMaxBytes && fixtureDataExts[extOf(rel)] && isFixtureDataPath(rel) {
+					return nil
+				}
+			}
 		}
 		info, ok, e := readFile(p, rel)
 		if e != nil {
@@ -165,7 +242,26 @@ func langOf(path string) string {
 		return "go"
 	case ".py":
 		return "python"
+	case ".js", ".mjs", ".cjs", ".jsx":
+		return "javascript"
+	case ".ts", ".tsx":
+		return "typescript"
+	case ".html", ".htm":
+		return "html"
 	default:
 		return "other"
 	}
+}
+
+func extOf(p string) string {
+	return strings.ToLower(filepath.Ext(p))
+}
+
+func isMinified(name string) bool {
+	return strings.HasSuffix(name, ".min.js") || strings.HasSuffix(name, ".min.css")
+}
+
+func isFixtureDataPath(rel string) bool {
+	low := "/" + strings.ToLower(filepath.ToSlash(rel))
+	return strings.Contains(low, "/fixtures/") || strings.Contains(low, "/testdata/")
 }

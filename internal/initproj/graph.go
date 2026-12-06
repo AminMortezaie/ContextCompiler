@@ -82,6 +82,10 @@ func buildImportEdges(root string, scan *ScanResult, imports map[string][]string
 	seen := make(map[string]memory.Edge)
 	for _, f := range scan.Files {
 		from := "file:" + f.Path
+		verb := " imports "
+		if f.Lang == "html" {
+			verb = " references "
+		}
 		for _, raw := range imports[f.Path] {
 			to, ok := res.resolve(f.Path, strings.TrimSpace(raw))
 			if !ok {
@@ -96,7 +100,7 @@ func buildImportEdges(root string, scan *ScanResult, imports map[string][]string
 				FromID: from,
 				ToID:   to,
 				Rel:    RelImports,
-				Fact:   from + " imports " + to,
+				Fact:   from + verb + to,
 			}
 		}
 	}

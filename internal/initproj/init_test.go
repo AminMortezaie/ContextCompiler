@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/aminmortezaie/contextcompiler/internal/fieldlog"
+	"github.com/aminmortezaie/contextcompiler/internal/fieldreport"
 )
 
 type stubSummarizer struct {
@@ -259,13 +260,36 @@ func TestRunFieldlogRow(t *testing.T) {
 	}
 }
 
-func TestRunFailureLogsFailRow(t *testing.T) {
+func TestRunFailureWritesNoRow(t *testing.T) {
 	root := filepath.Join("testdata", "repo1")
 	logPath := filepath.Join(t.TempDir(), "log.jsonl")
 	stub := &stubSummarizer{name: "stub", err: errors.New("boom")}
 	opts := Options{Out: t.TempDir(), Log: logPath, summarizer: stub}
 	if err := Run(context.Background(), root, opts); err == nil {
 		t.Fatal("Run succeeded, want error")
+	}
+	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
+		t.Fatalf("failed init wrote a field-log row: %v", err)
+	}
+}
+
+func TestRunZeroFilesWritesNoRow(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "log.jsonl")
+	opts := Options{Out: t.TempDir(), Log: logPath, NoSummarize: true}
+	if err := Run(context.Background(), t.TempDir(), opts); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
+		t.Fatalf("zero-file init wrote a field-log row: %v", err)
+	}
+}
+
+func TestRunDeterministicHasNoBaseline(t *testing.T) {
+	root := filepath.Join("testdata", "repo1")
+	logPath := filepath.Join(t.TempDir(), "log.jsonl")
+	opts := Options{Out: t.TempDir(), Log: logPath, NoSummarize: true}
+	if err := Run(context.Background(), root, opts); err != nil {
+		t.Fatal(err)
 	}
 	data, err := os.ReadFile(logPath)
 	if err != nil {
@@ -275,11 +299,28 @@ func TestRunFailureLogsFailRow(t *testing.T) {
 	if err := json.Unmarshal([]byte(strings.TrimSpace(string(data))), &rec); err != nil {
 		t.Fatal(err)
 	}
-	if rec.Result != "fail" {
-		t.Fatalf("result = %q, want fail", rec.Result)
+	if rec.Model != deterministicName {
+		t.Fatalf("model = %q, want %q", rec.Model, deterministicName)
 	}
-	if errs := fieldlog.Validate(&rec); len(errs) > 0 {
-		t.Fatalf("fail row invalid: %v", errs)
+	if rec.Baseline == nil || rec.Baseline.Model != deterministicName {
+		t.Fatalf("baseline = %+v, want deterministic model", rec.Baseline)
+	}
+	if rec.Baseline.EstCostUSD != nil || rec.Baseline.EstTimeS != nil {
+		t.Fatalf("deterministic baseline priced: %+v", rec.Baseline)
+	}
+	if rec.SavingsUSD != nil {
+		t.Fatalf("deterministic savings = %v, want null", *rec.SavingsUSD)
+	}
+
+	rep, err := fieldreport.Analyze(logPath, nil, fieldlog.DefaultBaselineModel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.BaselineCost.Sum != 0 || rep.BaselineCost.Known != 0 {
+		t.Fatalf("report added a baseline for deterministic row: %+v", rep.BaselineCost)
+	}
+	if rep.Savings.Sum != 0 || rep.Savings.Known != 0 {
+		t.Fatalf("report added savings for deterministic row: %+v", rep.Savings)
 	}
 }
 
@@ -405,4 +446,76 @@ func TestCommand(t *testing.T) {
 			t.Fatalf("stdout = %q", out.String())
 		}
 	})
+}
+
+func TestCommandDefaultIgnoreFlags(t *testing.T) {
+	root := writeScanTree(t, map[string]string{
+		"main.go":           "package main\n",
+		"package-lock.json": "{}\n",
+		"big.js":            strings.Repeat("a", 200),
+	})
+	readFiles := func(out string) map[string]bool {
+		data, err := os.ReadFile(filepath.Join(out, "context.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload contextJSON
+		if err := json.Unmarshal(data, &payload); err != nil {
+			t.Fatal(err)
+		}
+		got := make(map[string]bool, len(payload.Files))
+		for _, f := range payload.Files {
+			got[f.Path] = true
+		}
+		return got
+	}
+
+	var stdout, stderr bytes.Buffer
+	out := t.TempDir()
+	if code := Command([]string{root, "--no-summarize", "--out", out, "--log", filepath.Join(t.TempDir(), "log.jsonl")}, &stdout, &stderr); code != 0 {
+		t.Fatalf("default exit = %d; stderr=%s", code, stderr.String())
+	}
+	got := readFiles(out)
+	if !got["main.go"] || !got["big.js"] || got["package-lock.json"] {
+		t.Fatalf("default ignore flags wrong: %v", got)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	out = t.TempDir()
+	if code := Command([]string{
+		root, "--no-summarize", "--out", out, "--log", filepath.Join(t.TempDir(), "log.jsonl"),
+		"--no-default-ignores", "--max-file-bytes", "100",
+	}, &stdout, &stderr); code != 0 {
+		t.Fatalf("no-default exit = %d; stderr=%s", code, stderr.String())
+	}
+	got = readFiles(out)
+	if !got["main.go"] || !got["package-lock.json"] || !got["big.js"] {
+		t.Fatalf("no-default ignore flags wrong: %v", got)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	out = t.TempDir()
+	if code := Command([]string{
+		root, "--no-summarize", "--out", out, "--log", filepath.Join(t.TempDir(), "log.jsonl"),
+		"--max-file-bytes", "100",
+	}, &stdout, &stderr); code != 0 {
+		t.Fatalf("max-bytes exit = %d; stderr=%s", code, stderr.String())
+	}
+	got = readFiles(out)
+	if !got["main.go"] || got["package-lock.json"] || got["big.js"] {
+		t.Fatalf("max-file-bytes flag wrong: %v", got)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Command([]string{"-h"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("help exit = %d", code)
+	}
+	for _, flag := range []string{"no-default-ignores", "max-file-bytes"} {
+		if !strings.Contains(stderr.String(), flag) {
+			t.Fatalf("help does not document -%s:\n%s", flag, stderr.String())
+		}
+	}
 }
