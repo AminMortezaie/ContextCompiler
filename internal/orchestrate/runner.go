@@ -185,7 +185,7 @@ func RunPlanSummary(ctx context.Context, spec *Spec, opts RunOptions, runner Run
 				return summary, fmt.Errorf("log record invalid: %s", strings.Join(errs, "; "))
 			}
 			if err := fieldlog.Append(logPath(opts), rec); err != nil {
-				return summary, err
+				fmt.Fprintf(os.Stderr, "cc run: field log: %v\n", err)
 			}
 			summary.Attempts = append(summary.Attempts, summarizeAttempt(rec, sub))
 			fmt.Fprintf(stdout, "subtask=%s model=%s result=%s run_id=%s conflicts=%d\n", sub.ID, model, res.Result, rec.RunID, conflicts)
@@ -288,7 +288,7 @@ func logPath(opts RunOptions) string {
 	if opts.LogPath != "" {
 		return opts.LogPath
 	}
-	return fieldlog.DefaultLog
+	return fieldlog.DefaultLogPath()
 }
 
 func branchName(runID, subtaskID string) string {

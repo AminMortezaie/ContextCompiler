@@ -1,8 +1,12 @@
 package pricing
 
 import (
+	"bytes"
+	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/aminmortezaie/contextcompiler/configs"
 )
 
 func TestLoadRepoTable(t *testing.T) {
@@ -18,6 +22,34 @@ func TestLoadRepoTable(t *testing.T) {
 		if !m.Verified && m.Notes == "" {
 			t.Errorf("%s: unverified without a note", name)
 		}
+	}
+}
+
+func TestDefaultPathHonorsEnvAndFallsBackEmbedded(t *testing.T) {
+	custom := filepath.Join(t.TempDir(), "custom-pricing.json")
+	t.Setenv("CC_PRICING", custom)
+	if got := DefaultPath(); got != custom {
+		t.Fatalf("DefaultPath = %q, want %q", got, custom)
+	}
+
+	missing := filepath.Join(t.TempDir(), "missing.json")
+	t.Setenv("CC_PRICING", missing)
+	tab, err := LoadDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := tab.Models["anthropic/claude-sonnet-5.5"]; !ok {
+		t.Fatalf("embedded fallback missing baseline model: %v", tab.Models)
+	}
+}
+
+func TestEmbeddedMatchesFile(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "configs", "pricing.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(b, configs.PricingJSON) {
+		t.Fatal("embedded pricing table differs from configs/pricing.json")
 	}
 }
 

@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
+
+	"github.com/aminmortezaie/contextcompiler/configs"
 )
 
 // Model is one row in configs/pricing.json. Prices are USD per 1,000,000
@@ -27,22 +30,60 @@ type Table struct {
 	Models map[string]Model `json:"models"`
 }
 
+// DefaultPath is the pricing table path: CC_PRICING, then configs/pricing.json
+// in the working directory, then pricing.json or configs/pricing.json next to
+// the executable.
+func DefaultPath() string {
+	if v := os.Getenv("CC_PRICING"); v != "" {
+		return v
+	}
+	if _, err := os.Stat(filepath.Join("configs", "pricing.json")); err == nil {
+		return filepath.Join("configs", "pricing.json")
+	}
+	if exe, err := os.Executable(); err == nil {
+		dir := filepath.Dir(exe)
+		for _, p := range []string{
+			filepath.Join(dir, "pricing.json"),
+			filepath.Join(dir, "configs", "pricing.json"),
+		} {
+			if _, err := os.Stat(p); err == nil {
+				return p
+			}
+		}
+	}
+	return filepath.Join("configs", "pricing.json")
+}
+
 // Load reads and minimally validates a pricing table.
 func Load(path string) (*Table, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
+	return parse(b, path)
+}
+
+// LoadDefault resolves DefaultPath and falls back to the embedded checked-in
+// table when the file cannot be loaded.
+func LoadDefault() (*Table, error) {
+	path := DefaultPath()
+	if t, err := Load(path); err == nil {
+		return t, nil
+	}
+	return parse(configs.PricingJSON, "embedded")
+}
+
+func parse(b []byte, name string) (*Table, error) {
 	var t Table
 	if err := json.Unmarshal(b, &t); err != nil {
-		return nil, fmt.Errorf("pricing %s: %w", path, err)
+		return nil, fmt.Errorf("pricing %s: %w", name, err)
 	}
 	if t.Models == nil {
-		return nil, fmt.Errorf("pricing %s: no models", path)
+		return nil, fmt.Errorf("pricing %s: no models", name)
 	}
-	for name, m := range t.Models {
+	for model, m := range t.Models {
 		if m.InputPerMTok < 0 || m.OutputPerMTok < 0 {
-			return nil, fmt.Errorf("pricing %s: model %q has negative price", path, name)
+			return nil, fmt.Errorf("pricing %s: model %q has negative price", name, model)
 		}
 	}
 	return &t, nil

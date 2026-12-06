@@ -18,7 +18,7 @@ func Command(args []string, stdout, stderr io.Writer) int {
 
 	var (
 		logPath         = fs.String("log", DefaultLogPath(), "append-only JSONL path")
-		pricingPath     = fs.String("pricing", "configs/pricing.json", "pricing table")
+		pricingPath     = fs.String("pricing", "", "pricing table (default: $CC_PRICING, configs/pricing.json, or embedded)")
 		baselineModel   = fs.String("baseline-model", DefaultBaselineModel, "counterfactual model")
 		scopeJSON       = fs.String("scope-json", "", "scope object")
 		contextJSON     = fs.String("context-json", "", "context object")
@@ -181,10 +181,14 @@ func Command(args []string, stdout, stderr io.Writer) int {
 	FillFromExport(rec, exp)
 
 	var table *pricing.Table
-	if t, err := pricing.Load(*pricingPath); err == nil {
-		table = t
+	var priceErr error
+	if *pricingPath == "" {
+		table, priceErr = pricing.LoadDefault()
 	} else {
-		fmt.Fprintf(stderr, "cc log: pricing unavailable (%v); baseline left null\n", err)
+		table, priceErr = pricing.Load(*pricingPath)
+	}
+	if priceErr != nil {
+		fmt.Fprintf(stderr, "cc log: pricing unavailable (%v); baseline left null\n", priceErr)
 	}
 	ComputeBaseline(rec, table, *baselineModel)
 

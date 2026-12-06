@@ -52,6 +52,14 @@ product, and not an agent framework.
 `opencode-go/deepseek-v4.1-flash` → `opencode-go/glm-5.3`; Kimi is appended
 only with `-allow-kimi`. `cc plan` defaults to `opencode-go/glm-5.3` as planner.
 
+### Default paths
+
+- Field log: `$CC_FIELD_LOG` if set, otherwise `$HOME/.cc/runs.jsonl`.
+- Pricing: `$CC_PRICING` if set, otherwise `configs/pricing.json`, a
+  `pricing.json` / `configs/pricing.json` next to the binary, or the embedded
+  copy of the checked-in table.
+- `-log` and `-pricing` override both.
+
 ### Files written by `cc init`
 
 Under the output directory (default `<repo>/.cc`):
