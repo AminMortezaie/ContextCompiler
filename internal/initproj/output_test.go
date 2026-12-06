@@ -1,9 +1,38 @@
 package initproj
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestReadContextFileInfoKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"legacy", `{"files":[{"Path":"main.go","Lang":"go","Tokens":12,"Hash":"abc"}]}`},
+		{"snake", `{"files":[{"path":"main.go","lang":"go","tokens":12,"hash":"abc"}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "context.json")
+			if err := os.WriteFile(p, []byte(tc.body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cf, err := ReadContext(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(cf.Files) != 1 {
+				t.Fatalf("files = %d, want 1", len(cf.Files))
+			}
+			f := cf.Files[0]
+			if f.Path != "main.go" || f.Lang != "go" || f.Tokens != 12 || f.Hash != "abc" {
+				t.Fatalf("file = %+v", f)
+			}
+		})
+	}
+}
 
 func TestWriteReadContextRoundTrip(t *testing.T) {
 	root := filepath.Join("testdata", "repo1")

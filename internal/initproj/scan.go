@@ -40,10 +40,10 @@ func (o ScanOptions) maxFileBytes() int64 {
 
 // FileInfo describes one kept file in the scanned repo.
 type FileInfo struct {
-	Path   string
-	Lang   string
-	Tokens int
-	Hash   string
+	Path   string `json:"path"`
+	Lang   string `json:"lang"`
+	Tokens int    `json:"tokens"`
+	Hash   string `json:"hash"`
 }
 
 // Module groups the kept files below one repo-relative directory.

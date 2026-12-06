@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/aminmortezaie/contextcompiler/internal/fieldlog"
+	"github.com/aminmortezaie/contextcompiler/internal/fieldreport"
 )
 
 type stubSummarizer struct {
@@ -259,13 +260,36 @@ func TestRunFieldlogRow(t *testing.T) {
 	}
 }
 
-func TestRunFailureLogsFailRow(t *testing.T) {
+func TestRunFailureWritesNoRow(t *testing.T) {
 	root := filepath.Join("testdata", "repo1")
 	logPath := filepath.Join(t.TempDir(), "log.jsonl")
 	stub := &stubSummarizer{name: "stub", err: errors.New("boom")}
 	opts := Options{Out: t.TempDir(), Log: logPath, summarizer: stub}
 	if err := Run(context.Background(), root, opts); err == nil {
 		t.Fatal("Run succeeded, want error")
+	}
+	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
+		t.Fatalf("failed init wrote a field-log row: %v", err)
+	}
+}
+
+func TestRunZeroFilesWritesNoRow(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "log.jsonl")
+	opts := Options{Out: t.TempDir(), Log: logPath, NoSummarize: true}
+	if err := Run(context.Background(), t.TempDir(), opts); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
+		t.Fatalf("zero-file init wrote a field-log row: %v", err)
+	}
+}
+
+func TestRunDeterministicHasNoBaseline(t *testing.T) {
+	root := filepath.Join("testdata", "repo1")
+	logPath := filepath.Join(t.TempDir(), "log.jsonl")
+	opts := Options{Out: t.TempDir(), Log: logPath, NoSummarize: true}
+	if err := Run(context.Background(), root, opts); err != nil {
+		t.Fatal(err)
 	}
 	data, err := os.ReadFile(logPath)
 	if err != nil {
@@ -275,11 +299,28 @@ func TestRunFailureLogsFailRow(t *testing.T) {
 	if err := json.Unmarshal([]byte(strings.TrimSpace(string(data))), &rec); err != nil {
 		t.Fatal(err)
 	}
-	if rec.Result != "fail" {
-		t.Fatalf("result = %q, want fail", rec.Result)
+	if rec.Model != deterministicName {
+		t.Fatalf("model = %q, want %q", rec.Model, deterministicName)
 	}
-	if errs := fieldlog.Validate(&rec); len(errs) > 0 {
-		t.Fatalf("fail row invalid: %v", errs)
+	if rec.Baseline == nil || rec.Baseline.Model != deterministicName {
+		t.Fatalf("baseline = %+v, want deterministic model", rec.Baseline)
+	}
+	if rec.Baseline.EstCostUSD != nil || rec.Baseline.EstTimeS != nil {
+		t.Fatalf("deterministic baseline priced: %+v", rec.Baseline)
+	}
+	if rec.SavingsUSD != nil {
+		t.Fatalf("deterministic savings = %v, want null", *rec.SavingsUSD)
+	}
+
+	rep, err := fieldreport.Analyze(logPath, nil, fieldlog.DefaultBaselineModel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.BaselineCost.Sum != 0 || rep.BaselineCost.Known != 0 {
+		t.Fatalf("report added a baseline for deterministic row: %+v", rep.BaselineCost)
+	}
+	if rep.Savings.Sum != 0 || rep.Savings.Known != 0 {
+		t.Fatalf("report added savings for deterministic row: %+v", rep.Savings)
 	}
 }
 
