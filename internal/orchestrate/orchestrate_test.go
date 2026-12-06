@@ -568,6 +568,31 @@ func TestCommandRunFakeRunnerWritesLogRows(t *testing.T) {
 	}
 }
 
+func TestCommandRunPassesContextFile(t *testing.T) {
+	spec := &Spec{Subtasks: []Subtask{{ID: "a", Description: "d", TargetFiles: []string{"a.go"}, EstTokens: 10}}}
+	plan := writeSpecFile(t, spec)
+	contextFile := filepath.Join(t.TempDir(), "ctx.txt")
+	if err := os.WriteFile(contextFile, []byte("compiled context"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	wall := 1.0
+	runner := funcRunner(func(_ context.Context, req TaskRequest) (TaskResult, error) {
+		got = req.ContextFile
+		return TaskResult{Result: "pass", WallTimeS: &wall}, nil
+	})
+	var stdout, stderr bytes.Buffer
+	code := commandRun([]string{
+		"--plan", plan, "--log", filepath.Join(t.TempDir(), "runs.jsonl"), "--context", contextFile,
+	}, &stdout, &stderr, runner)
+	if code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	if got != contextFile {
+		t.Fatalf("context=%q want=%q", got, contextFile)
+	}
+}
+
 func intPtr(v int) *int { return &v }
 
 func TestRunPlanSkipsUnavailableModel(t *testing.T) {
@@ -602,5 +627,61 @@ func TestRunPlanSkipsUnavailableModel(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "unavailable") {
 		t.Fatalf("stdout should note the skip: %q", stdout.String())
+	}
+}
+
+func TestDefaultProjectFromRepoDir(t *testing.T) {
+	t.Setenv("CC_PROJECT", "")
+	dir := t.TempDir()
+	if got := defaultProject(dir); got != filepath.Base(dir) {
+		t.Fatalf("default project=%q want=%q", got, filepath.Base(dir))
+	}
+	t.Setenv("CC_PROJECT", "custom-project")
+	if got := defaultProject(dir); got != "custom-project" {
+		t.Fatalf("CC_PROJECT not honored: %q", got)
+	}
+}
+
+func TestMaxUSDStopsLadderAfterAttempt(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "runs.jsonl")
+	spec := &Spec{Subtasks: []Subtask{{ID: "a", Description: "d", TargetFiles: []string{"a.go"}, EstTokens: 10}}}
+	var calls int
+	runner := funcRunner(func(context.Context, TaskRequest) (TaskResult, error) {
+		calls++
+		cost := 0.6
+		wall := 5.0
+		return TaskResult{Result: "fail", FailReason: "other", CostUSD: &cost, WallTimeS: &wall}, nil
+	})
+	var stdout bytes.Buffer
+	err := RunPlan(context.Background(), spec, RunOptions{
+		LogPath: log, Agent: "tester", Project: "p", TaskType: "logic", Difficulty: "routine",
+		Dir: t.TempDir(), BaseBranch: "main", Ladder: []string{"m1", "m2", "m3"},
+		MaxUSD: 1.0,
+	}, runner, &stdout)
+	if err == nil || !strings.Contains(err.Error(), "spend cap reached") || !strings.Contains(err.Error(), "--max-usd") {
+		t.Fatalf("err=%v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("calls=%d want 2 before the cap stops the ladder", calls)
+	}
+	if rows := readLog(t, log); len(rows) != 2 {
+		t.Fatalf("rows=%d want 2", len(rows))
+	}
+}
+
+func TestMaxUSDIncludesPlannerSpend(t *testing.T) {
+	spec := &Spec{Subtasks: []Subtask{{ID: "a", Description: "d", TargetFiles: []string{"a.go"}, EstTokens: 10}}}
+	runner := funcRunner(func(context.Context, TaskRequest) (TaskResult, error) {
+		t.Fatal("runner must not be called when the planner already hit the cap")
+		return TaskResult{}, nil
+	})
+	var stdout bytes.Buffer
+	err := RunPlan(context.Background(), spec, RunOptions{
+		LogPath: filepath.Join(t.TempDir(), "runs.jsonl"), Agent: "tester", Project: "p",
+		TaskType: "logic", Difficulty: "routine", Dir: t.TempDir(),
+		Ladder: []string{"m1"}, SpentUSD: 1.5, MaxUSD: 1.0,
+	}, runner, &stdout)
+	if err == nil || !strings.Contains(err.Error(), "planner cost") {
+		t.Fatalf("err=%v", err)
 	}
 }

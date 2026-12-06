@@ -33,6 +33,8 @@ type TaskRequest struct {
 	Dir         string
 	Attempt     int
 	ParentRunID string
+	// ContextFile is the compiled context attached to the worker prompt.
+	ContextFile string
 	// Timeout bounds the OpenCode child process; zero uses the 10m default.
 	Timeout time.Duration
 	// VerifyTimeout bounds each verification command; zero uses 300s.
@@ -76,6 +78,13 @@ type RunOptions struct {
 	Timeout       time.Duration
 	VerifyTimeout time.Duration
 	NoVerify      bool
+	// ContextFile is attached to every worker attempt as a compiled context.
+	ContextFile string
+	// SpentUSD is cost already incurred before this run (e.g. the planner).
+	SpentUSD float64
+	// MaxUSD stops the ladder once cumulative actual cost reaches the cap;
+	// zero disables the cap.
+	MaxUSD float64
 }
 
 // Ladder returns the worker model order. Kimi is appended only when explicitly
@@ -155,6 +164,10 @@ func RunPlanSummary(ctx context.Context, spec *Spec, opts RunOptions, runner Run
 	if runner == nil {
 		return summary, fmt.Errorf("no runner configured")
 	}
+	spent := opts.SpentUSD
+	if opts.MaxUSD > 0 && spent >= opts.MaxUSD {
+		return summary, spendCapError(opts.MaxUSD, spent, "before the first worker attempt (planner cost)")
+	}
 
 	var conflicted []string
 	unavailable := map[string]bool{}
@@ -176,7 +189,8 @@ func RunPlanSummary(ctx context.Context, spec *Spec, opts RunOptions, runner Run
 			res, runErr := runner.RunTask(ctx, TaskRequest{
 				Subtask: sub, Model: model, Branch: branch, BaseBranch: opts.BaseBranch,
 				Dir: opts.Dir, Attempt: attempt, ParentRunID: parent,
-				Timeout: opts.Timeout, VerifyTimeout: opts.VerifyTimeout, NoVerify: opts.NoVerify,
+				ContextFile: opts.ContextFile,
+				Timeout:     opts.Timeout, VerifyTimeout: opts.VerifyTimeout, NoVerify: opts.NoVerify,
 			})
 			if runErr != nil {
 				res = TaskResult{Result: "error", FailReason: "other", Notes: runErr.Error()}
@@ -190,7 +204,8 @@ func RunPlanSummary(ctx context.Context, spec *Spec, opts RunOptions, runner Run
 				conflicts, integrateErr = runner.Integrate(ctx, TaskRequest{
 					Subtask: sub, Model: model, Branch: branch, BaseBranch: opts.BaseBranch,
 					Dir: opts.Dir, Attempt: attempt, ParentRunID: parent,
-					Timeout: opts.Timeout, VerifyTimeout: opts.VerifyTimeout, NoVerify: opts.NoVerify,
+					ContextFile: opts.ContextFile,
+					Timeout:     opts.Timeout, VerifyTimeout: opts.VerifyTimeout, NoVerify: opts.NoVerify,
 				})
 				if integrateErr == nil && conflicts > 0 {
 					conflicted = append(conflicted, fmt.Sprintf("%s (branch %s)", sub.ID, branch))
@@ -215,6 +230,13 @@ func RunPlanSummary(ctx context.Context, spec *Spec, opts RunOptions, runner Run
 			}
 			summary.Attempts = append(summary.Attempts, summarizeAttempt(rec, sub))
 			fmt.Fprintf(stdout, "subtask=%s model=%s result=%s run_id=%s conflicts=%d\n", sub.ID, model, res.Result, rec.RunID, conflicts)
+			if rec.CostUSD != nil {
+				spent += *rec.CostUSD
+			}
+			if opts.MaxUSD > 0 && spent >= opts.MaxUSD {
+				where := fmt.Sprintf("after subtask %s attempt %d on %s", sub.ID, attempt, model)
+				return summary, spendCapError(opts.MaxUSD, spent, where)
+			}
 			parent = rec.RunID
 			if integrateErr != nil {
 				return summary, fmt.Errorf("subtask %s integration failed: %w", sub.ID, integrateErr)
@@ -317,6 +339,10 @@ func logPath(opts RunOptions) string {
 	return fieldlog.DefaultLogPath()
 }
 
+func spendCapError(capUSD, spent float64, where string) error {
+	return fmt.Errorf("spend cap reached: --max-usd $%.6f (spent $%.6f %s)", capUSD, spent, where)
+}
+
 func branchName(runID, subtaskID string) string {
 	safe := strings.Map(func(r rune) rune {
 		switch {
@@ -329,11 +355,17 @@ func branchName(runID, subtaskID string) string {
 	return fmt.Sprintf("cc/%s/%s", runID, safe)
 }
 
-func WorkerPrompt(sub Subtask) string {
+// WorkerBriefMessage is the short argv prompt; the full task goes in a file.
+const WorkerBriefMessage = "Follow the attached brief. Do the work. At the end print a SUMMARY of at most 5 short lines."
+
+func WorkerPrompt(sub Subtask, hasContext bool) string {
 	var b strings.Builder
 	b.WriteString("Implement this subtask and nothing else. Only edit the target files listed below.\n")
-	b.WriteString("When done, leave the changes on the current branch.\n\n")
-	b.WriteString("SUBTASK: ")
+	b.WriteString("When done, leave the changes on the current branch.\n")
+	if hasContext {
+		b.WriteString("A compiled context file is attached; use it to find relevant files first.\n")
+	}
+	b.WriteString("\nSUBTASK: ")
 	b.WriteString(sub.Description)
 	b.WriteString("\nTARGET FILES:\n")
 	for _, f := range sub.TargetFiles {
@@ -342,6 +374,25 @@ func WorkerPrompt(sub Subtask) string {
 		b.WriteString("\n")
 	}
 	return b.String()
+}
+
+// writeTempFile writes body to a new temp file and returns its path.
+func writeTempFile(pattern, body string) (string, error) {
+	f, err := os.CreateTemp("", pattern)
+	if err != nil {
+		return "", err
+	}
+	path := f.Name()
+	if _, err := io.WriteString(f, body); err != nil {
+		f.Close()
+		os.Remove(path)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(path)
+		return "", err
+	}
+	return path, nil
 }
 
 // OpenCodeRunner executes one worker attempt and creates/checks out the
@@ -375,8 +426,18 @@ func (r *OpenCodeRunner) RunTask(ctx context.Context, req TaskRequest) (TaskResu
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	promptPath, err := writeTempFile("cc-worker-prompt-*.txt", WorkerPrompt(req.Subtask, req.ContextFile != ""))
+	if err != nil {
+		return TaskResult{Result: "error", FailReason: "other", Notes: err.Error()}, nil
+	}
+	defer os.Remove(promptPath)
+	args := []string{"run", "--auto", "--model", req.Model, "-f", promptPath}
+	if req.ContextFile != "" {
+		args = append(args, "-f", req.ContextFile)
+	}
+	args = append(args, "--", WorkerBriefMessage)
 	start := time.Now()
-	out, err := captureOpenCode(runCtx, r.Bin, dir, childEnv(req.Model), "run", "--auto", "--model", req.Model, WorkerPrompt(req.Subtask))
+	out, err := captureOpenCode(runCtx, r.Bin, dir, childEnv(req.Model), args...)
 	wall := time.Since(start).Seconds()
 	res := TaskResult{WallTimeS: &wall}
 	text := strings.TrimSpace(string(out))

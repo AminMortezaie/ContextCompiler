@@ -15,6 +15,17 @@ const fakeOpenCodeScript = `#!/bin/sh
 cmd="$1"
 case "$cmd" in
   run)
+    if [ -n "$CC_FAKE_ARGS" ]; then
+      : > "$CC_FAKE_ARGS"
+      for a in "$@"; do printf '%s\n' "$a" >> "$CC_FAKE_ARGS"; done
+    fi
+    if [ -n "$CC_FAKE_PROMPT_COPY" ]; then
+      prev=""
+      for a in "$@"; do
+        if [ "$prev" = "-f" ]; then cp "$a" "$CC_FAKE_PROMPT_COPY"; break; fi
+        prev="$a"
+      done
+    fi
     if [ -n "$CC_FAKE_TOUCH" ]; then
       printf 'touched\n' > "$CC_FAKE_TOUCH"
     fi
@@ -48,6 +59,9 @@ case "$cmd" in
     fi
     ;;
   export)
+    if [ -n "$CC_FAKE_EXPORT_FAIL" ]; then
+      exit 1
+    fi
     cat <<'EOF'
 {"info":{"id":"ses_fake_1","time":{"created":1764800000000,"updated":1764800060000},"tokens":{"input":1234,"output":321,"reasoning":0,"cache":{"write":0,"read":900}},"cost":0.0123},"messages":[]}
 EOF
@@ -366,4 +380,125 @@ func envValue(env []string, key string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+func TestOpenCodeRunnerAttachesContextAndPromptFiles(t *testing.T) {
+	dir := newRepo(t)
+	bin := fakeOpenCode(t)
+	t.Setenv("CC_FAKE_TOUCH", filepath.Join(dir, "touched.txt"))
+	argsPath := filepath.Join(t.TempDir(), "args.txt")
+	promptCopy := filepath.Join(t.TempDir(), "prompt.txt")
+	t.Setenv("CC_FAKE_ARGS", argsPath)
+	t.Setenv("CC_FAKE_PROMPT_COPY", promptCopy)
+
+	ctx := filepath.Join(t.TempDir(), "context.txt")
+	if err := os.WriteFile(ctx, []byte("compiled context"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	r := &OpenCodeRunner{Bin: bin, Dir: dir}
+	res, err := r.RunTask(context.Background(), TaskRequest{
+		Subtask:     Subtask{ID: "t1", Description: "d", TargetFiles: []string{"touched.txt"}},
+		Model:       "m",
+		Branch:      "cc/run/t1",
+		BaseBranch:  "main",
+		Dir:         dir,
+		ContextFile: ctx,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Result != "pass" {
+		t.Fatalf("result=%q notes=%q", res.Result, res.Notes)
+	}
+
+	b, err := os.ReadFile(argsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, line := range strings.Split(strings.TrimRight(string(b), "\n"), "\n") {
+		got = append(got, line)
+	}
+	if len(got) == 0 || got[len(got)-1] != WorkerBriefMessage {
+		t.Fatalf("argv must end with the short brief: %v", got)
+	}
+	attachments := 0
+	for i, a := range got {
+		if a == "-f" && i+1 < len(got) {
+			attachments++
+		}
+		if strings.Contains(a, "Implement this subtask") {
+			t.Fatalf("long prompt leaked into argv: %v", got)
+		}
+	}
+	if attachments != 2 {
+		t.Fatalf("attachments=%d want prompt+context: %v", attachments, got)
+	}
+	foundContext := false
+	for _, a := range got {
+		if a == ctx {
+			foundContext = true
+		}
+	}
+	if !foundContext {
+		t.Fatalf("context file missing from argv: %v", got)
+	}
+	pb, err := os.ReadFile(promptCopy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(pb), "A compiled context file is attached") {
+		t.Fatalf("prompt missing context instruction:\n%s", pb)
+	}
+}
+
+func TestPlannerCallLoggedWithExportCost(t *testing.T) {
+	clearOpenCodeEnv(t)
+	bin := fakeOpenCode(t)
+	t.Setenv("CC_FAKE_LARGE", "1")
+	log := filepath.Join(t.TempDir(), "runs.jsonl")
+
+	p := &OpenCodePlanner{
+		Bin: bin, Model: "opencode-go/glm-5.3", Dir: t.TempDir(),
+		LogPath: log, Agent: "cc", Project: "proj", TaskType: "mgmt", Difficulty: "routine",
+	}
+	if _, err := p.Plan(context.Background(), "task", ""); err != nil {
+		t.Fatal(err)
+	}
+	rows := readLog(t, log)
+	if len(rows) != 1 {
+		t.Fatalf("rows=%d want 1", len(rows))
+	}
+	row := rows[0]
+	if row["item"] != "cc-plan" || row["model"] != "opencode-go/glm-5.3" || row["project"] != "proj" {
+		t.Fatalf("planner row=%v", row)
+	}
+	cost, ok := row["cost_usd"].(float64)
+	if !ok || math.Abs(cost-0.0123) > 1e-9 {
+		t.Fatalf("planner cost=%v want 0.0123", row["cost_usd"])
+	}
+}
+
+func TestPlannerCallLoggedWithUnknownCostWhenExportFails(t *testing.T) {
+	clearOpenCodeEnv(t)
+	bin := fakeOpenCode(t)
+	t.Setenv("CC_FAKE_LARGE", "1")
+	t.Setenv("CC_FAKE_EXPORT_FAIL", "1")
+	log := filepath.Join(t.TempDir(), "runs.jsonl")
+
+	p := &OpenCodePlanner{
+		Bin: bin, Model: "opencode-go/glm-5.3", Dir: t.TempDir(),
+		LogPath: log, Agent: "cc", Project: "proj", TaskType: "mgmt", Difficulty: "routine",
+	}
+	if _, err := p.Plan(context.Background(), "task", ""); err != nil {
+		t.Fatal(err)
+	}
+	rows := readLog(t, log)
+	if len(rows) != 1 {
+		t.Fatalf("rows=%d want 1", len(rows))
+	}
+	if v, present := rows[0]["cost_usd"]; present && v != nil {
+		t.Fatalf("unknown cost must be null, not zero: %v", v)
+	}
 }
