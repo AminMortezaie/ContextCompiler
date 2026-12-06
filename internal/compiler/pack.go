@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/aminmortezaie/contextcompiler/internal/memory"
 	"github.com/aminmortezaie/contextcompiler/internal/state"
@@ -230,7 +231,12 @@ func budgetPack(ranked []scoredEnt, edges []memory.Edge, episodes []memory.Episo
 	}
 	for _, c := range mustKeep {
 		mustSet[c.e.ID] = true
-		keep(truncateCand(c, mustShare))
+		avail := tokenBudget - used
+		if avail < 1 {
+			drop(c)
+			continue
+		}
+		keep(truncateCand(c, min(mustShare, avail)))
 	}
 	for _, c := range reserved {
 		if mustSet[c.e.ID] {
@@ -389,6 +395,9 @@ func truncateCand(c packCand, maxTok int) packCand {
 	}
 	limit := maxTok * tokens.CharsPerToken
 	if limit < len(c.text) {
+		for limit > 0 && !utf8.RuneStart(c.text[limit]) {
+			limit--
+		}
 		c.text = c.text[:limit]
 	}
 	c.tok = tokens.Estimate(c.text)
