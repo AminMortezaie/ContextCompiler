@@ -50,7 +50,9 @@ product, and not an agent framework.
 `cc run`'s actual ladder is
 `opencode/deepseek-v4.1-flash-free` → `zai/glm-4.7-flash` →
 `opencode-go/deepseek-v4.1-flash` → `opencode-go/glm-5.3`; Kimi is appended
-only with `-allow-kimi`. `cc plan` defaults to `opencode-go/glm-5.3` as planner.
+only with `-allow-kimi`. `cc plan` defaults to `opencode-go/glm-5.3` as planner;
+`cc do` defaults to the free `opencode/deepseek-v4.1-flash-free` and takes
+`-planner-model` to override.
 
 ### Default paths
 

@@ -63,6 +63,41 @@ func TestPackReservesBudgetForTestAndFrontend(t *testing.T) {
 	}
 }
 
+func TestCompileKeepsDroppedFrontendAsSummary(t *testing.T) {
+	src := sourceFile("file:src/alpha.py", strings.Repeat("render source ", 20))
+	head := "render body { color: red; }"
+	longTail := strings.Repeat(".card { padding: 1px; }\n", 200)
+	ents := []state.Entity{src}
+	for _, name := range []string{"a", "b", "c", "d"} {
+		ents = append(ents, sourceFile("file:src/"+name+".css", head+"\n"+longTail))
+	}
+	budget := nodeTokens(src) + 200
+
+	contract := compiler.TaskContract{
+		Keywords:      []string{"render", "source"},
+		RequiredKinds: []string{"document"},
+	}
+	res := compiler.Compile(ents, contract, compiler.Options{TokenBudget: budget})
+
+	got := make(map[string]bool, len(res.SelectedIDs))
+	for _, id := range res.SelectedIDs {
+		got[id] = true
+	}
+	target := "file:src/d.css"
+	if !got[target] {
+		t.Fatalf("related frontend file %s was dropped; selected=%v", target, res.SelectedIDs)
+	}
+	if !strings.Contains(res.Context, head) {
+		t.Fatalf("frontend summary missing head %q; context=%q", head, res.Context)
+	}
+	if strings.Contains(res.Context, longTail) {
+		t.Fatalf("frontend file was packed in full instead of summarized")
+	}
+	if res.Budget.TokensUsed > budget {
+		t.Fatalf("tokens used %d exceed budget %d", res.Budget.TokensUsed, budget)
+	}
+}
+
 func TestDroppedTopTargetsMakeInsufficient(t *testing.T) {
 	srcText := strings.Repeat("render source ", 20)
 	var ents []state.Entity
@@ -96,5 +131,36 @@ func TestDroppedTopTargetsMakeInsufficient(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("missing top_targets_packed check: %+v", res.Sufficiency.Checks)
+	}
+}
+
+func TestCompilePairsUnretrievedSourceTestCompact(t *testing.T) {
+	src := sourceFile("file:src/alpha.py", strings.Repeat("render source ", 20))
+	longTail := strings.Repeat("z", 2000)
+	test := sourceFile("file:tests/test_alpha.py", "unrelated filler "+longTail)
+
+	contract := compiler.TaskContract{
+		Keywords:      []string{"render", "source"},
+		RequiredKinds: []string{"document"},
+	}
+	res := compiler.Compile([]state.Entity{src, test}, contract, compiler.Options{TokenBudget: 400})
+
+	for _, id := range res.RetrievedIDs {
+		if id == test.ID {
+			t.Fatalf("test file should not be retrieved on its own; retrieved=%v", res.RetrievedIDs)
+		}
+	}
+	got := make(map[string]bool, len(res.SelectedIDs))
+	for _, id := range res.SelectedIDs {
+		got[id] = true
+	}
+	if !got[src.ID] {
+		t.Fatalf("source file %s not selected; selected=%v", src.ID, res.SelectedIDs)
+	}
+	if !got[test.ID] {
+		t.Fatalf("paired test file %s not selected; selected=%v", test.ID, res.SelectedIDs)
+	}
+	if strings.Contains(res.Context, longTail) {
+		t.Fatalf("paired test should be signature-only, but full body was packed")
 	}
 }
