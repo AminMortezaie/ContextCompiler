@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"syscall"
 	"testing"
 
 	"github.com/aminmortezaie/contextcompiler/internal/tokens"
@@ -122,6 +123,60 @@ func TestScanRepo1(t *testing.T) {
 		}
 		if m.Tokens != sum {
 			t.Fatalf("module %q tokens = %d, want %d", m.Dir, m.Tokens, sum)
+		}
+	}
+}
+
+func TestScanSkipsSymlinksAndSpecialFiles(t *testing.T) {
+	root := t.TempDir()
+	write := func(rel, body string) {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("main.go", "package main\n")
+	write("keep.txt", "kept\n")
+	write("realdir/inner.go", "package inner\n")
+
+	if err := os.Symlink(filepath.Join(root, "realdir"), filepath.Join(root, "linked")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(root, "pipe"), 0o644); err != nil {
+		t.Skipf("mkfifo unsupported: %v", err)
+	}
+
+	unreadable := os.Geteuid() != 0
+	if unreadable {
+		write("secret.txt", "secret\n")
+		if err := os.Chmod(filepath.Join(root, "secret.txt"), 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(filepath.Join(root, "secret.txt"), 0o644) })
+	}
+
+	res, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]string, len(res.Files))
+	for i, f := range res.Files {
+		got[i] = f.Path
+	}
+	want := []string{"keep.txt", "main.go", "realdir/inner.go"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("files = %v, want %v", got, want)
+	}
+	bad := []string{"linked", "linked/inner.go", "pipe"}
+	if unreadable {
+		bad = append(bad, "secret.txt")
+	}
+	for _, p := range bad {
+		if slices.Contains(got, p) {
+			t.Fatalf("skipped entry %q was scanned: %v", p, got)
 		}
 	}
 }

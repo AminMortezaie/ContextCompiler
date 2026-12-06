@@ -33,7 +33,7 @@ func commandDo(args []string, stdout, stderr io.Writer, plan PlanFunc, runner Ru
 	draftPath := fs.String("draft", "", "offline planner draft JSON (skips the model)")
 	dryRun := fs.Bool("dry-run", false, "print planned attempts without running anything")
 	logPath := fs.String("log", fieldlog.DefaultLogPath(), "field log JSONL")
-	pricingPath := fs.String("pricing", "configs/pricing.json", "pricing table")
+	pricingPath := fs.String("pricing", "", "pricing table (default: $CC_PRICING, configs/pricing.json, or embedded)")
 	plannerModel := fs.String("planner-model", DefaultPlannerModel, "strong planner model")
 	workerModel := fs.String("worker-model", "opencode-go/deepseek-v4.1-flash", "worker model used for the split cost estimate")
 	overhead := fs.Int("agent-overhead-tokens", 500, "context overhead per split agent")
@@ -133,10 +133,14 @@ func commandDo(args []string, stdout, stderr io.Writer, plan PlanFunc, runner Ru
 	}
 
 	var table *pricing.Table
-	if t, err := pricing.Load(*pricingPath); err == nil {
-		table = t
+	var priceErr error
+	if *pricingPath == "" {
+		table, priceErr = pricing.LoadDefault()
 	} else {
-		fmt.Fprintf(stderr, "cc do: pricing unavailable (%v); baseline left null\n", err)
+		table, priceErr = pricing.Load(*pricingPath)
+	}
+	if priceErr != nil {
+		fmt.Fprintf(stderr, "cc do: pricing unavailable (%v); baseline left null\n", priceErr)
 	}
 	spec, err := BuildSpec(draft, SpecOptions{
 		Task: taskText, PlannerModel: *plannerModel, WorkerModel: *workerModel,

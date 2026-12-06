@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -15,14 +16,16 @@ import (
 	"github.com/aminmortezaie/contextcompiler/internal/pricing"
 )
 
-const DefaultLog = "/workspace/context-compiler-field-log/runs.jsonl"
-
-// DefaultLogPath is the --log default, honoring CC_FIELD_LOG.
+// DefaultLogPath is the --log default: CC_FIELD_LOG, then $HOME/.cc/runs.jsonl,
+// then a relative .cc/runs.jsonl when the home directory is unavailable.
 func DefaultLogPath() string {
 	if v := os.Getenv("CC_FIELD_LOG"); v != "" {
 		return v
 	}
-	return DefaultLog
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".cc", "runs.jsonl")
+	}
+	return filepath.Join(".cc", "runs.jsonl")
 }
 
 const DefaultBaselineModel = "anthropic/claude-sonnet-5.5"
@@ -324,6 +327,11 @@ func Append(path string, rec *Record) error {
 	line, err := json.Marshal(rec)
 	if err != nil {
 		return err
+	}
+	if dir := filepath.Dir(path); dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
 	}
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {

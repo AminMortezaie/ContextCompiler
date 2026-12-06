@@ -26,7 +26,7 @@ func commandPlan(args []string, stdout, stderr io.Writer, plan PlanFunc) int {
 	taskFile := fs.String("task-file", "", "read task text from a file")
 	contextPath := fs.String("context", "", "optional context file for the planner")
 	out := fs.String("out", "", "write plan JSON here (default stdout)")
-	pricingPath := fs.String("pricing", "configs/pricing.json", "pricing table")
+	pricingPath := fs.String("pricing", "", "pricing table (default: $CC_PRICING, configs/pricing.json, or embedded)")
 	plannerModel := fs.String("planner-model", DefaultPlannerModel, "strong planner model")
 	workerModel := fs.String("worker-model", "opencode-go/deepseek-v4.1-flash", "model used for the split cost estimate")
 	overhead := fs.Int("agent-overhead-tokens", 500, "context overhead per split agent")
@@ -92,10 +92,14 @@ func commandPlan(args []string, stdout, stderr io.Writer, plan PlanFunc) int {
 	}
 
 	var table *pricing.Table
-	if t, err := pricing.Load(*pricingPath); err == nil {
-		table = t
+	var priceErr error
+	if *pricingPath == "" {
+		table, priceErr = pricing.LoadDefault()
 	} else {
-		fmt.Fprintf(stderr, "cc plan: pricing unavailable (%v); split cannot be proven cheaper\n", err)
+		table, priceErr = pricing.Load(*pricingPath)
+	}
+	if priceErr != nil {
+		fmt.Fprintf(stderr, "cc plan: pricing unavailable (%v); split cannot be proven cheaper\n", priceErr)
 	}
 	spec, err := BuildSpec(draft, SpecOptions{
 		Task: taskText, PlannerModel: *plannerModel, WorkerModel: *workerModel,
@@ -136,7 +140,7 @@ func commandRun(args []string, stdout, stderr io.Writer, runner Runner) int {
 	fs.SetOutput(stderr)
 	planPath := fs.String("plan", "", "plan spec JSON")
 	logPath := fs.String("log", fieldlog.DefaultLogPath(), "field log JSONL")
-	pricingPath := fs.String("pricing", "configs/pricing.json", "pricing table")
+	pricingPath := fs.String("pricing", "", "pricing table (default: $CC_PRICING, configs/pricing.json, or embedded)")
 	baselineModel := fs.String("baseline-model", fieldlog.DefaultBaselineModel, "counterfactual model")
 	agent := fs.String("agent", "cc", "agent name")
 	project := fs.String("project", "context-compiler", "project name")
@@ -171,10 +175,14 @@ func commandRun(args []string, stdout, stderr io.Writer, runner Runner) int {
 	}
 
 	var table *pricing.Table
-	if t, err := pricing.Load(*pricingPath); err == nil {
-		table = t
+	var priceErr error
+	if *pricingPath == "" {
+		table, priceErr = pricing.LoadDefault()
 	} else {
-		fmt.Fprintf(stderr, "cc run: pricing unavailable (%v); baseline left null\n", err)
+		table, priceErr = pricing.Load(*pricingPath)
+	}
+	if priceErr != nil {
+		fmt.Fprintf(stderr, "cc run: pricing unavailable (%v); baseline left null\n", priceErr)
 	}
 	opts := RunOptions{
 		LogPath: *logPath, Pricing: table, BaselineModel: *baselineModel,

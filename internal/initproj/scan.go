@@ -3,6 +3,7 @@ package initproj
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -53,11 +54,19 @@ func Scan(root string) (*ScanResult, error) {
 
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return err
+			fmt.Fprintf(os.Stderr, "cc init: skip %s: %v\n", p, err)
+			if d != nil && d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			return nil
 		}
 		rel, rerr := filepath.Rel(root, p)
 		if rerr != nil {
-			return rerr
+			fmt.Fprintf(os.Stderr, "cc init: skip %s: %v\n", p, rerr)
+			return nil
 		}
 		if rel == "." {
 			rel = ""
@@ -81,9 +90,13 @@ func Scan(root string) (*ScanResult, error) {
 		if rules.ignored(rel, false) {
 			return nil
 		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
 		info, ok, e := readFile(p, rel)
 		if e != nil {
-			return e
+			fmt.Fprintf(os.Stderr, "cc init: skip %s: %v\n", p, e)
+			return nil
 		}
 		if ok {
 			files = append(files, info)

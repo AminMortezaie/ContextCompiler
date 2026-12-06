@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/aminmortezaie/contextcompiler/internal/fieldlog"
@@ -298,6 +299,66 @@ func TestRunNoSummarize(t *testing.T) {
 		t.Fatalf("calls = %d, want 0", stub.calls)
 	}
 	if _, err := os.ReadFile(filepath.Join(opts.Out, "context.json")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRunSkipsSymlinksAndSpecialFiles(t *testing.T) {
+	root := t.TempDir()
+	write := func(rel, body string) {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("main.go", "package main\n")
+	write("keep.txt", "kept\n")
+	write("realdir/inner.go", "package inner\n")
+	if err := os.Symlink(filepath.Join(root, "realdir"), filepath.Join(root, "linked")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(root, "pipe"), 0o644); err != nil {
+		t.Skipf("mkfifo unsupported: %v", err)
+	}
+
+	out := t.TempDir()
+	logPath := filepath.Join(t.TempDir(), "nested", "runs.jsonl")
+	if err := Run(context.Background(), root, Options{Out: out, Log: logPath, NoSummarize: true}); err != nil {
+		t.Fatalf("Run on symlink tree: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(out, "context.json")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(logPath); err != nil {
+		t.Fatalf("field log parent not created: %v", err)
+	}
+}
+
+func TestRunLogFailureDoesNotAbort(t *testing.T) {
+	root := filepath.Join("testdata", "repo1")
+	out := t.TempDir()
+	logDir := t.TempDir()
+	if err := Run(context.Background(), root, Options{Out: out, Log: logDir, NoSummarize: true}); err != nil {
+		t.Fatalf("init aborted on unwritable log path: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(out, "context.json")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCommandLogFailureDoesNotAbort(t *testing.T) {
+	root := filepath.Join("testdata", "repo1")
+	out := t.TempDir()
+	logDir := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	code := Command([]string{root, "--no-summarize", "--out", out, "--log", logDir}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(out, "context.json")); err != nil {
 		t.Fatal(err)
 	}
 }

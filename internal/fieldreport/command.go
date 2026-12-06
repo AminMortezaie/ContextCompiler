@@ -16,7 +16,7 @@ func Command(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("cc report", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	logPath := fs.String("log", fieldlog.DefaultLogPath(), "field log JSONL")
-	pricingPath := fs.String("pricing", "configs/pricing.json", "pricing table")
+	pricingPath := fs.String("pricing", "", "pricing table (default: $CC_PRICING, configs/pricing.json, or embedded)")
 	baselineModel := fs.String("baseline-model", fieldlog.DefaultBaselineModel, "counterfactual model")
 	asJSON := fs.Bool("json", false, "emit JSON")
 	if err := fs.Parse(args); err != nil {
@@ -24,10 +24,14 @@ func Command(args []string, stdout, stderr io.Writer) int {
 	}
 
 	var table *pricing.Table
-	if t, err := pricing.Load(*pricingPath); err == nil {
-		table = t
+	var priceErr error
+	if *pricingPath == "" {
+		table, priceErr = pricing.LoadDefault()
 	} else {
-		fmt.Fprintf(stderr, "cc report: pricing unavailable (%v); baseline computed only from logged values\n", err)
+		table, priceErr = pricing.Load(*pricingPath)
+	}
+	if priceErr != nil {
+		fmt.Fprintf(stderr, "cc report: pricing unavailable (%v); baseline computed only from logged values\n", priceErr)
 	}
 
 	rep, err := Analyze(*logPath, table, *baselineModel)

@@ -98,7 +98,9 @@ entities, edges). It needs no model or network. Flags:
 - `-out DIR` — output directory (default `<repo>/.cc`).
 - `-no-summarize` — skip module summaries.
 - `-force` — ignore the cached summaries and recompute them.
-- `-log PATH` — field-log JSONL path for the init row.
+- `-log PATH` — field-log JSONL path for the init row. Defaults to
+  `$CC_FIELD_LOG` if set, otherwise `$HOME/.cc/runs.jsonl`; a write failure only
+  warns.
 
 ```bash
 go run ./cmd/cc init /path/to/repo
@@ -204,6 +206,14 @@ No baseline model is called.
 labelled assumption in the pricing table (`output_tokens_per_s_assumed: true`);
 it is not a published vendor number. When throughput or output tokens are
 unknown, the time estimate stays `null`.
+
+## Default paths
+
+- Field log: `$CC_FIELD_LOG` if set, otherwise `$HOME/.cc/runs.jsonl`.
+- Pricing: `$CC_PRICING` if set, otherwise `configs/pricing.json`, a
+  `pricing.json` / `configs/pricing.json` next to the binary, or the embedded
+  copy of the checked-in table.
+- `-log` and `-pricing` override both.
 
 ## Pricing table
 

@@ -47,8 +47,13 @@ func run(ctx context.Context, root string, opts Options) (runStats, error) {
 	}
 
 	st := runStats{out: opts.Out}
+	logRow := func(result string) {
+		if err := appendFieldLog(opts, sum, st, result); err != nil {
+			fmt.Fprintf(os.Stderr, "cc init: field log: %v\n", err)
+		}
+	}
 	fail := func(err error) (runStats, error) {
-		_ = appendFieldLog(opts, sum, st, "fail")
+		logRow("fail")
 		return st, err
 	}
 
@@ -100,9 +105,7 @@ func run(ctx context.Context, root string, opts Options) (runStats, error) {
 	if err := WriteContext(opts.Out, scan, entities, edges); err != nil {
 		return fail(err)
 	}
-	if err := appendFieldLog(opts, sum, st, "pass"); err != nil {
-		return st, err
-	}
+	logRow("pass")
 	return st, nil
 }
 
@@ -164,7 +167,7 @@ func appendFieldLog(opts Options, sum Summarizer, st runStats, result string) er
 	fieldlog.FillDefaults(rec)
 
 	var table *pricing.Table
-	if t, err := pricing.Load("configs/pricing.json"); err == nil {
+	if t, err := pricing.LoadDefault(); err == nil {
 		table = t
 	}
 	fieldlog.ComputeBaseline(rec, table, fieldlog.DefaultBaselineModel)
