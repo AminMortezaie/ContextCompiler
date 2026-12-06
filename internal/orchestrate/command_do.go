@@ -35,7 +35,7 @@ func commandDo(args []string, stdout, stderr io.Writer, plan PlanFunc, runner Ru
 	dryRun := fs.Bool("dry-run", false, "print planned attempts without running anything")
 	logPath := fs.String("log", fieldlog.DefaultLogPath(), "field log JSONL")
 	pricingPath := fs.String("pricing", "", "pricing table (default: $CC_PRICING, configs/pricing.json, or embedded)")
-	plannerModel := fs.String("planner-model", DefaultPlannerModel, "strong planner model")
+	plannerModel := fs.String("planner-model", "opencode/deepseek-v4.1-flash-free", "planner model")
 	workerModel := fs.String("worker-model", "opencode-go/deepseek-v4.1-flash", "worker model used for the split cost estimate")
 	overhead := fs.Int("agent-overhead-tokens", 500, "context overhead per split agent")
 	baselineModel := fs.String("baseline-model", fieldlog.DefaultBaselineModel, "counterfactual model")

@@ -18,6 +18,11 @@ import (
 // recurrent source files cannot crowd them out.
 const reservedBudgetShare = 0.30
 
+// frontendSummaryTokens caps a related frontend file that no longer fits the
+// remaining budget: it is packed as a short head/selector summary instead of
+// being dropped.
+const frontendSummaryTokens = 60
+
 // frontendExts are non-Python/non-Go source types that belong in the reserve:
 // CSS/HTML/JS/TS and template languages.
 var frontendExts = map[string]bool{
@@ -133,8 +138,12 @@ func budgetPack(ranked []scoredEnt, edges []memory.Edge, episodes []memory.Episo
 	}
 
 	sourceStems, sourceTokens := retrievedSourceIndex(nodes)
-	var normal, reserved []packCand
+	var normal, reserved, paired []packCand
 	for _, c := range nodes {
+		if strings.HasPrefix(c.reason, "test-pair:") {
+			paired = append(paired, c)
+			continue
+		}
 		if isReserveNode(c, sourceStems, sourceTokens) {
 			reserved = append(reserved, c)
 		} else {
@@ -146,17 +155,27 @@ func budgetPack(ranked []scoredEnt, edges []memory.Edge, episodes []memory.Episo
 	if len(reserved) > 0 && tokenBudget > 0 {
 		reserveCap = int(float64(tokenBudget) * reservedBudgetShare)
 	}
-	normalLimit := tokenBudget - reserveCap
+	// Hold back a small slice so a related frontend file that no longer fits
+	// its full body can still be represented as a short summary.
+	packLimit := tokenBudget
+	if len(reserved) > 0 && tokenBudget > frontendSummaryTokens {
+		packLimit = tokenBudget - frontendSummaryTokens
+	}
+	normalLimit := packLimit - reserveCap
+	if normalLimit < 0 {
+		normalLimit = 0
+	}
 
 	var b strings.Builder
 	used := 0
 	var selected []string
 	var packedEdges []PackedEdge
 	var fit []AuditEntry
+	var kept []packCand
 	selectedSet := make(map[string]bool)
 
 	keep := func(c packCand) {
-		b.WriteString(c.text)
+		kept = append(kept, c)
 		used += c.tok
 		switch c.kind {
 		case "node":
@@ -204,6 +223,36 @@ func budgetPack(ranked []scoredEnt, edges []memory.Edge, episodes []memory.Episo
 		fit = append(fit, a)
 	}
 
+	// keepRelatedFrontend packs a short head/selector summary in place of a
+	// frontend reserve file that no longer fits, so the file is never dropped
+	// wholesale when the budget is tight. It reports whether c was handled.
+	keepRelatedFrontend := func(c packCand) bool {
+		cl := reserveClassOf(c)
+		if cl == "" || cl == "test" {
+			return false
+		}
+		s := frontendSummary(c, frontendSummaryTokens)
+		if need := s.tok - (tokenBudget - used); need > 0 {
+			for i := len(kept) - 1; i >= 0 && need > 0; i-- {
+				prev := kept[i]
+				if prev.tok <= need {
+					continue
+				}
+				smaller := truncateCand(prev, prev.tok-need)
+				freed := prev.tok - smaller.tok
+				kept[i] = smaller
+				used -= freed
+				need -= freed
+			}
+			if need > 0 {
+				drop(c)
+				return true
+			}
+		}
+		keep(s)
+		return true
+	}
+
 	// Phase 1: ordinary nodes may only use the non-reserved share.
 	var overflow []packCand
 	for _, c := range normal {
@@ -231,26 +280,41 @@ func budgetPack(ranked []scoredEnt, edges []memory.Edge, episodes []memory.Episo
 	}
 	for _, c := range mustKeep {
 		mustSet[c.e.ID] = true
-		avail := tokenBudget - used
+		avail := packLimit - used
 		if avail < 1 {
-			drop(c)
+			if !keepRelatedFrontend(c) {
+				drop(c)
+			}
 			continue
 		}
 		keep(truncateCand(c, min(mustShare, avail)))
 	}
+	// Related tests are compact and directly exercise a retrieved source, so
+	// pack them before the remaining frontend reserve to keep a frontend file
+	// from crowding them out.
+	var relatedTests, frontendReserve []packCand
 	for _, c := range reserved {
 		if mustSet[c.e.ID] {
 			continue
 		}
-		if used+c.tok > tokenBudget && used > 0 {
-			drop(c)
+		if reserveClassOf(c) == "test" {
+			relatedTests = append(relatedTests, c)
+		} else {
+			frontendReserve = append(frontendReserve, c)
+		}
+	}
+	for _, c := range append(relatedTests, frontendReserve...) {
+		if used+c.tok > packLimit && used > 0 {
+			if !keepRelatedFrontend(c) {
+				drop(c)
+			}
 			continue
 		}
 		keep(c)
 	}
 	// Phase 3: leftovers if the reserve was not fully consumed.
 	for _, c := range overflow {
-		if used+c.tok > tokenBudget && used > 0 {
+		if used+c.tok > packLimit && used > 0 {
 			drop(c)
 			continue
 		}
@@ -261,13 +325,25 @@ func budgetPack(ranked []scoredEnt, edges []memory.Edge, episodes []memory.Episo
 		if c.kind == "edge" && used > 0 && !selectedSet[c.edge.FromID] && !selectedSet[c.edge.ToID] {
 			continue
 		}
-		if used+c.tok > tokenBudget && used > 0 {
+		if used+c.tok > packLimit && used > 0 {
+			drop(c)
+			continue
+		}
+		keep(c)
+	}
+	// Phase 5: paired tests are a bonus. Pack them last so they can never
+	// displace a file the ranker already chose for the budget.
+	for _, c := range paired {
+		if used+c.tok > packLimit && used > 0 {
 			drop(c)
 			continue
 		}
 		keep(c)
 	}
 
+	for _, c := range kept {
+		b.WriteString(c.text)
+	}
 	return packResult{text: b.String(), selected: selected, edges: packedEdges, audit: fit}
 }
 
@@ -405,6 +481,38 @@ func truncateCand(c packCand, maxTok int) packCand {
 		c.tok = 1
 	}
 	return c
+}
+
+// frontendSummary keeps a short head/selector excerpt of a frontend file so a
+// related file is still represented when its full body cannot fit the budget.
+func frontendSummary(c packCand, maxTok int) packCand {
+	header, body, ok := strings.Cut(c.text, "\n")
+	if !ok {
+		header, body = c.text, ""
+	}
+	var head, selectors []string
+	for _, line := range strings.Split(body, "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" || strings.HasPrefix(t, "//") || strings.HasPrefix(t, "/*") ||
+			strings.HasPrefix(t, "*") || strings.HasPrefix(t, "-->") {
+			continue
+		}
+		if len(head) < 3 {
+			head = append(head, t)
+		}
+		if len(selectors) < 5 && (strings.Contains(t, "{") || strings.Contains(t, "<") ||
+			strings.HasPrefix(t, "@import") || strings.HasPrefix(t, "import ")) {
+			selectors = append(selectors, t)
+		}
+	}
+	lines := append(head, selectors...)
+	out := c
+	out.text = header + "\n" + strings.Join(lines, "\n") + "\n\n"
+	out.tok = tokens.Estimate(out.text)
+	if out.tok <= 0 {
+		out.tok = 1
+	}
+	return truncateCand(out, maxTok)
 }
 
 func isTestPath(p string) bool {
