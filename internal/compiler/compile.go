@@ -38,6 +38,10 @@ func Compile(entities []state.Entity, contract TaskContract, opts Options) Resul
 		retrieved = append(retrieved, r.e.ID)
 	}
 
+	if relatedTests := relatedTestCandidates(ranked, allowed); len(relatedTests) > 0 {
+		ranked = append(ranked, relatedTests...)
+	}
+
 	packed := budgetPack(ranked, expanded.edges, expanded.episodes, opts.TokenBudget, opts.Ablation.NoBudgetFit)
 	excluded := compilerExcludedIDs(allowed, packed.selected)
 

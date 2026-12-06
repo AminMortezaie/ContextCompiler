@@ -2,6 +2,7 @@ package compiler
 
 import (
 	"math"
+	"path"
 	"sort"
 	"strings"
 
@@ -159,7 +160,7 @@ func skipNoise(entities []state.Entity) []state.Entity {
 func lexicalScore(e state.Entity, c TaskContract, kwWeights map[string]float64) float64 {
 	score, _ := keywordScore(e, c, kwWeights)
 	titleLower := strings.ToLower(e.Title)
-	textLower := strings.ToLower(e.Text)
+	textLower := searchText(e)
 	idLower := strings.ToLower(e.ID)
 	for _, ph := range c.ProjectHints {
 		if ph == "" {
@@ -211,7 +212,19 @@ func keywordWeights(ents []state.Entity, keywords []string) map[string]float64 {
 
 func keywordHit(e state.Entity, kw string) bool {
 	return strings.Contains(strings.ToLower(e.Title), kw) ||
-		strings.Contains(strings.ToLower(e.Text), kw)
+		strings.Contains(searchText(e), kw)
+}
+
+// searchText is the text the ranker matches task keywords against. It includes
+// the compact full-content word index for frontend files, which are otherwise
+// represented only by their head excerpt.
+func searchText(e state.Entity) string {
+	if e.Meta != nil {
+		if w := e.Meta["words"]; w != "" {
+			return strings.ToLower(e.Text) + " " + w
+		}
+	}
+	return strings.ToLower(e.Text)
 }
 
 // keywordScore scores keyword matches for one entity. A keyword that matches a
@@ -221,7 +234,7 @@ func keywordHit(e state.Entity, kw string) bool {
 func keywordScore(e state.Entity, c TaskContract, kwWeights map[string]float64) (float64, int) {
 	tokens := pathTokens(entityFilePath(e))
 	titleLower := strings.ToLower(e.Title)
-	textLower := strings.ToLower(e.Text)
+	textLower := searchText(e)
 	var pathScore, bodyScore float64
 	hits := 0
 	for _, kw := range c.Keywords {
@@ -233,8 +246,9 @@ func keywordScore(e state.Entity, c TaskContract, kwWeights map[string]float64) 
 			w = 1
 		}
 		pathHit := false
+		fuzzy := frontendFilePath(entityFilePath(e))
 		for _, tok := range tokens {
-			if tok == kw {
+			if tok == kw || (fuzzy && pathTokenMatch(tok, kw)) {
 				pathHit = true
 				break
 			}
@@ -260,6 +274,33 @@ func keywordScore(e state.Entity, c TaskContract, kwWeights map[string]float64) 
 		score = keywordTotalCap
 	}
 	return score, hits
+}
+
+// frontendFilePath reports whether a path is a frontend/template source whose
+// ranking relies on its path because its body is only summarized.
+func frontendFilePath(p string) bool {
+	if p == "" {
+		return false
+	}
+	ext := strings.ToLower(path.Ext(p))
+	return ext != ".py" && ext != ".go" && frontendExts[ext]
+}
+
+// pathTokenMatch reports whether a path token names the same concept as a task
+// keyword. Exact matches win; otherwise a long shared prefix covers simple
+// morphological variants such as "applied" and "applications".
+func pathTokenMatch(tok, kw string) bool {
+	if tok == kw {
+		return true
+	}
+	if len(tok) < 5 || len(kw) < 5 {
+		return false
+	}
+	n := 0
+	for n < len(tok) && n < len(kw) && tok[n] == kw[n] {
+		n++
+	}
+	return n >= 5
 }
 
 func seedIDs(c TaskContract) []string {

@@ -2,6 +2,7 @@ package initproj
 
 import (
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -43,8 +44,18 @@ func BuildGraph(root string, scan *ScanResult, imports map[string][]string) ([]s
 
 	for _, f := range scan.Files {
 		text := ""
+		words := ""
 		if src, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(f.Path))); err == nil {
 			text = headText(src)
+			words = frontendWordIndex(f.Path, src, 1500)
+		}
+		meta := map[string]string{
+			"lang":   f.Lang,
+			"tokens": strconv.Itoa(f.Tokens),
+			"hash":   f.Hash,
+		}
+		if words != "" {
+			meta["words"] = words
 		}
 		entities = append(entities, state.Entity{
 			ID:     "file:" + f.Path,
@@ -52,11 +63,7 @@ func BuildGraph(root string, scan *ScanResult, imports map[string][]string) ([]s
 			Title:  f.Path,
 			Text:   text,
 			RefIDs: []string{moduleEntityID(dirOf(f.Path))},
-			Meta: map[string]string{
-				"lang":   f.Lang,
-				"tokens": strconv.Itoa(f.Tokens),
-				"hash":   f.Hash,
-			},
+			Meta:   meta,
 		})
 	}
 
@@ -219,4 +226,39 @@ func truncateText(s string, n int) string {
 		return strings.TrimSpace(s)
 	}
 	return strings.TrimSpace(string(r[:n]))
+}
+
+// frontendWordIndex returns a compact, whitespace-joined set of unique words
+// from a frontend file body. It is stored in entity metadata so the compiler
+// can match task keywords against full file content without packing the whole
+// file into the token budget.
+func frontendWordIndex(p string, src []byte, maxWords int) string {
+	ext := strings.ToLower(path.Ext(p))
+	if !frontendSearchExts[ext] {
+		return ""
+	}
+	seen := make(map[string]bool, maxWords)
+	words := make([]string, 0, maxWords)
+	for _, w := range strings.FieldsFunc(strings.ToLower(string(src)), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9')
+	}) {
+		if len(w) < 3 || seen[w] {
+			continue
+		}
+		seen[w] = true
+		words = append(words, w)
+		if len(words) >= maxWords {
+			break
+		}
+	}
+	return strings.Join(words, " ")
+}
+
+var frontendSearchExts = map[string]bool{
+	".css": true, ".html": true, ".htm": true,
+	".js": true, ".mjs": true, ".cjs": true, ".jsx": true,
+	".ts": true, ".tsx": true,
+	".vue": true, ".svelte": true,
+	".tmpl": true, ".tpl": true, ".hbs": true, ".handlebars": true,
+	".ejs": true, ".erb": true, ".liquid": true, ".j2": true, ".jinja": true,
 }
