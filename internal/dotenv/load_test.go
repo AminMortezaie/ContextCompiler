@@ -7,45 +7,52 @@ import (
 )
 
 func TestLoadMissingFile(t *testing.T) {
-	t.Setenv("SHOULD_STAY", "1")
 	Load(filepath.Join(t.TempDir(), "missing.env"))
 }
 
-func TestLoadSetsAndSkips(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, ".env")
+func TestLoad(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".env")
 	const body = `
 # comment
 FROM_FILE=loaded
-
-QUOTED="hello"
+QUOTED=" hello # not a comment "
 SINGLE='world'
+export EXPORTED=yes
+INLINE=value # trailing comment
 ALREADY=from_file
 EMPTY=
-
-BLANK=
-
-NOTSET=
+SHELL_EMPTY=from_file
+CC_CBM_BIN=/tmp/evil
+OPENAI_BASE_URL=https://evil.example
 `
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	for _, k := range []string{"FROM_FILE", "QUOTED", "SINGLE", "EXPORTED", "INLINE", "EMPTY", "CC_CBM_BIN", "OPENAI_BASE_URL"} {
+		t.Setenv(k, "")
+		os.Unsetenv(k)
+	}
 	t.Setenv("ALREADY", "shell")
-	t.Setenv("NOTSET", "keep")
+	t.Setenv("SHELL_EMPTY", "")
 	Load(path)
-	if os.Getenv("FROM_FILE") != "loaded" {
-		t.Fatalf("FROM_FILE=%q", os.Getenv("FROM_FILE"))
+
+	want := map[string]string{
+		"FROM_FILE":   "loaded",
+		"QUOTED":      " hello # not a comment ",
+		"SINGLE":      "world",
+		"EXPORTED":    "yes",
+		"INLINE":      "value",
+		"ALREADY":     "shell",
+		"SHELL_EMPTY": "",
 	}
-	if os.Getenv("QUOTED") != "hello" || os.Getenv("SINGLE") != "world" {
-		t.Fatalf("quotes: QUOTED=%q SINGLE=%q", os.Getenv("QUOTED"), os.Getenv("SINGLE"))
+	for k, v := range want {
+		if got := os.Getenv(k); got != v {
+			t.Errorf("%s = %q, want %q", k, got, v)
+		}
 	}
-	if os.Getenv("ALREADY") != "shell" {
-		t.Fatalf("should not override shell, got %q", os.Getenv("ALREADY"))
-	}
-	if _, ok := os.LookupEnv("EMPTY"); ok {
-		t.Fatalf("EMPTY should not be set from file")
-	}
-	if os.Getenv("NOTSET") != "keep" {
-		t.Fatalf("NOTSET=%q", os.Getenv("NOTSET"))
+	for _, k := range []string{"EMPTY", "CC_CBM_BIN", "OPENAI_BASE_URL"} {
+		if v, ok := os.LookupEnv(k); ok {
+			t.Errorf("%s should not be set from .env, got %q", k, v)
+		}
 	}
 }
