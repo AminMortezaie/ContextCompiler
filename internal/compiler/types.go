@@ -81,6 +81,10 @@ type Options struct {
 	TopK int
 	Hops int
 
+	// LoadFullText optionally returns the full on-disk text for an entity ID so
+	// the packer can use real file content instead of the stored head excerpt.
+	LoadFullText func(id string) (string, bool)
+
 	Context context.Context
 }
 
