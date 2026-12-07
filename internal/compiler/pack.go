@@ -23,22 +23,6 @@ const reservedBudgetShare = 0.30
 // being dropped.
 const frontendSummaryTokens = 60
 
-// Packing-quality bounds. They apply to file-backed entities (repo sources),
-// not to narrative org-state entities, so small facts stay packable.
-const (
-	// minFileItemTokens skips a file whose packed slice would be too small to
-	// be useful (the near-empty micro files that used to steal budget).
-	minFileItemTokens = 32
-	// maxPackedItems hard-caps kept blocks so budget is not spread over dozens
-	// of near-empty items.
-	maxPackedItems = 25
-	// topFileFloorDiv gives the highest-ranked file a real floor (budget/12 at
-	// 2000 -> 166 tokens, comfortably above the required 150).
-	topFileFloorDiv = 12
-	// maxFileItemDiv caps one file so a single huge source cannot eat the pack.
-	maxFileItemDiv = 2
-)
-
 // frontendExts are non-Python/non-Go source types that belong in the reserve:
 // CSS/HTML/JS/TS and template languages.
 var frontendExts = map[string]bool{
@@ -78,26 +62,13 @@ func (c packCand) auditID() string {
 	}
 }
 
-// budgetPack is the test-facing wrapper around budgetPackWithText.
-func budgetPack(ranked []scoredEnt, edges []memory.Edge, episodes []memory.Episode, tokenBudget int, rankOrderOnly bool) packResult {
-	return budgetPackWithText(ranked, edges, episodes, tokenBudget, rankOrderOnly, nil)
-}
-
-// budgetPackWithText packs nodes, then incident edges (fact snippets), then
+// budgetPack density-packs nodes, then incident edges (fact snippets), then
 // episode provenance snippets, under the same token budget. A share of the
 // budget is reserved for related test files and frontend/template files.
-// loadFullText optionally supplies real file content for a node ID, so the
-// packer does not have to rely on the short head excerpt stored in context.json.
-func budgetPackWithText(ranked []scoredEnt, edges []memory.Edge, episodes []memory.Episode, tokenBudget int, rankOrderOnly bool, loadFullText func(string) (string, bool)) packResult {
+func budgetPack(ranked []scoredEnt, edges []memory.Edge, episodes []memory.Episode, tokenBudget int, rankOrderOnly bool) packResult {
 	cands := make([]packCand, 0, len(ranked)+len(edges)+len(episodes))
 	for _, r := range ranked {
-		e := r.e
-		if loadFullText != nil {
-			if full, ok := loadFullText(e.ID); ok && full != "" {
-				e.Text = full
-			}
-		}
-		text := e.PackText() + "\n\n"
+		text := r.e.PackText() + "\n\n"
 		tok := tokens.Estimate(text)
 		if tok <= 0 {
 			tok = 1
@@ -150,9 +121,7 @@ func budgetPackWithText(ranked []scoredEnt, edges []memory.Edge, episodes []memo
 			if pri(cands[i].kind) != pri(cands[j].kind) {
 				return pri(cands[i].kind) < pri(cands[j].kind)
 			}
-			// Rank by score first: a dense near-empty file must not outrank a
-			// genuinely relevant file just because it is tiny.
-			if cands[i].score != cands[j].score {
+			if cands[i].density == cands[j].density {
 				return cands[i].score > cands[j].score
 			}
 			return cands[i].density > cands[j].density
@@ -168,20 +137,9 @@ func budgetPackWithText(ranked []scoredEnt, edges []memory.Edge, episodes []memo
 		}
 	}
 
-	topID := ""
-	if len(ranked) > 0 {
-		topID = ranked[0].e.ID
-	}
 	sourceStems, sourceTokens := retrievedSourceIndex(nodes)
 	var normal, reserved, paired []packCand
 	for _, c := range nodes {
-		// The top-ranked node is packed first even when its extension would
-		// otherwise make it a reserve file, so a keyword-less frontend source
-		// cannot be demoted to a summary (or dropped) below the reserve quota.
-		if c.e.ID == topID {
-			normal = append(normal, c)
-			continue
-		}
 		if strings.HasPrefix(c.reason, "test-pair:") {
 			paired = append(paired, c)
 			continue
@@ -191,13 +149,6 @@ func budgetPackWithText(ranked []scoredEnt, edges []memory.Edge, episodes []memo
 		} else {
 			normal = append(normal, c)
 		}
-	}
-
-	const reservePerClass = 3
-	mustKeep := selectReserveMustKeep(reserved, reservePerClass)
-	mustSet := make(map[string]bool, len(mustKeep))
-	for _, c := range mustKeep {
-		mustSet[c.e.ID] = true
 	}
 
 	reserveCap := 0
@@ -223,80 +174,9 @@ func budgetPackWithText(ranked []scoredEnt, edges []memory.Edge, episodes []memo
 	var kept []packCand
 	selectedSet := make(map[string]bool)
 
-	topFloor := tokenBudget / topFileFloorDiv
-	if topFloor < minFileItemTokens {
-		topFloor = minFileItemTokens
-	}
-	maxFileItem := tokenBudget / maxFileItemDiv
-	if maxFileItem > tokenBudget {
-		maxFileItem = tokenBudget
-	}
-	if maxFileItem < topFloor {
-		maxFileItem = topFloor
-	}
-
-	isFileNode := func(c packCand) bool {
-		if c.kind != "node" {
-			return false
-		}
-		// Modules carry a useful file list too, so give them the same floor
-		// rather than letting them shrink to a bare header.
-		return entityFilePath(c.e) != "" || strings.HasPrefix(c.e.ID, "module:")
-	}
-	floorFor := func(c packCand) int {
-		if !isFileNode(c) {
-			return 0
-		}
-		if c.e.ID == topID {
-			return topFloor
-		}
-		return minFileItemTokens
-	}
-	floors := make(map[string]int)
-	var tooSmall []packCand
-	enforceFloor := true
-	trim := func(c packCand) packCand {
-		if isFileNode(c) && c.tok > maxFileItem {
-			c = truncateCand(c, maxFileItem)
-		}
-		return c
-	}
-
-	drop := func(c packCand) {
-		reason := fmt.Sprintf("budget-fit drop density=%.4f", c.density)
-		if rankOrderOnly {
-			reason = "rank-order budget drop"
-		}
-		id := c.auditID()
-		if id == "" {
-			return
-		}
-		a := AuditEntry{ID: id, Action: "exclude", Reason: reason, Score: c.score, Source: c.source}
-		if c.kind == "edge" {
-			a.EdgeID = c.edge.ID
-		}
-		if c.kind == "snippet" {
-			a.EpisodeID = c.ep.ID
-		}
-		fit = append(fit, a)
-	}
-
 	keep := func(c packCand) {
-		c = trim(c)
-		if len(kept) >= maxPackedItems {
-			drop(c)
-			return
-		}
-		// Skip items too small to be useful while substantial content fills
-		// the budget. They are held aside and only packed as a sparse-pack
-		// fallback (see phase 6); guaranteed reserve files bypass this.
-		if floor := floorFor(c); enforceFloor && !mustSet[c.auditID()] && c.tok < floor {
-			tooSmall = append(tooSmall, c)
-			return
-		}
 		kept = append(kept, c)
 		used += c.tok
-		floors[c.auditID()] = floorFor(c)
 		switch c.kind {
 		case "node":
 			selected = append(selected, c.e.ID)
@@ -324,6 +204,25 @@ func budgetPackWithText(ranked []scoredEnt, edges []memory.Edge, episodes []memo
 		}
 	}
 
+	drop := func(c packCand) {
+		reason := fmt.Sprintf("budget-fit drop density=%.4f", c.density)
+		if rankOrderOnly {
+			reason = "rank-order budget drop"
+		}
+		id := c.auditID()
+		if id == "" {
+			return
+		}
+		a := AuditEntry{ID: id, Action: "exclude", Reason: reason, Score: c.score, Source: c.source}
+		if c.kind == "edge" {
+			a.EdgeID = c.edge.ID
+		}
+		if c.kind == "snippet" {
+			a.EpisodeID = c.ep.ID
+		}
+		fit = append(fit, a)
+	}
+
 	// keepRelatedFrontend packs a short head/selector summary in place of a
 	// frontend reserve file that no longer fits, so the file is never dropped
 	// wholesale when the budget is tight. It reports whether c was handled.
@@ -336,20 +235,12 @@ func budgetPackWithText(ranked []scoredEnt, edges []memory.Edge, episodes []memo
 		if need := s.tok - (tokenBudget - used); need > 0 {
 			for i := len(kept) - 1; i >= 0 && need > 0; i-- {
 				prev := kept[i]
-				target := prev.tok - need
-				if floor := floors[prev.auditID()]; target < floor {
-					target = floor
-				}
-				if target >= prev.tok {
+				if prev.tok <= need {
 					continue
 				}
-				smaller := truncateCand(prev, target)
+				smaller := truncateCand(prev, prev.tok-need)
 				freed := prev.tok - smaller.tok
-				if freed <= 0 {
-					continue
-				}
 				kept[i] = smaller
-				floors[smaller.auditID()] = floors[prev.auditID()]
 				used -= freed
 				need -= freed
 			}
@@ -362,44 +253,33 @@ func budgetPackWithText(ranked []scoredEnt, edges []memory.Edge, episodes []memo
 		return true
 	}
 
-	// Phase 1: ordinary nodes may only use the non-reserved share. Leave room
-	// for the guaranteed reserve files so they are never crowded out by count.
-	normalItemCap := maxPackedItems - len(mustKeep)
-	if normalItemCap < 1 {
-		normalItemCap = 1
-	}
+	// Phase 1: ordinary nodes may only use the non-reserved share.
 	var overflow []packCand
-	normalKept := 0
 	for _, c := range normal {
-		effTok := c.tok
-		if isFileNode(c) && effTok > maxFileItem {
-			effTok = maxFileItem
-		}
-		if normalKept >= normalItemCap || (used+effTok > normalLimit && used > 0) {
+		if used+c.tok > normalLimit && used > 0 {
 			overflow = append(overflow, c)
 			continue
 		}
-		before := len(kept)
 		keep(c)
-		if len(kept) > before {
-			normalKept++
-		}
 	}
 	// Phase 2: select reserve files by rank score, not density. The top 3
 	// keyword-hit files per class (at least the required top 2) are guaranteed
-	// a place; their text is truncated so a large file is never dropped for
-	// size. The top-ranked file is packed in phase 1 instead.
+	// a place; their text is truncated so a large file is never dropped for size.
+	const reservePerClass = 3
 	const mustKeepBudgetDiv = 32
+	mustKeep := selectReserveMustKeep(reserved, reservePerClass)
+	mustSet := make(map[string]bool, len(mustKeep))
 	mustShare := 1
 	if len(mustKeep) > 0 {
-		// Baseline share; the floor below keeps each guaranteed file useful
-		// rather than the old 4-7 token stubs.
+		// The guaranteed files together take only a small slice of the budget,
+		// leaving room for the density pass below.
 		mustShare = tokenBudget / mustKeepBudgetDiv / len(mustKeep)
 		if mustShare < 1 {
 			mustShare = 1
 		}
 	}
 	for _, c := range mustKeep {
+		mustSet[c.e.ID] = true
 		avail := packLimit - used
 		if avail < 1 {
 			if !keepRelatedFrontend(c) {
@@ -407,14 +287,7 @@ func budgetPackWithText(ranked []scoredEnt, edges []memory.Edge, episodes []memo
 			}
 			continue
 		}
-		allow := mustShare
-		if allow < minFileItemTokens {
-			allow = minFileItemTokens
-		}
-		if allow > avail {
-			allow = avail
-		}
-		keep(truncateCand(c, allow))
+		keep(truncateCand(c, min(mustShare, avail)))
 	}
 	// Related tests are compact and directly exercise a retrieved source, so
 	// pack them before the remaining frontend reserve to keep a frontend file
@@ -466,23 +339,6 @@ func budgetPackWithText(ranked []scoredEnt, edges []memory.Edge, episodes []memo
 			continue
 		}
 		keep(c)
-	}
-	// Phase 6: sparse-pack fallback. If substantial content did not fill the
-	// pack (e.g. a repo whose only matching sources are tiny files), the
-	// sub-minimum items set aside above are better than empty budget.
-	if len(kept) < maxPackedItems/2 {
-		enforceFloor = false
-		for _, c := range tooSmall {
-			if used+c.tok > packLimit && used > 0 {
-				drop(c)
-				continue
-			}
-			keep(c)
-		}
-	} else {
-		for _, c := range tooSmall {
-			drop(c)
-		}
 	}
 
 	for _, c := range kept {
