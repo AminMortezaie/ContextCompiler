@@ -1,0 +1,84 @@
+package initproj
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"testing"
+
+	"github.com/aminmortezaie/contextcompiler/internal/memory"
+)
+
+// Recorded from codebase-memory-mcp 0.12.1 query_graph(cbmEdgeQuery) on
+// testdata/repo1, plus rows that must be dropped.
+const cbmRecordedPage = `{"columns":["type(r)","a.file_path","b.file_path"],"rows":[
+["IMPORTS","main.go","pkg/a"],["IMPORTS","pyapp/core.py","lib/util.py"],
+["IMPORTS","pyapp/core.py","pyapp/helpers.py"],["IMPORTS","pkg/a/main.go","pkg/b"],
+["IMPORTS","pkg/b/b.go","pkg/a"],["IMPORTS","pkg/b/b.go","pkg/b/b.go"],
+["IMPORTS","main.go",null],["IMPORTS","main.go","fmt"],["IMPORTS","vendor/x.go","pkg/a"]],
+"has_more":false}`
+
+// TestMain keeps Command tests on the built-in graph so they stay fast and
+// do not index temp dirs into the codebase-memory-mcp cache.
+func TestMain(m *testing.M) {
+	os.Setenv("CC_CBM_BIN", "")
+	os.Exit(m.Run())
+}
+
+func edgeKeys(edges []memory.Edge) map[string]bool {
+	m := make(map[string]bool, len(edges))
+	for _, e := range edges {
+		m[e.FromID+"->"+e.ToID] = true
+	}
+	return m
+}
+
+func TestMapCBMEdgesMatchesBuiltin(t *testing.T) {
+	_, scan, _, builtin := loadGraphFixture(t)
+	var page struct {
+		Rows [][]string `json:"rows"`
+	}
+	if err := json.Unmarshal([]byte(cbmRecordedPage), &page); err != nil {
+		t.Fatal(err)
+	}
+	got, want := edgeKeys(mapCBMEdges(scan, page.Rows)), edgeKeys(builtin)
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for k := range want {
+		if !got[k] {
+			t.Fatalf("missing edge %s in %v", k, got)
+		}
+	}
+}
+
+func TestCBMEdgesRealBinary(t *testing.T) {
+	bin, err := exec.LookPath("codebase-memory-mcp")
+	if err != nil {
+		t.Skip("codebase-memory-mcp not installed")
+	}
+	_, scan, _, builtin := loadGraphFixture(t)
+	edges, err := cbmEdges(context.Background(), bin, "testdata/repo1", scan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, want := edgeKeys(edges), edgeKeys(builtin)
+	for k := range want {
+		if !got[k] {
+			t.Fatalf("missing edge %s in %v", k, got)
+		}
+	}
+}
+
+func TestRunFallsBackWhenCBMMissing(t *testing.T) {
+	_, _, _, builtin := loadGraphFixture(t)
+	opts := Options{Out: t.TempDir(), Log: t.TempDir() + "/log.jsonl", NoSummarize: true, CBMBin: "/nonexistent/codebase-memory-mcp"}
+	st, err := run(context.Background(), "testdata/repo1", opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.edges != len(builtin) {
+		t.Fatalf("fallback edges = %d, want %d", st.edges, len(builtin))
+	}
+}
