@@ -1,6 +1,8 @@
 package compiler
 
 import (
+	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -8,6 +10,119 @@ import (
 	"github.com/aminmortezaie/contextcompiler/internal/state"
 	"github.com/aminmortezaie/contextcompiler/internal/tokens"
 )
+
+var docHeaderRe = regexp.MustCompile(`(?m)^\[document:[^\]]*\]`)
+
+// packedDocBlocks splits packed text at intact document headers.
+func packedDocBlocks(text string) []string {
+	locs := docHeaderRe.FindAllStringIndex(text, -1)
+	out := make([]string, 0, len(locs))
+	for i, loc := range locs {
+		end := len(text)
+		if i+1 < len(locs) {
+			end = locs[i+1][0]
+		}
+		out = append(out, text[loc[0]:end])
+	}
+	return out
+}
+
+func docEntity(id, text string) state.Entity {
+	return state.Entity{ID: id, Kind: state.KindDocument, Title: id, Text: text}
+}
+
+func TestTruncateCandKeepsHeaderIntact(t *testing.T) {
+	header := "[document:file:homepage/components/ui/Button.tsx] homepage/components/ui/Button.tsx"
+	body := strings.Repeat("const label = \"primary\";\n", 200)
+	c := packCand{text: header + "\n" + body, tok: tokens.Estimate(header + "\n" + body)}
+
+	for _, maxTok := range []int{1, 2, 5, 10, 40, 200} {
+		got := truncateCand(c, maxTok)
+		if !strings.HasPrefix(got.text, header+"\n") {
+			t.Fatalf("maxTok=%d broke the header: %q", maxTok, got.text)
+		}
+		// A second, harsher shrink must still preserve the header (guards the
+		// old repeated-shrink path that produced "[doc" fragments).
+		again := truncateCand(got, 1)
+		if !strings.HasPrefix(again.text, header+"\n") {
+			t.Fatalf("maxTok=%d second shrink broke the header: %q", maxTok, again.text)
+		}
+	}
+}
+
+func TestBudgetPackTopFileFloor(t *testing.T) {
+	const budget = 2000
+	top := docEntity("file:src/top.go", strings.Repeat("top line content here\n", 200))
+	ranked := []scoredEnt{{e: top, score: 100, kwHits: 1}}
+	for i := 0; i < 20; i++ {
+		e := docEntity(fmt.Sprintf("file:src/filler%02d.go", i), strings.Repeat("filler line\n", 20))
+		ranked = append(ranked, scoredEnt{e: e, score: 10 - float64(i), kwHits: 1})
+	}
+
+	res := budgetPack(ranked, nil, nil, budget, false)
+	blocks := packedDocBlocks(res.text)
+	if len(blocks) == 0 {
+		t.Fatal("nothing packed")
+	}
+	if !strings.HasPrefix(blocks[0], "[document:file:src/top.go]") {
+		t.Fatalf("top file is not the first packed block: %q", blocks[0][:80])
+	}
+	if got := tokens.Estimate(blocks[0]); got < 150 {
+		t.Fatalf("top file got only %d tokens, want >=150", got)
+	}
+}
+
+func TestBudgetPackTopReserveFileNotDropped(t *testing.T) {
+	const budget = 2000
+	// A top-ranked frontend file has no keyword hit, so it is not a reserve
+	// must-keep. It must still be packed first at full floor, not summarised
+	// below the floor or dropped by the min-size rule.
+	top := docEntity("file:web/components/Top.tsx", strings.Repeat("top line content\n", 300))
+	ranked := []scoredEnt{{e: top, score: 100, kwHits: 0}}
+	for i := 0; i < 20; i++ {
+		e := docEntity(fmt.Sprintf("file:src/filler%02d.go", i), strings.Repeat("filler line\n", 20))
+		ranked = append(ranked, scoredEnt{e: e, score: 10 - float64(i), kwHits: 1})
+	}
+
+	res := budgetPack(ranked, nil, nil, budget, false)
+	blocks := packedDocBlocks(res.text)
+	if len(blocks) == 0 || !strings.HasPrefix(blocks[0], "[document:file:web/components/Top.tsx]") {
+		t.Fatalf("top reserve file is not the first packed block: %v", blocks)
+	}
+	if got := tokens.Estimate(blocks[0]); got < 150 {
+		t.Fatalf("top reserve file got only %d tokens, want >=150", got)
+	}
+}
+
+func TestBudgetPackNoItemBelowMinimum(t *testing.T) {
+	const budget = 2000
+	ranked := []scoredEnt{
+		{e: docEntity("file:src/primary.go", strings.Repeat("primary line\n", 150)), score: 100, kwHits: 1},
+	}
+	// Near-empty micro files must be skipped, not packed as stubs.
+	for i := 0; i < 10; i++ {
+		e := docEntity(fmt.Sprintf("file:src/tiny%02d.go", i), "x")
+		ranked = append(ranked, scoredEnt{e: e, score: 50 - float64(i), kwHits: 1})
+	}
+	// Medium files should be kept at or above the minimum size. Enough of them
+	// are supplied that the pack is contended and the sparse fallback that
+	// rescues tiny files for otherwise-empty packs does not kick in.
+	for i := 0; i < 15; i++ {
+		e := docEntity(fmt.Sprintf("file:src/medium%02d.go", i), strings.Repeat("medium line\n", 10))
+		ranked = append(ranked, scoredEnt{e: e, score: 40 - float64(i), kwHits: 1})
+	}
+
+	res := budgetPack(ranked, nil, nil, budget, false)
+	blocks := packedDocBlocks(res.text)
+	if len(blocks) != len(res.selected) {
+		t.Fatalf("parsed %d intact blocks for %d selected items (broken headers?)", len(blocks), len(res.selected))
+	}
+	for _, b := range blocks {
+		if got := tokens.Estimate(b); got < minFileItemTokens {
+			t.Fatalf("packed item is below the %d-token minimum (%d): %q", minFileItemTokens, got, b)
+		}
+	}
+}
 
 func reserveCand(id string, score float64, kwHits, tok int) packCand {
 	return packCand{
