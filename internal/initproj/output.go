@@ -19,11 +19,12 @@ type ContextModule struct {
 
 // ContextFile is the on-disk <repo>/.cc/context.json shape.
 type ContextFile struct {
-	Root     string          `json:"root"`
-	Files    []FileInfo      `json:"files"`
-	Modules  []ContextModule `json:"modules"`
-	Entities []state.Entity  `json:"entities"`
-	Edges    []memory.Edge   `json:"edges"`
+	Root         string          `json:"root"`
+	GraphBackend string          `json:"graph_backend,omitempty"`
+	Files        []FileInfo      `json:"files"`
+	Modules      []ContextModule `json:"modules"`
+	Entities     []state.Entity  `json:"entities"`
+	Edges        []memory.Edge   `json:"edges"`
 }
 
 type contextModule = ContextModule
@@ -52,16 +53,17 @@ func ReadContext(path string) (*ContextFile, error) {
 }
 
 // WriteContext writes <outDir>/context.json with the scan, entities, and edges.
-func WriteContext(outDir string, scan *ScanResult, entities []state.Entity, edges []memory.Edge) error {
+func WriteContext(outDir string, scan *ScanResult, entities []state.Entity, edges []memory.Edge, graphBackend string) error {
 	if err := ensureOutDir(outDir); err != nil {
 		return err
 	}
 
 	payload := ContextFile{
-		Root:     scan.Root,
-		Files:    scan.Files,
-		Entities: entities,
-		Edges:    edges,
+		Root:         scan.Root,
+		GraphBackend: graphBackend,
+		Files:        scan.Files,
+		Entities:     entities,
+		Edges:        edges,
 	}
 	textByID := make(map[string]string, len(entities))
 	for _, e := range entities {
