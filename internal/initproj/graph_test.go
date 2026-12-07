@@ -109,7 +109,7 @@ func TestBuildGraphCompileAndContextRoundTrip(t *testing.T) {
 	assertCompiled(t, res, want)
 
 	outDir := t.TempDir()
-	if err := WriteContext(outDir, scan, entities, edges); err != nil {
+	if err := WriteContext(outDir, scan, entities, edges, "internal"); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(filepath.Join(outDir, "context.json"))

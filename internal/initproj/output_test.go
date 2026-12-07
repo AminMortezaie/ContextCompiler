@@ -55,7 +55,7 @@ func TestWriteReadContextRoundTrip(t *testing.T) {
 	applyModuleSummaries(entities, summaries)
 
 	out := t.TempDir()
-	if err := WriteContext(out, scan, entities, edges); err != nil {
+	if err := WriteContext(out, scan, entities, edges, "internal"); err != nil {
 		t.Fatal(err)
 	}
 	cf, err := ReadContext(filepath.Join(out, "context.json"))

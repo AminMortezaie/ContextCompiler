@@ -64,6 +64,7 @@ func Command(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "cc init: %d files, %d modules, %d edges -> %s\n",
 		st.files, st.modules, st.edges, st.out)
+	fmt.Fprintf(stdout, "graph: %s\n", st.graphBackend)
 	return 0
 }
 

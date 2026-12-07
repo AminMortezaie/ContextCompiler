@@ -70,6 +70,17 @@ func TestCBMEdgesRealBinary(t *testing.T) {
 			t.Fatalf("missing edge %s in %v", k, got)
 		}
 	}
+	opts := Options{Out: t.TempDir(), Log: t.TempDir() + "/log.jsonl", NoSummarize: true, CBMBin: bin}
+	if _, err := run(context.Background(), "testdata/repo1", opts); err != nil {
+		t.Fatal(err)
+	}
+	cf, err := ReadContext(filepath.Join(opts.Out, "context.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cf.GraphBackend != "codebase-memory-mcp" {
+		t.Fatalf("graph_backend = %q, want codebase-memory-mcp", cf.GraphBackend)
+	}
 }
 
 func TestRunFallsBackWhenCBMMissing(t *testing.T) {
@@ -81,6 +92,16 @@ func TestRunFallsBackWhenCBMMissing(t *testing.T) {
 	}
 	if st.edges != len(builtin) {
 		t.Fatalf("fallback edges = %d, want %d", st.edges, len(builtin))
+	}
+	cf, err := ReadContext(filepath.Join(opts.Out, "context.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cf.GraphBackend != "internal" {
+		t.Fatalf("graph_backend = %q, want internal", cf.GraphBackend)
+	}
+	if st.graphBackend != "internal" {
+		t.Fatalf("run stats graph_backend = %q, want internal", st.graphBackend)
 	}
 }
 
