@@ -28,20 +28,6 @@ func CompileFromFile(path, task string, budget int) (compiler.Result, error) {
 		Graph:       memory.NewStaticGraph(cf.Entities, cf.Edges),
 		Handle:      memory.InlineHandle,
 	}
-	if cf.Root != "" {
-		root := cf.Root
-		opts.LoadFullText = func(id string) (string, bool) {
-			p, ok := strings.CutPrefix(id, "file:")
-			if !ok || p == "" {
-				return "", false
-			}
-			data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(p)))
-			if err != nil {
-				return "", false
-			}
-			return string(data), true
-		}
-	}
 	return compiler.Compile(cf.Entities, contract, opts), nil
 }
 
