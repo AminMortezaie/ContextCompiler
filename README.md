@@ -42,7 +42,8 @@ product, and not an agent framework.
 | `cc report` | Aggregate v1/v2 field-log rows without treating unknown values as zero. | `-log`, `-pricing`, `-baseline-model`, `-json` | Text report or JSON: actual, baseline, savings, by model/tier, accept/rework rates |
 | `cc plan` | Ask the planner for subtasks, then apply the disjoint-files-and-cheaper rule. | `-task`, `-task-file`, `-context`, `-out`, `-pricing`, `-planner-model`, `-worker-model`, `-agent-overhead-tokens`, `-draft`, `-dry-run`, `-dir`, `-opencode-bin` | Plan `Spec` JSON |
 | `cc run` | Execute a plan on the worker ladder. | `-plan`, `-log`, `-pricing`, `-baseline-model`, `-agent`, `-project`, `-task-type`, `-difficulty-est`, `-dir`, `-base-branch`, `-allow-kimi`, `-start-model`, `-dry-run`, `-opencode-bin` | Per-attempt log rows; stdout `subtask=... model=... result=...` |
-| `cc init <repo>` | Scan files, build the import graph with [codebase-memory-mcp](https://github.com/DeusData/codebase-memory-mcp) (falls back to the built-in parser if it is missing), build modules/entities/edges, and cache module summaries. | `-out`, `-log`, `-no-summarize`, `-force`, `-cbm` (binary; env `CC_CBM_BIN`; empty = built-in) | `.cc/context.json`, `.cc/cache.json`, `.cc/.gitignore`; one `cc-init` log row |
+| `cc init <repo>` | Scan files, build the import/reference/test graph with [codebase-memory-mcp](https://github.com/DeusData/codebase-memory-mcp) when it is installed (otherwise the built-in parser, with a warning), build modules/entities/edges, and cache module summaries. Prints `graph: <backend>`. | `-out`, `-log`, `-no-summarize`, `-force`, `-cbm` (binary; `-cbm ""` = built-in) | `.cc/context.json`, `.cc/cache.json`, `.cc/cbm/`, `.cc/.gitignore`; one `cc-init` log row |
+| `cc install-cbm [dir]` | Download the pinned codebase-memory-mcp (sha256-checked) into `<dir>/third_party/codebase-memory-mcp/` (default: the `cc` checkout if it has `third_party/`, else the user cache). | none | Installed binary path |
 | `cc compile` | Compile `.cc/context.json` for a task under a token budget. | `-repo`, `-context`, `-task`, `-task-file`, `-budget`, `-out` | Result JSON: `compiled_context`, `selected_ids`, `excluded_ids`, `audit`, `budget_usage`, `sufficiency`, `selected_edges` |
 | `cc mcp` | Serve init/compile/plan/log/report over stdio MCP. | none | Newline-delimited JSON-RPC 2.0 |
 | `cc do <task>` | Init-if-stale → compile → plan → run → cost report. | `-repo`, `-budget`, `-draft`, `-dry-run`, `-log`, `-pricing`, `-planner-model`, `-worker-model`, `-agent-overhead-tokens`, `-baseline-model`, `-base-branch`, `-opencode-bin`, `-dir`, `-task-file` | Runs the loop; prints actual cost, Sonnet baseline, and savings |
@@ -66,10 +67,13 @@ only with `-allow-kimi`. `cc plan` defaults to `opencode-go/glm-5.3` as planner;
 
 Under the output directory (default `<repo>/.cc`):
 
-- `.cc/context.json` — `{root, files, modules, entities, edges}`. `files` carry
-  path, language, tokens, and hash; `modules` carry dir, tokens, file count, and
+- `.cc/context.json` — `{root, graph_backend, files, modules, entities, edges}`.
+  `graph_backend` is `codebase-memory-mcp` or `internal`; `files` carry path,
+  language, tokens, and hash; `modules` carry dir, tokens, file count, and
   summary; entities are `{id, kind, title, text, ref_ids, meta}`; edges are
-  import edges `{id, from_id, to_id, rel, fact}`.
+  import/reference/test edges `{id, from_id, to_id, rel, fact}`.
+- `.cc/cbm/` — the codebase-memory-mcp SQLite index (only with that backend;
+  override with `CBM_CACHE_DIR`, relative to the repo root).
 - `.cc/cache.json` — per-module `{hash, summary, model}` cache, written when
   summaries run and reused unless `-force` or the module hash changes.
 - `.cc/.gitignore` — contains `*`, keeping generated context out of git.
@@ -194,8 +198,10 @@ is the original experiment brief.
 
 ## Quick start
 
-Optional env vars (LLM keys, CBM paths, field log) live in `.env.example`; copy
-`cp .env.example .env` before running `cc` or `bench`.
+Optional env vars (LLM keys, CBM settings, field log) are listed in
+`.env.example`. `cc` reads `.env` next to its executable and
+`~/.config/contextcompiler/.env`, never the current directory; shell variables
+win, and a `.env` can never set `CC_CBM_BIN` or any `*_BASE_URL`.
 
 ```bash
 # Build the CLI.
@@ -214,32 +220,32 @@ go build -o cc ./cmd/cc
 `-dry-run` prints the planner prompt; `-dry-run -draft FILE` is fully offline.
 `-draft` alone skips only the planner call; the worker ladder still runs.
 
-### Install codebase-memory-mcp
-
-`cc init` uses [codebase-memory-mcp](https://github.com/DeusData/codebase-memory-mcp)
-for the import graph; its SQLite index is stored under `<repo>/.cc/cbm/` (override
-with env `CBM_CACHE_DIR`). Download the pinned v0.12.1 release for your OS/arch:
-
-```bash
-./scripts/install-cbm.sh
-```
-
-That puts the binary in `third_party/codebase-memory-mcp/` (gitignored). Otherwise
-`cc init` downloads the pinned release automatically when the binary is not found
-(set `CC_CBM_NO_DOWNLOAD=1` to disable). You can also put it on `PATH`, for
-example in `~/.local/bin`. Lookup order: `-cbm` or `CC_CBM_BIN`, then `PATH`,
-then `third_party/codebase-memory-mcp/codebase-memory-mcp` next to the running
-`cc` executable, relative to the current directory, and under the user cache. If
-none is found and download is disabled or fails, init falls back to the built-in
-parser and prints a warning. `-cbm ""` or `CC_CBM_BIN=` forces the built-in
-parser. Building the C server from source is not covered here; see the upstream
-repo.
-
 MCP client config:
 
 ```json
 { "mcpServers": { "contextcompiler": { "command": "cc", "args": ["mcp"] } } }
 ```
+
+## codebase-memory-mcp
+
+`cc init` builds its graph with
+[codebase-memory-mcp](https://github.com/DeusData/codebase-memory-mcp) when it
+finds the binary, and otherwise uses the built-in parser and prints a warning.
+Install the pinned release (sha256 values are embedded in `cc`):
+
+```bash
+./scripts/install-cbm.sh   # = go run ./cmd/cc install-cbm <this checkout>
+```
+
+Or put the binary on `PATH` (e.g. `~/.local/bin`). Lookup order: `-cbm`, then
+`CC_CBM_BIN`, then `PATH`, then `third_party/codebase-memory-mcp/` next to the
+`cc` executable, then the user cache (`cc install-cbm` default). The current
+directory is never searched. `-cbm ""` or `CC_CBM_BIN=` forces the built-in
+parser. Downloads happen only with `cc install-cbm` or `CC_CBM_AUTO_DOWNLOAD=1`.
+`CC_CBM_TIMEOUT` (default `5m`) bounds indexing; on timeout or error init falls
+back to the built-in parser. The index lives in `<out>/cbm` (default
+`<repo>/.cc/cbm`). Building the C server from source is not covered here; see
+the upstream repo.
 
 ## Measured results
 
