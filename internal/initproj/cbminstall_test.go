@@ -111,6 +111,7 @@ func TestInstallCBMBadChecksum(t *testing.T) {
 }
 
 func TestRunAutoDownloadFails(t *testing.T) {
+	isolateCBMLookup(t)
 	t.Setenv("CC_CBM_NO_DOWNLOAD", "1")
 	os.Unsetenv("CC_CBM_BIN")
 
@@ -126,7 +127,7 @@ func TestRunAutoDownloadFails(t *testing.T) {
 
 	t.Setenv("CC_CBM_NO_DOWNLOAD", "")
 	os.Unsetenv("CC_CBM_BIN")
-	t.Setenv("PATH", t.TempDir())
+	isolateCBMLookup(t)
 	old := cbmReleaseBase
 	cbmReleaseBase = "http://127.0.0.1:1"
 	t.Cleanup(func() { cbmReleaseBase = old })

@@ -55,11 +55,23 @@ func TestMapCBMEdgesMatchesBuiltin(t *testing.T) {
 	}
 }
 
-func TestCBMEdgesRealBinary(t *testing.T) {
+func cbmHostBinary(t *testing.T) string {
+	t.Helper()
 	bin, err := exec.LookPath("codebase-memory-mcp")
 	if err != nil {
 		t.Skip("codebase-memory-mcp not installed")
 	}
+	fi, err := os.Stat(bin)
+	if err != nil || fi.Size() < 64*1024 || !isCBM(bin) {
+		t.Skip("codebase-memory-mcp on PATH is not a release binary")
+	}
+	return bin
+}
+
+func TestCBMEdgesRealBinary(t *testing.T) {
+	hostBin := cbmHostBinary(t)
+	isolateCBMLookup(t)
+	bin := hostBin
 	_, scan, _, builtin := loadGraphFixture(t)
 	cbmOut := filepath.Join(t.TempDir(), "cbm")
 	edges, err := cbmEdges(context.Background(), bin, "testdata/repo1", cbmOut, scan)
@@ -148,7 +160,7 @@ func TestRunFallsBackWhenCBMMissing(t *testing.T) {
 
 func TestFindCBMLookupOrder(t *testing.T) {
 	t.Chdir(t.TempDir())
-	t.Setenv("PATH", t.TempDir())
+	binDir := isolateCBMLookup(t)
 
 	if p := findCBM(); p != "" {
 		t.Fatalf("no binary: got %q", p)
@@ -169,12 +181,10 @@ func TestFindCBMLookupOrder(t *testing.T) {
 		t.Fatalf("cwd sidecar: got %q, want %q", p, want)
 	}
 
-	bindir := t.TempDir()
-	onPath := filepath.Join(bindir, "codebase-memory-mcp")
+	onPath := filepath.Join(binDir, "codebase-memory-mcp")
 	if err := os.WriteFile(onPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", bindir)
 	if p := findCBM(); p != onPath {
 		t.Fatalf("PATH should win: got %q, want %q", p, onPath)
 	}
