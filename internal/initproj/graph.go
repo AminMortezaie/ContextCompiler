@@ -98,19 +98,20 @@ func buildImportEdges(root string, scan *ScanResult, imports map[string][]string
 			if !ok {
 				continue
 			}
-			id := "imp:" + from + ":" + to
-			if _, ok := seen[id]; ok {
-				continue
-			}
-			seen[id] = memory.Edge{
-				ID:     id,
-				FromID: from,
-				ToID:   to,
-				Rel:    RelImports,
-				Fact:   from + verb + to,
-			}
+			addEdge(seen, from, to, verb)
 		}
 	}
+	return sortedEdges(seen)
+}
+
+func addEdge(seen map[string]memory.Edge, from, to, verb string) {
+	id := "imp:" + from + ":" + to
+	if _, ok := seen[id]; !ok {
+		seen[id] = memory.Edge{ID: id, FromID: from, ToID: to, Rel: RelImports, Fact: from + verb + to}
+	}
+}
+
+func sortedEdges(seen map[string]memory.Edge) []memory.Edge {
 	edges := make([]memory.Edge, 0, len(seen))
 	for _, e := range seen {
 		edges = append(edges, e)

@@ -1,0 +1,118 @@
+package initproj
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os/exec"
+	"path/filepath"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/aminmortezaie/contextcompiler/internal/memory"
+)
+
+// cbmEdgeQuery lists file-to-file import and reference edges from the
+// codebase-memory-mcp graph. Targets may be symbols or folders; their
+// file_path is mapped back onto scanned files or modules.
+const cbmEdgeQuery = "MATCH (a:File)-[r:IMPORTS|REFERENCES_FILE]->(b) RETURN DISTINCT type(r), a.file_path, b.file_path"
+
+// cbmEdges indexes root with the codebase-memory-mcp binary over MCP stdio
+// and returns its import graph as cc edges.
+func cbmEdges(ctx context.Context, bin, root string, scan *ScanResult) ([]memory.Edge, error) {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "cc", Version: "0"}, nil)
+	cs, err := client.Connect(ctx, &mcp.CommandTransport{Command: exec.CommandContext(ctx, bin)}, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer cs.Close()
+
+	var idx struct {
+		Project string `json:"project"`
+	}
+	if err := cbmCall(ctx, cs, "index_repository", map[string]any{"repo_path": abs}, &idx); err != nil {
+		return nil, err
+	}
+	if idx.Project == "" {
+		return nil, errors.New("index_repository returned no project")
+	}
+
+	// ponytail: 10k rows per page keeps each frame well under the SDK's 16 MiB line cap.
+	args := map[string]any{"project": idx.Project, "query": cbmEdgeQuery, "format": "json", "max_rows": 10000}
+	var rows [][]string
+	for {
+		var page struct {
+			Rows       [][]string `json:"rows"`
+			HasMore    bool       `json:"has_more"`
+			NextCursor string     `json:"next_cursor"`
+		}
+		if err := cbmCall(ctx, cs, "query_graph", args, &page); err != nil {
+			return nil, err
+		}
+		rows = append(rows, page.Rows...)
+		if !page.HasMore || page.NextCursor == "" {
+			break
+		}
+		args["cursor"] = page.NextCursor
+	}
+	return mapCBMEdges(scan, rows), nil
+}
+
+func cbmCall(ctx context.Context, cs *mcp.ClientSession, tool string, args map[string]any, out any) error {
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
+	if err != nil {
+		return err
+	}
+	var text string
+	for _, c := range res.Content {
+		if t, ok := c.(*mcp.TextContent); ok {
+			text = t.Text
+			break
+		}
+	}
+	if res.IsError {
+		return errors.New(tool + ": " + text)
+	}
+	return json.Unmarshal([]byte(text), out)
+}
+
+// mapCBMEdges maps [rel, fromPath, toPath] rows onto scanned file/module IDs,
+// dropping external, unscanned, and self edges.
+func mapCBMEdges(scan *ScanResult, rows [][]string) []memory.Edge {
+	files := make(map[string]bool, len(scan.Files))
+	for _, f := range scan.Files {
+		files[f.Path] = true
+	}
+	mods := make(map[string]bool, len(scan.Modules))
+	for _, m := range scan.Modules {
+		mods[m.Dir] = true
+	}
+	seen := make(map[string]memory.Edge)
+	for _, r := range rows {
+		if len(r) != 3 || !files[r[1]] || r[2] == "" {
+			continue
+		}
+		from, to := "file:"+r[1], ""
+		switch {
+		case files[r[2]]:
+			to = "file:" + r[2]
+		case mods[r[2]]:
+			to = moduleEntityID(r[2])
+		default:
+			continue
+		}
+		if to == from {
+			continue
+		}
+		verb := " imports "
+		if r[0] == "REFERENCES_FILE" {
+			verb = " references "
+		}
+		addEdge(seen, from, to, verb)
+	}
+	return sortedEdges(seen)
+}

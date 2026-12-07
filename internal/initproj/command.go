@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 
 	"github.com/aminmortezaie/contextcompiler/internal/fieldlog"
@@ -26,6 +27,7 @@ func Command(args []string, stdout, stderr io.Writer) int {
 		noSummarize      = fs.Bool("no-summarize", false, "skip module summaries")
 		force            = fs.Bool("force", false, "ignore the summary cache")
 		maxFileBytes     = fs.Int64("max-file-bytes", defaultMaxFileBytes, "skip html/js/json/css/csv/txt/svg files larger than this (0 disables the cap)")
+		cbmBin           = fs.String("cbm", cbmDefault(), "codebase-memory-mcp binary for the import graph (env CC_CBM_BIN; empty uses the built-in parser)")
 		noDefaultIgnores = fs.Bool("no-default-ignores", false, "do not skip lockfiles, build dirs, minified/oversize files, or large fixture data")
 	)
 
@@ -51,6 +53,7 @@ func Command(args []string, stdout, stderr io.Writer) int {
 		Force:            *force,
 		MaxFileBytes:     maxBytes,
 		NoDefaultIgnores: *noDefaultIgnores,
+		CBMBin:           *cbmBin,
 	}
 	st, err := run(context.Background(), fs.Arg(0), opts)
 	if err != nil {
@@ -68,6 +71,7 @@ func reorderInitArgs(args []string) []string {
 	valueFlags := map[string]bool{
 		"-out": true, "--out": true, "-log": true, "--log": true,
 		"-max-file-bytes": true, "--max-file-bytes": true,
+		"-cbm": true, "--cbm": true,
 	}
 	flags := make([]string, 0, len(args))
 	positional := make([]string, 0, 1)
@@ -91,4 +95,11 @@ func reorderInitArgs(args []string) []string {
 		positional = append(positional, a)
 	}
 	return append(flags, positional...)
+}
+
+func cbmDefault() string {
+	if v, ok := os.LookupEnv("CC_CBM_BIN"); ok {
+		return v
+	}
+	return "codebase-memory-mcp"
 }

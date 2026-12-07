@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/aminmortezaie/contextcompiler/internal/fieldlog"
+	"github.com/aminmortezaie/contextcompiler/internal/memory"
 	"github.com/aminmortezaie/contextcompiler/internal/pricing"
 	"github.com/aminmortezaie/contextcompiler/internal/state"
 )
@@ -19,6 +20,7 @@ type Options struct {
 	Force            bool
 	MaxFileBytes     int64
 	NoDefaultIgnores bool
+	CBMBin           string // codebase-memory-mcp binary; empty uses the built-in import graph
 	summarizer       Summarizer
 }
 
@@ -71,11 +73,24 @@ func run(ctx context.Context, root string, opts Options) (runStats, error) {
 		st.tokens += f.Tokens
 	}
 
-	imports, err := ParseAll(root, scan)
-	if err != nil {
-		return fail(err)
+	var cbm []memory.Edge
+	useCBM := opts.CBMBin != ""
+	if useCBM {
+		if cbm, err = cbmEdges(ctx, opts.CBMBin, root, scan); err != nil {
+			fmt.Fprintf(os.Stderr, "cc init: codebase-memory-mcp unavailable (%v); using built-in import graph\n", err)
+			useCBM = false
+		}
+	}
+	var imports map[string][]string
+	if !useCBM {
+		if imports, err = ParseAll(root, scan); err != nil {
+			return fail(err)
+		}
 	}
 	entities, edges := BuildGraph(root, scan, imports)
+	if useCBM {
+		edges = cbm
+	}
 	st.edges = len(edges)
 
 	summaries := map[string]string{}
