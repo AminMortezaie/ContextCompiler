@@ -1,11 +1,15 @@
 package initproj
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -17,17 +21,41 @@ import (
 // file_path is mapped back onto scanned files or modules.
 const cbmEdgeQuery = "MATCH (a:File)-[r:IMPORTS|REFERENCES_FILE]->(b) RETURN DISTINCT type(r), a.file_path, b.file_path"
 
+func cbmCommandEnv(cacheDir string) []string {
+	env := os.Environ()
+	if _, ok := os.LookupEnv("CBM_CACHE_DIR"); ok {
+		return env
+	}
+	return append(env, "CBM_CACHE_DIR="+cacheDir)
+}
+
+func cbmWrapErr(stderr *bytes.Buffer, err error) error {
+	if err == nil {
+		return nil
+	}
+	if stderr != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return fmt.Errorf("%w: %s", err, msg)
+		}
+	}
+	return err
+}
+
 // cbmEdges indexes root with the codebase-memory-mcp binary over MCP stdio
 // and returns its import graph as cc edges.
-func cbmEdges(ctx context.Context, bin, root string, scan *ScanResult) ([]memory.Edge, error) {
+func cbmEdges(ctx context.Context, bin, root, cacheDir string, scan *ScanResult) ([]memory.Edge, error) {
 	abs, err := filepath.Abs(root)
 	if err != nil {
 		return nil, err
 	}
+	var stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, bin)
+	cmd.Env = cbmCommandEnv(cacheDir)
+	cmd.Stderr = &stderr
 	client := mcp.NewClient(&mcp.Implementation{Name: "cc", Version: "0"}, nil)
-	cs, err := client.Connect(ctx, &mcp.CommandTransport{Command: exec.CommandContext(ctx, bin)}, nil)
+	cs, err := client.Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
 	if err != nil {
-		return nil, err
+		return nil, cbmWrapErr(&stderr, err)
 	}
 	defer cs.Close()
 
@@ -35,7 +63,7 @@ func cbmEdges(ctx context.Context, bin, root string, scan *ScanResult) ([]memory
 		Project string `json:"project"`
 	}
 	if err := cbmCall(ctx, cs, "index_repository", map[string]any{"repo_path": abs}, &idx); err != nil {
-		return nil, err
+		return nil, cbmWrapErr(&stderr, err)
 	}
 	if idx.Project == "" {
 		return nil, errors.New("index_repository returned no project")
@@ -51,7 +79,7 @@ func cbmEdges(ctx context.Context, bin, root string, scan *ScanResult) ([]memory
 			NextCursor string     `json:"next_cursor"`
 		}
 		if err := cbmCall(ctx, cs, "query_graph", args, &page); err != nil {
-			return nil, err
+			return nil, cbmWrapErr(&stderr, err)
 		}
 		rows = append(rows, page.Rows...)
 		if !page.HasMore || page.NextCursor == "" {

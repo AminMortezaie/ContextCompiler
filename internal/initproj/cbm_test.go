@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/aminmortezaie/contextcompiler/internal/memory"
@@ -60,7 +61,8 @@ func TestCBMEdgesRealBinary(t *testing.T) {
 		t.Skip("codebase-memory-mcp not installed")
 	}
 	_, scan, _, builtin := loadGraphFixture(t)
-	edges, err := cbmEdges(context.Background(), bin, "testdata/repo1", scan)
+	cbmOut := filepath.Join(t.TempDir(), "cbm")
+	edges, err := cbmEdges(context.Background(), bin, "testdata/repo1", cbmOut, scan)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,6 +82,23 @@ func TestCBMEdgesRealBinary(t *testing.T) {
 	}
 	if cf.GraphBackend != "codebase-memory-mcp" {
 		t.Fatalf("graph_backend = %q, want codebase-memory-mcp", cf.GraphBackend)
+	}
+	dbs, err := filepath.Glob(filepath.Join(opts.Out, "cbm", "*.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dbs) == 0 {
+		t.Fatalf("no *.db under %s/cbm", opts.Out)
+	}
+}
+
+func TestCBMCacheDirEnvPreservesUser(t *testing.T) {
+	t.Setenv("CBM_CACHE_DIR", "/custom/cbm")
+	env := cbmCommandEnv("/ignored")
+	for _, e := range env {
+		if strings.HasPrefix(e, "CBM_CACHE_DIR=") && e != "CBM_CACHE_DIR=/custom/cbm" {
+			t.Fatalf("unexpected %q", e)
+		}
 	}
 }
 
