@@ -94,11 +94,33 @@ func TestCBMEdgesRealBinary(t *testing.T) {
 
 func TestCBMCacheDirEnvPreservesUser(t *testing.T) {
 	t.Setenv("CBM_CACHE_DIR", "/custom/cbm")
-	env := cbmCommandEnv("/ignored")
+	env, resolved, err := cbmChildEnv("/ignored", "/default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved != "/custom/cbm" {
+		t.Fatalf("resolved = %q", resolved)
+	}
 	for _, e := range env {
 		if strings.HasPrefix(e, "CBM_CACHE_DIR=") && e != "CBM_CACHE_DIR=/custom/cbm" {
 			t.Fatalf("unexpected %q", e)
 		}
+	}
+}
+
+func TestResolveCBMCacheDirRelative(t *testing.T) {
+	repo := filepath.Join(t.TempDir(), "myrepo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CBM_CACHE_DIR", ".cc/cbm")
+	got, err := resolveCBMCacheDir(repo, "/default/abs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(repo, ".cc/cbm")
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
 	}
 }
 

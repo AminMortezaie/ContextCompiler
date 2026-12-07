@@ -6,11 +6,11 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/aminmortezaie/contextcompiler/internal/arms"
 	"github.com/aminmortezaie/contextcompiler/internal/compiler"
+	"github.com/aminmortezaie/contextcompiler/internal/dotenv"
 	"github.com/aminmortezaie/contextcompiler/internal/embed"
 	"github.com/aminmortezaie/contextcompiler/internal/eval"
 	"github.com/aminmortezaie/contextcompiler/internal/fixture"
@@ -20,8 +20,8 @@ import (
 )
 
 func main() {
-	loadDotEnv(".env")
-	loadDotEnv("/home/box/.config/context-compiler/env")
+	dotenv.Load(".env")
+	dotenv.Load("/home/box/.config/context-compiler/env")
 	budget := flag.Int("budget", arms.DefaultTokenBudget, "token budget for packing into the prompt (chars/4)")
 	target := flag.Int("tokens", fixture.TargetTokens100K, "target org-state size in tokens (chars/4)")
 	seed := flag.Int64("seed", fixture.DefaultSeed, "RNG seed for synthetic fixture")
@@ -123,28 +123,5 @@ func main() {
 	if _, err := h.RunAll(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "bench failed: %v\n", err)
 		os.Exit(1)
-	}
-}
-
-// loadDotEnv loads KEY=VAL lines into the process env if not already set.
-func loadDotEnv(path string) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return
-	}
-	for _, line := range strings.Split(string(b), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		k, v, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		k = strings.TrimSpace(k)
-		v = strings.TrimSpace(v)
-		if os.Getenv(k) == "" {
-			_ = os.Setenv(k, v)
-		}
 	}
 }
