@@ -201,7 +201,6 @@ func vectorLiteral(v []float32) string {
 	return b.String()
 }
 
-
 // Reset truncates the entities table (bench reindex).
 func (p *Postgres) Reset(ctx context.Context) error {
 	_, err := p.pool.Exec(ctx, `TRUNCATE entities`)

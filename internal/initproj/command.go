@@ -26,6 +26,7 @@ func Command(args []string, stdout, stderr io.Writer) int {
 		noSummarize      = fs.Bool("no-summarize", false, "skip module summaries")
 		force            = fs.Bool("force", false, "ignore the summary cache")
 		maxFileBytes     = fs.Int64("max-file-bytes", defaultMaxFileBytes, "skip html/js/json/css/csv/txt/svg files larger than this (0 disables the cap)")
+		cbmBin           = fs.String("cbm", "", "codebase-memory-mcp binary for the graph; empty value forces the built-in parser.\nUnset: $CC_CBM_BIN, then PATH, <cc dir>/third_party, user cache; install with `cc install-cbm` or CC_CBM_AUTO_DOWNLOAD=1")
 		noDefaultIgnores = fs.Bool("no-default-ignores", false, "do not skip lockfiles, build dirs, minified/oversize files, or large fixture data")
 	)
 
@@ -39,6 +40,12 @@ func Command(args []string, stdout, stderr io.Writer) int {
 		fs.Usage()
 		return 2
 	}
+	noCBM := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "cbm" && *cbmBin == "" {
+			noCBM = true
+		}
+	})
 
 	maxBytes := *maxFileBytes
 	if maxBytes == 0 {
@@ -51,6 +58,8 @@ func Command(args []string, stdout, stderr io.Writer) int {
 		Force:            *force,
 		MaxFileBytes:     maxBytes,
 		NoDefaultIgnores: *noDefaultIgnores,
+		CBMBin:           *cbmBin,
+		NoCBM:            noCBM,
 	}
 	st, err := run(context.Background(), fs.Arg(0), opts)
 	if err != nil {
@@ -59,6 +68,7 @@ func Command(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "cc init: %d files, %d modules, %d edges -> %s\n",
 		st.files, st.modules, st.edges, st.out)
+	fmt.Fprintf(stdout, "graph: %s\n", st.graphBackend)
 	return 0
 }
 
@@ -68,6 +78,7 @@ func reorderInitArgs(args []string) []string {
 	valueFlags := map[string]bool{
 		"-out": true, "--out": true, "-log": true, "--log": true,
 		"-max-file-bytes": true, "--max-file-bytes": true,
+		"-cbm": true, "--cbm": true,
 	}
 	flags := make([]string, 0, len(args))
 	positional := make([]string, 0, 1)
