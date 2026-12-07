@@ -2,3 +2,4 @@
 .idea
 *.exe
 /bin/
+third_party/codebase-memory-mcp/

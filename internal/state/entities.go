@@ -19,12 +19,12 @@ const (
 
 // Entity is a single piece of organizational state that can be packed into context.
 type Entity struct {
-	ID      string     `json:"id"`
-	Kind    EntityKind `json:"kind"`
-	Title   string     `json:"title"`
-	Text    string     `json:"text"`
-	RefIDs  []string   `json:"ref_ids,omitempty"` // related entity IDs
-	Meta    map[string]string `json:"meta,omitempty"`
+	ID     string            `json:"id"`
+	Kind   EntityKind        `json:"kind"`
+	Title  string            `json:"title"`
+	Text   string            `json:"text"`
+	RefIDs []string          `json:"ref_ids,omitempty"` // related entity IDs
+	Meta   map[string]string `json:"meta,omitempty"`
 }
 
 // Store is an in-memory collection of entities indexed by ID.
