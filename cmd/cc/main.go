@@ -6,6 +6,7 @@ import (
 	"os"
 
 	"github.com/aminmortezaie/contextcompiler/internal/compilecmd"
+	"github.com/aminmortezaie/contextcompiler/internal/dotenv"
 	"github.com/aminmortezaie/contextcompiler/internal/fieldlog"
 	"github.com/aminmortezaie/contextcompiler/internal/fieldreport"
 	"github.com/aminmortezaie/contextcompiler/internal/initproj"
@@ -14,6 +15,7 @@ import (
 )
 
 func main() {
+	dotenv.Load(".env")
 	os.Exit(run(os.Args[1:]))
 }
 

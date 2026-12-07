@@ -194,6 +194,9 @@ is the original experiment brief.
 
 ## Quick start
 
+Optional env vars (LLM keys, CBM paths, field log) live in `.env.example`; copy
+`cp .env.example .env` before running `cc` or `bench`.
+
 ```bash
 # Build the CLI.
 go build -o cc ./cmd/cc

@@ -21,12 +21,40 @@ import (
 // file_path is mapped back onto scanned files or modules.
 const cbmEdgeQuery = "MATCH (a:File)-[r:IMPORTS|REFERENCES_FILE]->(b) RETURN DISTINCT type(r), a.file_path, b.file_path"
 
-func cbmCommandEnv(cacheDir string) []string {
-	env := os.Environ()
-	if _, ok := os.LookupEnv("CBM_CACHE_DIR"); ok {
-		return env
+func resolveCBMCacheDir(repoRoot, defaultCache string) (string, error) {
+	v, ok := os.LookupEnv("CBM_CACHE_DIR")
+	if !ok {
+		return defaultCache, nil
 	}
-	return append(env, "CBM_CACHE_DIR="+cacheDir)
+	if v == "" {
+		return "", nil
+	}
+	if filepath.IsAbs(v) {
+		return v, nil
+	}
+	return filepath.Join(repoRoot, v), nil
+}
+
+func cbmChildEnv(repoRoot, defaultCache string) ([]string, string, error) {
+	resolved, err := resolveCBMCacheDir(repoRoot, defaultCache)
+	if err != nil {
+		return nil, "", err
+	}
+	const prefix = "CBM_CACHE_DIR="
+	out := make([]string, 0, len(os.Environ())+1)
+	replaced := false
+	for _, e := range os.Environ() {
+		if strings.HasPrefix(e, prefix) {
+			out = append(out, prefix+resolved)
+			replaced = true
+			continue
+		}
+		out = append(out, e)
+	}
+	if !replaced {
+		out = append(out, prefix+resolved)
+	}
+	return out, resolved, nil
 }
 
 func cbmWrapErr(stderr *bytes.Buffer, err error) error {
@@ -48,9 +76,18 @@ func cbmEdges(ctx context.Context, bin, root, cacheDir string, scan *ScanResult)
 	if err != nil {
 		return nil, err
 	}
+	env, resolvedCache, err := cbmChildEnv(abs, cacheDir)
+	if err != nil {
+		return nil, err
+	}
+	if resolvedCache != "" {
+		if err := os.MkdirAll(resolvedCache, 0o755); err != nil {
+			return nil, err
+		}
+	}
 	var stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, bin)
-	cmd.Env = cbmCommandEnv(cacheDir)
+	cmd.Env = env
 	cmd.Stderr = &stderr
 	client := mcp.NewClient(&mcp.Implementation{Name: "cc", Version: "0"}, nil)
 	cs, err := client.Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
