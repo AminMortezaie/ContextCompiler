@@ -3,29 +3,84 @@ package initproj
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/aminmortezaie/contextcompiler/internal/memory"
 )
 
 // Recorded from codebase-memory-mcp 0.12.1 query_graph(cbmEdgeQuery) on
-// testdata/repo1, plus rows that must be dropped.
-const cbmRecordedPage = `{"columns":["type(r)","a.file_path","b.file_path"],"rows":[
-["IMPORTS","main.go","pkg/a"],["IMPORTS","pyapp/core.py","lib/util.py"],
-["IMPORTS","pyapp/core.py","pyapp/helpers.py"],["IMPORTS","pkg/a/main.go","pkg/b"],
-["IMPORTS","pkg/b/b.go","pkg/a"],["IMPORTS","pkg/b/b.go","pkg/b/b.go"],
-["IMPORTS","main.go",null],["IMPORTS","main.go","fmt"],["IMPORTS","vendor/x.go","pkg/a"]],
-"has_more":false}`
+// testdata/repo1.
+const cbmRecordedPage = `{"columns":["type(r)","a.file_path","b.file_path","labels(b)"],"rows":[
+["IMPORTS","main.go","pkg/a","[\"Folder\"]"],["IMPORTS","pkg/a/main.go","pkg/b","[\"Folder\"]"],
+["IMPORTS","pkg/b/b.go","pkg/a","[\"Folder\"]"],["IMPORTS","pyapp/core.py","lib/util.py","[\"Module\"]"],
+["IMPORTS","pyapp/core.py","pyapp/helpers.py","[\"Variable\"]"]],"has_more":false}`
 
-// TestMain keeps Command tests on the built-in graph so they stay fast and
-// do not index temp dirs into the codebase-memory-mcp cache.
+// TestMain keeps tests on the built-in graph unless a test opts in, and lets
+// the test binary act as a fake codebase-memory-mcp server (CC_FAKE_CBM).
 func TestMain(m *testing.M) {
+	if mode := os.Getenv("CC_FAKE_CBM"); mode != "" {
+		runFakeCBM(mode)
+		return
+	}
 	os.Setenv("CC_CBM_BIN", "")
 	os.Exit(m.Run())
+}
+
+// runFakeCBM serves index_repository and query_graph over stdio. Modes:
+// "rows" returns cbmRecordedPage, "empty" returns no rows, "fail" logs to
+// stderr while index_repository fails.
+func runFakeCBM(mode string) {
+	s := mcp.NewServer(&mcp.Implementation{Name: "fake-cbm", Version: "0"}, nil)
+	schema := map[string]any{"type": "object"}
+	text := func(v string) *mcp.CallToolResult {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: v}}}
+	}
+	s.AddTool(&mcp.Tool{Name: "index_repository", InputSchema: schema}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if mode == "fail" {
+			go func() {
+				for i := 0; ; i++ {
+					fmt.Fprintf(os.Stderr, "log line %d\n", i)
+					time.Sleep(time.Millisecond)
+				}
+			}()
+			time.Sleep(20 * time.Millisecond)
+			res := text("boom")
+			res.IsError = true
+			return res, nil
+		}
+		return text(`{"project":"fake"}`), nil
+	})
+	s.AddTool(&mcp.Tool{Name: "query_graph", InputSchema: schema}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if mode == "empty" {
+			return text(`{"rows":[],"has_more":false}`), nil
+		}
+		return text(cbmRecordedPage), nil
+	})
+	if err := s.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+// useFakeCBM makes resolveCBMBin pick the test binary as a fake server.
+func useFakeCBM(t *testing.T, mode string) string {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CC_FAKE_CBM", mode)
+	t.Setenv("CC_CBM_BIN", exe)
+	unsetenv(t, "CBM_CACHE_DIR")
+	return exe
 }
 
 func edgeKeys(edges []memory.Edge) map[string]bool {
@@ -36,7 +91,7 @@ func edgeKeys(edges []memory.Edge) map[string]bool {
 	return m
 }
 
-func TestMapCBMEdgesMatchesBuiltin(t *testing.T) {
+func TestMapCBMEdges(t *testing.T) {
 	_, scan, _, builtin := loadGraphFixture(t)
 	var page struct {
 		Rows [][]string `json:"rows"`
@@ -44,42 +99,147 @@ func TestMapCBMEdgesMatchesBuiltin(t *testing.T) {
 	if err := json.Unmarshal([]byte(cbmRecordedPage), &page); err != nil {
 		t.Fatal(err)
 	}
-	got, want := edgeKeys(mapCBMEdges(scan, page.Rows)), edgeKeys(builtin)
-	if len(got) != len(want) {
-		t.Fatalf("got %v, want %v", got, want)
+	got := edgeKeys(mapCBMEdges(scan, page.Rows))
+	want := edgeKeys(builtin)
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("recorded page: got %v, want %v", got, want)
 	}
-	for k := range want {
-		if !got[k] {
-			t.Fatalf("missing edge %s in %v", k, got)
-		}
+
+	rows := [][]string{
+		{"REFERENCES_FILE", "main.go", "pkg/a", `["Folder"]`}, // loses to IMPORTS below
+		{"TESTS", "pyapp/core.py", "pyapp/helpers.py", `["Function"]`},
+		{"IMPORTS", "main.go", "pkg/a", `["Folder"]`},
+		{"IMPORTS", "pkg/b/b.go", "{}", `["Project"]`}, // repo-root package
+		{"TESTS_FILE", "lib/util.py", "pyapp/core.py", `["File"]`},
+		{"IMPORTS", "pkg/b/b.go", "pkg/b/b.go", `["File"]`}, // self
+		{"IMPORTS", "main.go", "", `["Package"]`},           // null target
+		{"IMPORTS", "main.go", "fmt", `["Package"]`},        // external
+		{"IMPORTS", "vendor/x.go", "pkg/a", `["Folder"]`},   // unscanned source
+		{"CALLS", "main.go", "pkg/b/b.go", `["File"]`},      // unmapped relation
+		{"IMPORTS", "main.go"},                              // short row
+	}
+	edges := mapCBMEdges(scan, rows)
+	facts := map[string]string{}
+	for _, e := range edges {
+		facts[e.FromID+"->"+e.ToID] = e.Fact
+	}
+	wantFacts := map[string]string{
+		"file:main.go->module:pkg/a":                "file:main.go imports module:pkg/a",
+		"file:pyapp/core.py->file:pyapp/helpers.py": "file:pyapp/core.py tests file:pyapp/helpers.py",
+		"file:pkg/b/b.go->module:.":                 "file:pkg/b/b.go imports module:.",
+		"file:lib/util.py->file:pyapp/core.py":      "file:lib/util.py tests file:pyapp/core.py",
+	}
+	if fmt.Sprint(facts) != fmt.Sprint(wantFacts) {
+		t.Fatalf("got %v\nwant %v", facts, wantFacts)
 	}
 }
 
-func cbmHostBinary(t *testing.T) string {
-	t.Helper()
-	bin, err := exec.LookPath("codebase-memory-mcp")
-	if err != nil {
-		t.Skip("codebase-memory-mcp not installed")
+func TestRunUsesResolvedCBM(t *testing.T) {
+	// Run with zero CBM options is what `cc do` and `cc mcp` use.
+	useFakeCBM(t, "rows")
+	opts := Options{Out: t.TempDir(), Log: t.TempDir() + "/log.jsonl", NoSummarize: true}
+	if err := Run(context.Background(), "testdata/repo1", opts); err != nil {
+		t.Fatal(err)
 	}
-	fi, err := os.Stat(bin)
-	if err != nil || fi.Size() < 64*1024 || !isCBM(bin) {
-		t.Skip("codebase-memory-mcp on PATH is not a release binary")
-	}
-	return bin
-}
-
-func TestCBMEdgesRealBinary(t *testing.T) {
-	hostBin := cbmHostBinary(t)
-	isolateCBMLookup(t)
-	bin := hostBin
-	_, scan, _, builtin := loadGraphFixture(t)
-	cbmOut := filepath.Join(t.TempDir(), "cbm")
-	edges, err := cbmEdges(context.Background(), bin, "testdata/repo1", cbmOut, scan)
+	cf, err := ReadContext(filepath.Join(opts.Out, "context.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, want := edgeKeys(edges), edgeKeys(builtin)
-	for k := range want {
+	if cf.GraphBackend != "codebase-memory-mcp" || len(cf.Edges) != 5 {
+		t.Fatalf("graph_backend = %q, edges = %d", cf.GraphBackend, len(cf.Edges))
+	}
+	if fi, err := os.Stat(filepath.Join(opts.Out, "cbm")); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("cbm cache dir: %v %v", fi, err)
+	}
+
+	opts.NoCBM = true // -cbm "" beats CC_CBM_BIN
+	st, err := run(context.Background(), "testdata/repo1", opts)
+	if err != nil || st.graphBackend != "internal" {
+		t.Fatalf("NoCBM: backend %q, err %v", st.graphBackend, err)
+	}
+}
+
+func TestRunFallsBack(t *testing.T) {
+	_, _, _, builtin := loadGraphFixture(t)
+	for _, tc := range []struct{ name, bin, mode string }{
+		{"missing binary", "/nonexistent/codebase-memory-mcp", ""},
+		{"zero edges", "", "empty"},
+		{"tool error", "", "fail"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := Options{Out: t.TempDir(), Log: t.TempDir() + "/log.jsonl", NoSummarize: true, CBMBin: tc.bin}
+			if tc.mode != "" {
+				opts.CBMBin = useFakeCBM(t, tc.mode)
+			}
+			st, err := run(context.Background(), "testdata/repo1", opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.graphBackend != "internal" || st.edges != len(builtin) {
+				t.Fatalf("backend %q edges %d, want internal %d", st.graphBackend, st.edges, len(builtin))
+			}
+			cf, err := ReadContext(filepath.Join(opts.Out, "context.json"))
+			if err != nil || cf.GraphBackend != "internal" {
+				t.Fatalf("context graph_backend = %v, %v", cf, err)
+			}
+			if _, err := os.Stat(filepath.Join(opts.Out, "cbm")); !os.IsNotExist(err) {
+				t.Fatalf("empty cbm dir left behind: %v", err)
+			}
+		})
+	}
+}
+
+func TestCBMEdgesStderrOneLine(t *testing.T) {
+	bin := useFakeCBM(t, "fail")
+	_, scan, _, _ := loadGraphFixture(t)
+	_, err := cbmEdges(context.Background(), bin, "testdata/repo1", t.TempDir(), scan)
+	if err == nil || !strings.Contains(err.Error(), "boom") || strings.Contains(err.Error(), "\n") {
+		t.Fatalf("err = %v", err)
+	}
+	if len(err.Error()) > 700 {
+		t.Fatalf("stderr not capped: %d bytes", len(err.Error()))
+	}
+}
+
+func TestResolveCBMCacheDir(t *testing.T) {
+	for _, tc := range []struct{ env, want string }{
+		{"", "/default"},
+		{"/custom/cbm", "/custom/cbm"},
+		{".cc/cbm", "/repo/.cc/cbm"},
+	} {
+		t.Setenv("CBM_CACHE_DIR", tc.env)
+		if got := resolveCBMCacheDir("/repo", "/default"); got != tc.want {
+			t.Fatalf("CBM_CACHE_DIR=%q: got %q, want %q", tc.env, got, tc.want)
+		}
+	}
+	t.Setenv("CBM_CACHE_DIR", "/old")
+	n := 0
+	for _, e := range cbmChildEnv("/new") {
+		if strings.HasPrefix(e, "CBM_CACHE_DIR=") {
+			n++
+			if e != "CBM_CACHE_DIR=/new" {
+				t.Fatalf("child env %q", e)
+			}
+		}
+	}
+	if n != 1 {
+		t.Fatalf("CBM_CACHE_DIR entries = %d", n)
+	}
+}
+
+func TestCBMEdgesRealBinary(t *testing.T) {
+	bin, err := exec.LookPath("codebase-memory-mcp")
+	if fi, statErr := os.Stat(bin); err != nil || statErr != nil || fi.Size() < 64*1024 {
+		t.Skip("codebase-memory-mcp release binary not on PATH")
+	}
+	isolateCBMLookup(t)
+	_, scan, _, builtin := loadGraphFixture(t)
+	edges, err := cbmEdges(context.Background(), bin, "testdata/repo1", filepath.Join(t.TempDir(), "cbm"), scan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := edgeKeys(edges)
+	for k := range edgeKeys(builtin) {
 		if !got[k] {
 			t.Fatalf("missing edge %s in %v", k, got)
 		}
@@ -89,112 +249,10 @@ func TestCBMEdgesRealBinary(t *testing.T) {
 		t.Fatal(err)
 	}
 	cf, err := ReadContext(filepath.Join(opts.Out, "context.json"))
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || cf.GraphBackend != "codebase-memory-mcp" {
+		t.Fatalf("graph_backend = %v, %v", cf, err)
 	}
-	if cf.GraphBackend != "codebase-memory-mcp" {
-		t.Fatalf("graph_backend = %q, want codebase-memory-mcp", cf.GraphBackend)
-	}
-	dbs, err := filepath.Glob(filepath.Join(opts.Out, "cbm", "*.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(dbs) == 0 {
+	if dbs, _ := filepath.Glob(filepath.Join(opts.Out, "cbm", "*.db")); len(dbs) == 0 {
 		t.Fatalf("no *.db under %s/cbm", opts.Out)
-	}
-}
-
-func TestCBMCacheDirEnvPreservesUser(t *testing.T) {
-	t.Setenv("CBM_CACHE_DIR", "/custom/cbm")
-	env, resolved, err := cbmChildEnv("/ignored", "/default")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resolved != "/custom/cbm" {
-		t.Fatalf("resolved = %q", resolved)
-	}
-	for _, e := range env {
-		if strings.HasPrefix(e, "CBM_CACHE_DIR=") && e != "CBM_CACHE_DIR=/custom/cbm" {
-			t.Fatalf("unexpected %q", e)
-		}
-	}
-}
-
-func TestResolveCBMCacheDirRelative(t *testing.T) {
-	repo := filepath.Join(t.TempDir(), "myrepo")
-	if err := os.MkdirAll(repo, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("CBM_CACHE_DIR", ".cc/cbm")
-	got, err := resolveCBMCacheDir(repo, "/default/abs")
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := filepath.Join(repo, ".cc/cbm")
-	if got != want {
-		t.Fatalf("got %q, want %q", got, want)
-	}
-}
-
-func TestRunFallsBackWhenCBMMissing(t *testing.T) {
-	_, _, _, builtin := loadGraphFixture(t)
-	opts := Options{Out: t.TempDir(), Log: t.TempDir() + "/log.jsonl", NoSummarize: true, CBMBin: "/nonexistent/codebase-memory-mcp"}
-	st, err := run(context.Background(), "testdata/repo1", opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st.edges != len(builtin) {
-		t.Fatalf("fallback edges = %d, want %d", st.edges, len(builtin))
-	}
-	cf, err := ReadContext(filepath.Join(opts.Out, "context.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cf.GraphBackend != "internal" {
-		t.Fatalf("graph_backend = %q, want internal", cf.GraphBackend)
-	}
-	if st.graphBackend != "internal" {
-		t.Fatalf("run stats graph_backend = %q, want internal", st.graphBackend)
-	}
-}
-
-func TestFindCBMLookupOrder(t *testing.T) {
-	t.Chdir(t.TempDir())
-	binDir := isolateCBMLookup(t)
-
-	if p := findCBM(); p != "" {
-		t.Fatalf("no binary: got %q", p)
-	}
-
-	sidecar := filepath.Join("third_party", "codebase-memory-mcp", "codebase-memory-mcp")
-	if err := os.MkdirAll(filepath.Dir(sidecar), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(sidecar, []byte("#!/bin/sh\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	want, err := filepath.Abs(sidecar)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if p := findCBM(); p != want {
-		t.Fatalf("cwd sidecar: got %q, want %q", p, want)
-	}
-
-	onPath := filepath.Join(binDir, "codebase-memory-mcp")
-	if err := os.WriteFile(onPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if p := findCBM(); p != onPath {
-		t.Fatalf("PATH should win: got %q, want %q", p, onPath)
-	}
-
-	t.Setenv("CC_CBM_BIN", "/explicit/cbm")
-	if p := resolveCBMBin(context.Background(), "", false); p != "/explicit/cbm" {
-		t.Fatalf("env should win: got %q", p)
-	}
-	t.Setenv("CC_CBM_BIN", "")
-	if p := resolveCBMBin(context.Background(), "", false); p != "" {
-		t.Fatalf("empty env should force built-in, got %q", p)
 	}
 }

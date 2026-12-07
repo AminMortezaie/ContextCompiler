@@ -27,6 +27,8 @@ func run(args []string) int {
 	switch args[0] {
 	case "init":
 		return initproj.Command(args[1:], os.Stdout, os.Stderr)
+	case "install-cbm":
+		return initproj.InstallCommand(args[1:], os.Stdout, os.Stderr)
 	case "compile":
 		return compilecmd.Command(args[1:], os.Stdout, os.Stderr)
 	case "log":
@@ -56,6 +58,7 @@ func usage(w *os.File) {
 
 usage:
   cc init [flags]     scan a repo into compact project context
+  cc install-cbm [dir] download the pinned codebase-memory-mcp used by cc init
   cc compile [flags]   compile .cc/context.json for a task
   cc log [flags]       append one validated v2 field-log row
   cc report [flags]    aggregate a field log (v1 and v2 rows)
