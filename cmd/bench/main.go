@@ -21,7 +21,7 @@ import (
 
 func main() {
 	dotenv.Load(".env")
-	dotenv.Load("/home/box/.config/context-compiler/env")
+	dotenv.LoadTrusted("/home/box/.config/context-compiler/env")
 	budget := flag.Int("budget", arms.DefaultTokenBudget, "token budget for packing into the prompt (chars/4)")
 	target := flag.Int("tokens", fixture.TargetTokens100K, "target org-state size in tokens (chars/4)")
 	seed := flag.Int64("seed", fixture.DefaultSeed, "RNG seed for synthetic fixture")
