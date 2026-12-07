@@ -11,6 +11,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -19,17 +21,18 @@ func fakeCBMArchive(t *testing.T, body []byte) []byte {
 	var buf bytes.Buffer
 	gw := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gw)
-	hdr := &tar.Header{
-		Name:     "codebase-memory-mcp",
-		Mode:     0o755,
-		Size:     int64(len(body)),
-		Typeflag: tar.TypeReg,
-	}
-	if err := tw.WriteHeader(hdr); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tw.Write(body); err != nil {
-		t.Fatal(err)
+	for _, h := range []*tar.Header{
+		{Name: "../evil/codebase-memory-mcp", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"},
+		{Name: "pkg/codebase-memory-mcp", Mode: 0o755, Size: int64(len(body)), Typeflag: tar.TypeReg},
+	} {
+		if err := tw.WriteHeader(h); err != nil {
+			t.Fatal(err)
+		}
+		if h.Typeflag == tar.TypeReg {
+			if _, err := tw.Write(body); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 	if err := tw.Close(); err != nil {
 		t.Fatal(err)
@@ -40,114 +43,145 @@ func fakeCBMArchive(t *testing.T, body []byte) []byte {
 	return buf.Bytes()
 }
 
-func cbmTestServer(t *testing.T, archive []byte, checksumHex string) *httptest.Server {
+// fakeRelease serves archive as the pinned asset, pins pinHex for it, and
+// counts requests. No test reaches the real GitHub release.
+func fakeRelease(t *testing.T, archive []byte, pinHex string) *atomic.Int32 {
 	t.Helper()
 	asset, err := cbmAssetName()
 	if err != nil {
 		t.Skip(err)
 	}
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch filepath.Base(r.URL.Path) {
-		case "checksums.txt":
-			_, _ = w.Write([]byte(checksumHex + "  " + asset + "\n"))
-		case asset:
-			_, _ = w.Write(archive)
-		default:
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if filepath.Base(r.URL.Path) != asset {
 			http.NotFound(w, r)
+			return
 		}
+		_, _ = w.Write(archive)
 	}))
+	t.Cleanup(srv.Close)
+	oldBase, oldSum := cbmReleaseBase, cbmSHA256[asset]
+	cbmReleaseBase, cbmSHA256[asset] = srv.URL, pinHex
+	t.Cleanup(func() { cbmReleaseBase, cbmSHA256[asset] = oldBase, oldSum })
+	return &hits
+}
+
+func sha(b []byte) string {
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
 }
 
 func TestInstallCBM(t *testing.T) {
 	body := []byte("#!/bin/sh\necho cbm\n")
 	archive := fakeCBMArchive(t, body)
-	sum := sha256.Sum256(archive)
-	srv := cbmTestServer(t, archive, hex.EncodeToString(sum[:]))
-	defer srv.Close()
-
-	old := cbmReleaseBase
-	cbmReleaseBase = srv.URL
-	t.Cleanup(func() { cbmReleaseBase = old })
+	hits := fakeRelease(t, archive, sha(archive))
 
 	dir := t.TempDir()
-	got, err := installCBM(context.Background(), dir)
-	if err != nil {
-		t.Fatal(err)
+	var wg sync.WaitGroup
+	paths := make([]string, 2)
+	errs := make([]error, 2)
+	for i := range paths { // concurrent installs share the lock; one download
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			paths[i], errs[i] = installCBM(context.Background(), dir)
+		}(i)
 	}
+	wg.Wait()
 	want := cbmBinaryPath(dir)
-	if got != want {
-		t.Fatalf("path = %q, want %q", got, want)
+	for i := range paths {
+		if errs[i] != nil || paths[i] != want {
+			t.Fatalf("install %d: %q, %v", i, paths[i], errs[i])
+		}
 	}
-	if !isCBM(got) {
-		t.Fatalf("not executable at %s", got)
+	if n := hits.Load(); n != 1 {
+		t.Fatalf("downloads = %d, want 1", n)
 	}
-	data, err := os.ReadFile(got)
-	if err != nil {
-		t.Fatal(err)
+	if data, err := os.ReadFile(want); err != nil || !bytes.Equal(data, body) || !isCBM(want) {
+		t.Fatalf("installed binary wrong: %q %v", data, err)
 	}
-	if !bytes.Equal(data, body) {
-		t.Fatalf("binary content mismatch")
+	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(want), ".*")); len(left) != 0 {
+		t.Fatalf("temp/lock files left: %v", left)
 	}
 }
 
 func TestInstallCBMBadChecksum(t *testing.T) {
-	body := []byte("#!/bin/sh\n")
-	archive := fakeCBMArchive(t, body)
-	srv := cbmTestServer(t, archive, "0000000000000000000000000000000000000000000000000000000000000000")
-	defer srv.Close()
-
-	old := cbmReleaseBase
-	cbmReleaseBase = srv.URL
-	t.Cleanup(func() { cbmReleaseBase = old })
-
+	archive := fakeCBMArchive(t, []byte("#!/bin/sh\n"))
+	fakeRelease(t, archive, sha([]byte("something else")))
 	dir := t.TempDir()
-	_, err := installCBM(context.Background(), dir)
-	if err == nil {
+	if _, err := installCBM(context.Background(), dir); err == nil {
 		t.Fatal("expected checksum error")
 	}
 	if isCBM(cbmBinaryPath(dir)) {
-		t.Fatalf("binary should not be installed after checksum failure")
+		t.Fatal("binary installed after checksum failure")
+	}
+	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(cbmBinaryPath(dir)), ".*")); len(left) != 0 {
+		t.Fatalf("temp/lock files left: %v", left)
 	}
 }
 
-func TestRunAutoDownloadFails(t *testing.T) {
-	isolateCBMLookup(t)
-	t.Setenv("CC_CBM_NO_DOWNLOAD", "1")
-	os.Unsetenv("CC_CBM_BIN")
+func TestResolveCBMBin(t *testing.T) {
+	binDir := isolateCBMLookup(t)
+	archive := fakeCBMArchive(t, []byte("#!/bin/sh\n"))
+	hits := fakeRelease(t, archive, sha(archive))
+	ctx := context.Background()
 
-	opts := Options{
-		Out:         t.TempDir(),
-		Log:         t.TempDir() + "/log.jsonl",
-		NoSummarize: true,
-		CBMBin:      resolveCBMBin(context.Background(), "", false),
-	}
-	if opts.CBMBin != "" {
-		t.Fatalf("expected empty cbm with NO_DOWNLOAD, got %q", opts.CBMBin)
+	if p := resolveCBMBin(ctx, Options{}); p != "" || hits.Load() != 0 {
+		t.Fatalf("not found, no opt-in: got %q, %d downloads", p, hits.Load())
 	}
 
-	t.Setenv("CC_CBM_NO_DOWNLOAD", "")
-	os.Unsetenv("CC_CBM_BIN")
-	isolateCBMLookup(t)
-	old := cbmReleaseBase
-	cbmReleaseBase = "http://127.0.0.1:1"
-	t.Cleanup(func() { cbmReleaseBase = old })
-
-	opts.CBMBin = resolveCBMBin(context.Background(), "", false)
-	if opts.CBMBin != "" {
-		t.Fatalf("expected fallback empty cbm, got %q", opts.CBMBin)
+	t.Chdir(t.TempDir()) // a cwd third_party binary must never be used
+	writeExe(t, cbmBinaryPath("."))
+	if p := findCBM(); p != "" {
+		t.Fatalf("cwd binary picked up: %q", p)
 	}
-	st, err := run(context.Background(), "testdata/repo1", opts)
+
+	t.Setenv(cbmAutoDownloadEnv, "yes")
+	cache, err := cbmCacheDir()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.graphBackend != "internal" {
-		t.Fatalf("graph_backend = %q, want internal", st.graphBackend)
+	if p := resolveCBMBin(ctx, Options{}); p != cbmBinaryPath(cache) || hits.Load() != 1 {
+		t.Fatalf("opt-in download: got %q, %d downloads", p, hits.Load())
 	}
-	cf, err := ReadContext(filepath.Join(opts.Out, "context.json"))
-	if err != nil {
+	if p := findCBM(); p != cbmBinaryPath(cache) {
+		t.Fatalf("user cache install not found: %q", p)
+	}
+
+	onPath := filepath.Join(binDir, "codebase-memory-mcp")
+	writeExe(t, onPath)
+	if p := resolveCBMBin(ctx, Options{}); p != onPath {
+		t.Fatalf("PATH should beat the cache: %q", p)
+	}
+	t.Setenv("CC_CBM_BIN", "/env/cbm")
+	if p := resolveCBMBin(ctx, Options{}); p != "/env/cbm" {
+		t.Fatalf("env should beat lookup: %q", p)
+	}
+	if p := resolveCBMBin(ctx, Options{CBMBin: "/flag/cbm"}); p != "/flag/cbm" {
+		t.Fatalf("flag should beat env: %q", p)
+	}
+	if p := resolveCBMBin(ctx, Options{NoCBM: true}); p != "" {
+		t.Fatalf("-cbm \"\" should force built-in: %q", p)
+	}
+	t.Setenv("CC_CBM_BIN", "")
+	if p := resolveCBMBin(ctx, Options{}); p != "" {
+		t.Fatalf("CC_CBM_BIN= should force built-in: %q", p)
+	}
+}
+
+func TestRunEmptyRepoSkipsCBM(t *testing.T) {
+	isolateCBMLookup(t)
+	t.Setenv(cbmAutoDownloadEnv, "1")
+	hits := fakeRelease(t, fakeCBMArchive(t, nil), "")
+	opts := Options{Out: t.TempDir(), Log: t.TempDir() + "/log.jsonl", NoSummarize: true}
+	if _, err := run(context.Background(), t.TempDir(), opts); err != nil {
 		t.Fatal(err)
 	}
-	if cf.GraphBackend != "internal" {
-		t.Fatalf("context graph_backend = %q, want internal", cf.GraphBackend)
+	if _, err := run(context.Background(), filepath.Join(t.TempDir(), "missing"), opts); err != nil {
+		t.Fatal(err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("downloads = %d, want 0", hits.Load())
 	}
 }

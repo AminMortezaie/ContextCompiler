@@ -6,9 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 
 	"github.com/aminmortezaie/contextcompiler/internal/fieldlog"
@@ -29,7 +26,7 @@ func Command(args []string, stdout, stderr io.Writer) int {
 		noSummarize      = fs.Bool("no-summarize", false, "skip module summaries")
 		force            = fs.Bool("force", false, "ignore the summary cache")
 		maxFileBytes     = fs.Int64("max-file-bytes", defaultMaxFileBytes, "skip html/js/json/css/csv/txt/svg files larger than this (0 disables the cap)")
-		cbmBin           = fs.String("cbm", "", "codebase-memory-mcp binary for the import graph (env CC_CBM_BIN; empty uses the built-in parser)")
+		cbmBin           = fs.String("cbm", "", "codebase-memory-mcp binary for the graph; empty value forces the built-in parser.\nUnset: $CC_CBM_BIN, then PATH, <cc dir>/third_party, user cache; install with `cc install-cbm` or CC_CBM_AUTO_DOWNLOAD=1")
 		noDefaultIgnores = fs.Bool("no-default-ignores", false, "do not skip lockfiles, build dirs, minified/oversize files, or large fixture data")
 	)
 
@@ -43,10 +40,10 @@ func Command(args []string, stdout, stderr io.Writer) int {
 		fs.Usage()
 		return 2
 	}
-	cbmFlagSet := false
+	noCBM := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "cbm" {
-			cbmFlagSet = true
+		if f.Name == "cbm" && *cbmBin == "" {
+			noCBM = true
 		}
 	})
 
@@ -61,7 +58,8 @@ func Command(args []string, stdout, stderr io.Writer) int {
 		Force:            *force,
 		MaxFileBytes:     maxBytes,
 		NoDefaultIgnores: *noDefaultIgnores,
-		CBMBin:           resolveCBMBin(context.Background(), *cbmBin, cbmFlagSet),
+		CBMBin:           *cbmBin,
+		NoCBM:            noCBM,
 	}
 	st, err := run(context.Background(), fs.Arg(0), opts)
 	if err != nil {
@@ -104,33 +102,4 @@ func reorderInitArgs(args []string) []string {
 		positional = append(positional, a)
 	}
 	return append(flags, positional...)
-}
-
-// findCBM looks for the binary on PATH, then third_party/ next to the
-// running cc executable, relative to the current directory, and in the
-// user cache install location.
-func findCBM() string {
-	if p, err := exec.LookPath("codebase-memory-mcp"); err == nil {
-		return p
-	}
-	const rel = "third_party/codebase-memory-mcp/codebase-memory-mcp"
-	if exe, err := os.Executable(); err == nil {
-		if p := filepath.Join(filepath.Dir(exe), rel); isCBM(p) {
-			return p
-		}
-	}
-	if p, err := filepath.Abs(rel); err == nil && isCBM(p) {
-		return p
-	}
-	if cache, err := cbmCacheDir(); err == nil {
-		if p := cbmBinaryPath(cache); isCBM(p) {
-			return p
-		}
-	}
-	return ""
-}
-
-func isCBM(p string) bool {
-	fi, err := os.Stat(p)
-	return err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0
 }

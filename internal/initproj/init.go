@@ -2,6 +2,7 @@ package initproj
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -20,7 +21,8 @@ type Options struct {
 	Force            bool
 	MaxFileBytes     int64
 	NoDefaultIgnores bool
-	CBMBin           string // codebase-memory-mcp binary; empty uses the built-in import graph
+	CBMBin           string // explicit codebase-memory-mcp binary (-cbm); "" = resolve via env/lookup
+	NoCBM            bool   // force the built-in import graph (-cbm "")
 	summarizer       Summarizer
 }
 
@@ -79,22 +81,15 @@ func run(ctx context.Context, root string, opts Options) (runStats, error) {
 		st.tokens += f.Tokens
 	}
 
-	graphBackend := "internal"
 	var cbm []memory.Edge
-	useCBM := opts.CBMBin != ""
-	if useCBM {
-		cbmCache := filepath.Join(outAbs, "cbm")
-		if err := os.MkdirAll(cbmCache, 0o755); err != nil {
-			return fail(err)
-		}
-		if cbm, err = cbmEdges(ctx, opts.CBMBin, root, cbmCache, scan); err != nil {
-			fmt.Fprintf(os.Stderr, "cc init: codebase-memory-mcp unavailable (%v); using built-in import graph\n", err)
-			useCBM = false
-		} else {
-			graphBackend = "codebase-memory-mcp"
-		}
+	useCBM := false
+	if st.files > 0 {
+		cbm, useCBM = cbmGraph(ctx, root, outAbs, scan, opts)
 	}
-	st.graphBackend = graphBackend
+	st.graphBackend = "internal"
+	if useCBM {
+		st.graphBackend = "codebase-memory-mcp"
+	}
 	var imports map[string][]string
 	if !useCBM {
 		if imports, err = ParseAll(root, scan); err != nil {
@@ -135,13 +130,38 @@ func run(ctx context.Context, root string, opts Options) (runStats, error) {
 		}
 	}
 
-	if err := WriteContext(opts.Out, scan, entities, edges, graphBackend); err != nil {
+	if err := WriteContext(opts.Out, scan, entities, edges, st.graphBackend); err != nil {
 		return fail(err)
 	}
 	if st.files > 0 {
 		logRow("pass")
 	}
 	return st, nil
+}
+
+// cbmGraph resolves the codebase-memory-mcp binary and returns its edges;
+// false means use the built-in parser (a warning was printed if that was not
+// requested). The index lives in <out>/cbm unless CBM_CACHE_DIR says otherwise.
+func cbmGraph(ctx context.Context, root, outAbs string, scan *ScanResult, opts Options) ([]memory.Edge, bool) {
+	bin := resolveCBMBin(ctx, opts)
+	if bin == "" {
+		return nil, false
+	}
+	cacheDir := filepath.Join(outAbs, "cbm")
+	var edges []memory.Edge
+	err := ensureOutDir(outAbs)
+	if err == nil {
+		edges, err = cbmEdges(ctx, bin, root, cacheDir, scan)
+	}
+	if err == nil && len(edges) == 0 {
+		err = errors.New("no edges returned")
+	}
+	if err != nil {
+		os.Remove(cacheDir) // only removes it if empty
+		fmt.Fprintf(os.Stderr, "cc init: codebase-memory-mcp unavailable (%v); using built-in import graph\n", err)
+		return nil, false
+	}
+	return edges, true
 }
 
 func applyModuleSummaries(entities []state.Entity, summaries map[string]string) {
