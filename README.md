@@ -214,7 +214,8 @@ go build -o cc ./cmd/cc
 ### Install codebase-memory-mcp
 
 `cc init` uses [codebase-memory-mcp](https://github.com/DeusData/codebase-memory-mcp)
-for the import graph. Download the pinned v0.12.1 release for your OS/arch:
+for the import graph; its SQLite index is stored under `<repo>/.cc/cbm/` (override
+with env `CBM_CACHE_DIR`). Download the pinned v0.12.1 release for your OS/arch:
 
 ```bash
 ./scripts/install-cbm.sh

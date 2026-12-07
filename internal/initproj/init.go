@@ -51,6 +51,11 @@ func run(ctx context.Context, root string, opts Options) (runStats, error) {
 		sum = NewDeterministic()
 	}
 
+	outAbs, err := filepath.Abs(opts.Out)
+	if err != nil {
+		return runStats{out: opts.Out}, err
+	}
+
 	st := runStats{out: opts.Out}
 	logRow := func(result string) {
 		if err := appendFieldLog(opts, sum, st, result); err != nil {
@@ -78,7 +83,11 @@ func run(ctx context.Context, root string, opts Options) (runStats, error) {
 	var cbm []memory.Edge
 	useCBM := opts.CBMBin != ""
 	if useCBM {
-		if cbm, err = cbmEdges(ctx, opts.CBMBin, root, scan); err != nil {
+		cbmCache := filepath.Join(outAbs, "cbm")
+		if err := os.MkdirAll(cbmCache, 0o755); err != nil {
+			return fail(err)
+		}
+		if cbm, err = cbmEdges(ctx, opts.CBMBin, root, cbmCache, scan); err != nil {
 			fmt.Fprintf(os.Stderr, "cc init: codebase-memory-mcp unavailable (%v); using built-in import graph\n", err)
 			useCBM = false
 		} else {
