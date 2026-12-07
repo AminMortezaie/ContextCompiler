@@ -15,7 +15,7 @@ import (
 )
 
 func main() {
-	dotenv.Load(".env")
+	dotenv.LoadDefaults()
 	os.Exit(run(os.Args[1:]))
 }
 
