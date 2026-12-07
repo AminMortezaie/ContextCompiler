@@ -27,11 +27,23 @@ func denied(k string) bool {
 	return k == "CC_CBM_BIN" || strings.HasSuffix(k, "_BASE_URL")
 }
 
-// Load reads path and applies each KEY=VALUE line. Missing files are ignored.
+// Load reads path and applies each KEY=VALUE line, rejecting keys a .env may
+// never set (see denied). Missing files are ignored.
+func Load(path string) {
+	load(path, true)
+}
+
+// LoadTrusted reads path like Load but accepts every key, including the ones
+// Load rejects. Use it only for user-owned config files outside any repo.
+func LoadTrusted(path string) {
+	load(path, false)
+}
+
+// load reads path and applies each KEY=VALUE line. Missing files are ignored.
 // Blank lines and # comments are skipped; an optional "export " prefix is
 // allowed. Quoted values ('...' or "...") are taken verbatim; unquoted values
 // end at " #". Empty values are not applied.
-func Load(path string) {
+func load(path string, enforceDenied bool) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return
@@ -46,7 +58,7 @@ func Load(path string) {
 			continue
 		}
 		k, v = strings.TrimSpace(k), value(strings.TrimSpace(v))
-		if k == "" || v == "" || denied(k) {
+		if k == "" || v == "" || (enforceDenied && denied(k)) {
 			continue
 		}
 		if _, ok := os.LookupEnv(k); ok {

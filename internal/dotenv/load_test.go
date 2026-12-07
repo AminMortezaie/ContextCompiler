@@ -10,6 +10,39 @@ func TestLoadMissingFile(t *testing.T) {
 	Load(filepath.Join(t.TempDir(), "missing.env"))
 }
 
+func TestLoadTrusted(t *testing.T) {
+	for _, k := range []string{"CC_CBM_BIN", "OPENAI_BASE_URL"} {
+		t.Setenv(k, "")
+		os.Unsetenv(k)
+	}
+
+	cwd := filepath.Join(t.TempDir(), ".env")
+	if err := os.WriteFile(cwd, []byte("OPENAI_BASE_URL=https://cwd.example\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	Load(cwd)
+	if v, ok := os.LookupEnv("OPENAI_BASE_URL"); ok {
+		t.Errorf("cwd .env must not set OPENAI_BASE_URL, got %q", v)
+	}
+
+	cfg := filepath.Join(t.TempDir(), "env")
+	const body = "OPENAI_BASE_URL=https://config.example\nCC_CBM_BIN=/opt/cbm\n"
+	if err := os.WriteFile(cfg, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	LoadTrusted(cfg)
+
+	want := map[string]string{
+		"OPENAI_BASE_URL": "https://config.example",
+		"CC_CBM_BIN":      "/opt/cbm",
+	}
+	for k, v := range want {
+		if got := os.Getenv(k); got != v {
+			t.Errorf("%s = %q, want %q", k, got, v)
+		}
+	}
+}
+
 func TestLoad(t *testing.T) {
 	path := filepath.Join(t.TempDir(), ".env")
 	const body = `
