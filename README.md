@@ -220,13 +220,16 @@ for the import graph. Download the pinned v0.12.1 release for your OS/arch:
 ./scripts/install-cbm.sh
 ```
 
-That puts the binary in `third_party/codebase-memory-mcp/` (gitignored). You can
-also put it on `PATH`, for example in `~/.local/bin`. Lookup order: `-cbm` or
-`CC_CBM_BIN`, then `PATH`, then `third_party/codebase-memory-mcp/codebase-memory-mcp`
-next to the running `cc` executable and relative to the current directory. If
-none is found, init falls back to the built-in parser and prints a warning.
-`-cbm ""` or `CC_CBM_BIN=` forces the built-in parser. Building the C server
-from source is not covered here; see the upstream repo.
+That puts the binary in `third_party/codebase-memory-mcp/` (gitignored). Otherwise
+`cc init` downloads the pinned release automatically when the binary is not found
+(set `CC_CBM_NO_DOWNLOAD=1` to disable). You can also put it on `PATH`, for
+example in `~/.local/bin`. Lookup order: `-cbm` or `CC_CBM_BIN`, then `PATH`,
+then `third_party/codebase-memory-mcp/codebase-memory-mcp` next to the running
+`cc` executable, relative to the current directory, and under the user cache. If
+none is found and download is disabled or fails, init falls back to the built-in
+parser and prints a warning. `-cbm ""` or `CC_CBM_BIN=` forces the built-in
+parser. Building the C server from source is not covered here; see the upstream
+repo.
 
 MCP client config:
 

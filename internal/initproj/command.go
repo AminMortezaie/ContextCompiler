@@ -29,7 +29,7 @@ func Command(args []string, stdout, stderr io.Writer) int {
 		noSummarize      = fs.Bool("no-summarize", false, "skip module summaries")
 		force            = fs.Bool("force", false, "ignore the summary cache")
 		maxFileBytes     = fs.Int64("max-file-bytes", defaultMaxFileBytes, "skip html/js/json/css/csv/txt/svg files larger than this (0 disables the cap)")
-		cbmBin           = fs.String("cbm", cbmDefault(), "codebase-memory-mcp binary for the import graph (env CC_CBM_BIN; empty uses the built-in parser)")
+		cbmBin           = fs.String("cbm", "", "codebase-memory-mcp binary for the import graph (env CC_CBM_BIN; empty uses the built-in parser)")
 		noDefaultIgnores = fs.Bool("no-default-ignores", false, "do not skip lockfiles, build dirs, minified/oversize files, or large fixture data")
 	)
 
@@ -43,6 +43,12 @@ func Command(args []string, stdout, stderr io.Writer) int {
 		fs.Usage()
 		return 2
 	}
+	cbmFlagSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "cbm" {
+			cbmFlagSet = true
+		}
+	})
 
 	maxBytes := *maxFileBytes
 	if maxBytes == 0 {
@@ -55,7 +61,7 @@ func Command(args []string, stdout, stderr io.Writer) int {
 		Force:            *force,
 		MaxFileBytes:     maxBytes,
 		NoDefaultIgnores: *noDefaultIgnores,
-		CBMBin:           *cbmBin,
+		CBMBin:           resolveCBMBin(context.Background(), *cbmBin, cbmFlagSet),
 	}
 	st, err := run(context.Background(), fs.Arg(0), opts)
 	if err != nil {
@@ -100,18 +106,9 @@ func reorderInitArgs(args []string) []string {
 	return append(flags, positional...)
 }
 
-func cbmDefault() string {
-	if v, ok := os.LookupEnv("CC_CBM_BIN"); ok {
-		return v
-	}
-	if p := findCBM(); p != "" {
-		return p
-	}
-	return "codebase-memory-mcp"
-}
-
 // findCBM looks for the binary on PATH, then third_party/ next to the
-// running cc executable and relative to the current directory.
+// running cc executable, relative to the current directory, and in the
+// user cache install location.
 func findCBM() string {
 	if p, err := exec.LookPath("codebase-memory-mcp"); err == nil {
 		return p
@@ -124,6 +121,11 @@ func findCBM() string {
 	}
 	if p, err := filepath.Abs(rel); err == nil && isCBM(p) {
 		return p
+	}
+	if cache, err := cbmCacheDir(); err == nil {
+		if p := cbmBinaryPath(cache); isCBM(p) {
+			return p
+		}
 	}
 	return ""
 }

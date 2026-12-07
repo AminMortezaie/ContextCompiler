@@ -139,11 +139,11 @@ func TestFindCBMLookupOrder(t *testing.T) {
 	}
 
 	t.Setenv("CC_CBM_BIN", "/explicit/cbm")
-	if p := cbmDefault(); p != "/explicit/cbm" {
+	if p := resolveCBMBin(context.Background(), "", false); p != "/explicit/cbm" {
 		t.Fatalf("env should win: got %q", p)
 	}
 	t.Setenv("CC_CBM_BIN", "")
-	if p := cbmDefault(); p != "" {
+	if p := resolveCBMBin(context.Background(), "", false); p != "" {
 		t.Fatalf("empty env should force built-in, got %q", p)
 	}
 }
