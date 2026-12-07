@@ -211,6 +211,23 @@ go build -o cc ./cmd/cc
 `-dry-run` prints the planner prompt; `-dry-run -draft FILE` is fully offline.
 `-draft` alone skips only the planner call; the worker ladder still runs.
 
+### Install codebase-memory-mcp
+
+`cc init` uses [codebase-memory-mcp](https://github.com/DeusData/codebase-memory-mcp)
+for the import graph. Download the pinned v0.12.1 release for your OS/arch:
+
+```bash
+./scripts/install-cbm.sh
+```
+
+That puts the binary in `third_party/codebase-memory-mcp/` (gitignored). You can
+also put it on `PATH`, for example in `~/.local/bin`. Lookup order: `-cbm` or
+`CC_CBM_BIN`, then `PATH`, then `third_party/codebase-memory-mcp/codebase-memory-mcp`
+next to the running `cc` executable and relative to the current directory. If
+none is found, init falls back to the built-in parser and prints a warning.
+`-cbm ""` or `CC_CBM_BIN=` forces the built-in parser. Building the C server
+from source is not covered here; see the upstream repo.
+
 MCP client config:
 
 ```json

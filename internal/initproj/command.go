@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"github.com/aminmortezaie/contextcompiler/internal/fieldlog"
@@ -101,5 +103,31 @@ func cbmDefault() string {
 	if v, ok := os.LookupEnv("CC_CBM_BIN"); ok {
 		return v
 	}
+	if p := findCBM(); p != "" {
+		return p
+	}
 	return "codebase-memory-mcp"
+}
+
+// findCBM looks for the binary on PATH, then third_party/ next to the
+// running cc executable and relative to the current directory.
+func findCBM() string {
+	if p, err := exec.LookPath("codebase-memory-mcp"); err == nil {
+		return p
+	}
+	const rel = "third_party/codebase-memory-mcp/codebase-memory-mcp"
+	if exe, err := os.Executable(); err == nil {
+		if p := filepath.Join(filepath.Dir(exe), rel); isCBM(p) {
+			return p
+		}
+	}
+	if p, err := filepath.Abs(rel); err == nil && isCBM(p) {
+		return p
+	}
+	return ""
+}
+
+func isCBM(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 
 	"github.com/aminmortezaie/contextcompiler/internal/memory"
@@ -80,5 +81,48 @@ func TestRunFallsBackWhenCBMMissing(t *testing.T) {
 	}
 	if st.edges != len(builtin) {
 		t.Fatalf("fallback edges = %d, want %d", st.edges, len(builtin))
+	}
+}
+
+func TestFindCBMLookupOrder(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("PATH", t.TempDir())
+
+	if p := findCBM(); p != "" {
+		t.Fatalf("no binary: got %q", p)
+	}
+
+	sidecar := filepath.Join("third_party", "codebase-memory-mcp", "codebase-memory-mcp")
+	if err := os.MkdirAll(filepath.Dir(sidecar), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sidecar, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	want, err := filepath.Abs(sidecar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := findCBM(); p != want {
+		t.Fatalf("cwd sidecar: got %q, want %q", p, want)
+	}
+
+	bindir := t.TempDir()
+	onPath := filepath.Join(bindir, "codebase-memory-mcp")
+	if err := os.WriteFile(onPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bindir)
+	if p := findCBM(); p != onPath {
+		t.Fatalf("PATH should win: got %q, want %q", p, onPath)
+	}
+
+	t.Setenv("CC_CBM_BIN", "/explicit/cbm")
+	if p := cbmDefault(); p != "/explicit/cbm" {
+		t.Fatalf("env should win: got %q", p)
+	}
+	t.Setenv("CC_CBM_BIN", "")
+	if p := cbmDefault(); p != "" {
+		t.Fatalf("empty env should force built-in, got %q", p)
 	}
 }
