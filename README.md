@@ -45,7 +45,8 @@ product, and not an agent framework.
 | `cc init <repo>` | Scan files, build the import/reference/test graph with [codebase-memory-mcp](https://github.com/DeusData/codebase-memory-mcp) when it is installed (otherwise the built-in parser, with a warning), build modules/entities/edges, and cache module summaries. Prints `graph: <backend>`. | `-out`, `-log`, `-no-summarize`, `-force`, `-cbm` (binary; `-cbm ""` = built-in) | `.cc/context.json`, `.cc/cache.json`, `.cc/cbm/`, `.cc/.gitignore`; one `cc-init` log row |
 | `cc install-cbm [dir]` | Download the pinned codebase-memory-mcp (sha256-checked) into `<dir>/third_party/codebase-memory-mcp/` (default: the `cc` checkout if it has `third_party/`, else the user cache). | none | Installed binary path |
 | `cc compile` | Compile `.cc/context.json` for a task under a token budget. | `-repo`, `-context`, `-task`, `-task-file`, `-budget`, `-out` | Result JSON: `compiled_context`, `selected_ids`, `excluded_ids`, `audit`, `budget_usage`, `sufficiency`, `selected_edges` |
-| `cc mcp` | Serve init/compile/plan/log/report over stdio MCP. | none | Newline-delimited JSON-RPC 2.0 |
+| `cc spec` | Compile a deterministic Layer-1 spec packet ($0, <1s, auto-inits `.cc/` if missing) with symbol anchors, `AGENTS.md`/`CLAUDE.md` rules, `?v=` asset chains, surgical code slices, and runnable verify commands. | `-repo`, `-context`, `-task`, `-task-file`, `-budget`, `-format` (`openspec\|speckit\|kiro\|json`), `-out`, `-out-dir` | Spec Markdown, multi-file spec dir, or `SpecPacket` JSON |
+| `cc mcp` | Serve init/compile/spec/plan/log/report over stdio MCP. | none | Newline-delimited JSON-RPC 2.0 |
 | `cc do <task>` | Init-if-stale → compile → plan → run → cost report. | `-repo`, `-budget`, `-draft`, `-dry-run`, `-log`, `-pricing`, `-planner-model`, `-worker-model`, `-agent-overhead-tokens`, `-baseline-model`, `-base-branch`, `-opencode-bin`, `-dir`, `-task-file` | Runs the loop; prints actual cost, Sonnet baseline, and savings |
 
 `cc run`'s actual ladder is
@@ -97,6 +98,17 @@ server ships with the `day0` fixture handle. See
 [`docs/phase-b-graph-compile.md`](docs/phase-b-graph-compile.md) for graph
 compile details.
 
+### `cc spec` quickstart
+
+```bash
+# Single-command deterministic spec ($0, auto-inits .cc/ if missing)
+cc spec -repo . -task "Fix company role detail load flash" -format openspec
+
+# Write multi-file OpenSpec / Spec Kit / Kiro artifacts
+cc spec -repo . -task "Add job tag filters to MCP search" -format openspec -out-dir openspec/changes/mcp-tags
+cc spec -repo . -task "Add job tag filters to MCP search" -format json -budget 4000
+```
+
 ### MCP tools
 
 `cc mcp` exposes five tools, each wrapping the matching CLI command:
@@ -104,7 +116,7 @@ compile details.
 | Tool | Purpose |
 |---|---|
 | `cc_init` | Scan a repo into `.cc/context.json`. |
-| `cc_compile` | Compile that context for a task under a budget. |
+| `cc_compile`, `cc_spec` | Compile that context for a task under a budget. |
 | `cc_plan` | Ask the planner for a split and apply the cost rule. |
 | `cc_log` | Append one validated field-log row. |
 | `cc_report` | Aggregate a field log into cost/savings stats. |

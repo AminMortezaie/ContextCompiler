@@ -1,0 +1,1016 @@
+// Package speccmd implements the Layer-1 deterministic Spec Compiler (cc spec).
+package speccmd
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+
+	"github.com/aminmortezaie/contextcompiler/internal/compiler"
+	"github.com/aminmortezaie/contextcompiler/internal/initproj"
+	"github.com/aminmortezaie/contextcompiler/internal/memory"
+	"github.com/aminmortezaie/contextcompiler/internal/state"
+	"github.com/aminmortezaie/contextcompiler/internal/tokens"
+)
+
+// DefaultBudget is the default token budget for cc spec.
+const DefaultBudget = 4000
+
+// Options configures a deterministic spec compilation pass.
+type Options struct {
+	Repo        string // repo root (default ".")
+	ContextPath string // explicit .cc/context.json path (optional)
+	Task        string // required task description
+	Budget      int    // token budget (default DefaultBudget)
+	Format      string // openspec | speckit | kiro | json (default openspec)
+}
+
+// SymbolAnchor identifies one relevant code symbol in a file.
+type SymbolAnchor struct {
+	Name      string `json:"name"`
+	Kind      string `json:"kind,omitempty"`
+	StartLine int    `json:"start_line"`
+	EndLine   int    `json:"end_line"`
+}
+
+// FileAnchor is a ranked file in scope with its matched symbol anchors.
+type FileAnchor struct {
+	Path    string         `json:"path"`
+	Reason  string         `json:"reason,omitempty"`
+	Symbols []SymbolAnchor `json:"symbols,omitempty"`
+}
+
+// RuleExcerpt is a budget-capped excerpt of a repo rules/constitution file.
+type RuleExcerpt struct {
+	Source  string `json:"source"`
+	Excerpt string `json:"excerpt"`
+}
+
+// AssetLink records a coupled web asset relationship (including ?v= cache-bust refs).
+type AssetLink struct {
+	From      string `json:"from"`
+	To        string `json:"to"`
+	CacheBust string `json:"cache_bust,omitempty"`
+}
+
+// VerifyCommand is an auto-discovered runnable verification check.
+type VerifyCommand struct {
+	Command string `json:"command"`
+	Reason  string `json:"reason"`
+}
+
+// SpecPacket is the machine-readable Layer-1 deterministic spec output.
+type SpecPacket struct {
+	Task            string               `json:"task"`
+	Kind            string               `json:"kind"` // feature | bugfix
+	RepoRoot        string               `json:"repo_root"`
+	FilesToEdit     []FileAnchor         `json:"files_to_edit"`
+	Tests           []string             `json:"tests,omitempty"`
+	Guardrails      []string             `json:"guardrails"`
+	RepoRules       []RuleExcerpt        `json:"repo_rules,omitempty"`
+	CoupledAssets   []AssetLink          `json:"coupled_assets,omitempty"`
+	Callers         []string             `json:"callers,omitempty"`
+	Callees         []string             `json:"callees,omitempty"`
+	SurgicalContext string               `json:"surgical_context"`
+	Tasks           []string             `json:"tasks"`
+	Verification    []VerifyCommand      `json:"verification"`
+	Budget          compiler.BudgetUsage `json:"budget_usage"`
+	SelectedIDs     []string             `json:"selected_ids,omitempty"`
+}
+
+// Build loads (or auto-initializes) .cc/context.json, runs compiler.Compile,
+// and assembles a token-budgeted deterministic SpecPacket ($0, no LLM calls).
+func Build(ctx context.Context, opts Options) (SpecPacket, error) {
+	if strings.TrimSpace(opts.Task) == "" {
+		return SpecPacket{}, errors.New("task is required")
+	}
+	repo := opts.Repo
+	if repo == "" {
+		repo = "."
+	}
+	budget := opts.Budget
+	if budget <= 0 {
+		budget = DefaultBudget
+	}
+
+	ctxPath := opts.ContextPath
+	explicitCtx := ctxPath != ""
+	if !explicitCtx {
+		ctxPath = filepath.Join(repo, ".cc", "context.json")
+	}
+
+	if _, err := os.Stat(ctxPath); errors.Is(err, os.ErrNotExist) && !explicitCtx {
+		if err := initproj.Run(ctx, repo, initproj.Options{
+			Out:         filepath.Dir(ctxPath),
+			NoSummarize: true,
+		}); err != nil {
+			return SpecPacket{}, fmt.Errorf("auto-init %s: %w", repo, err)
+		}
+	}
+
+	cf, err := initproj.ReadContext(ctxPath)
+	if err != nil {
+		return SpecPacket{}, err
+	}
+	repoRoot := cf.Root
+	if repoRoot == "" {
+		if abs, aerr := filepath.Abs(repo); aerr == nil {
+			repoRoot = abs
+		} else {
+			repoRoot = repo
+		}
+	}
+
+	var symbols []state.Symbol
+	var symEdges []state.SymbolEdge
+	if sf, serr := initproj.ReadSymbols(filepath.Join(filepath.Dir(ctxPath), "symbols.json")); serr == nil {
+		symbols = sf.Symbols
+		symEdges = sf.Edges
+	}
+
+	// Cap repo constitution / standing rules at <=15% of total budget.
+	rulesBudget := budget * 15 / 100
+	if rulesBudget > 600 {
+		rulesBudget = 600
+	}
+	rules := loadRepoRules(repoRoot, rulesBudget)
+	rulesTokens := 0
+	for _, r := range rules {
+		rulesTokens += tokens.Estimate(r.Source) + tokens.Estimate(r.Excerpt)
+	}
+
+	// Reserve framing budget for metadata, anchors, asset chain, and verify contract.
+	framingReserve := budget * 20 / 100
+	if framingReserve < 180 {
+		framingReserve = 180
+	}
+	if framingReserve > 700 {
+		framingReserve = 700
+	}
+	compileBudget := budget - rulesTokens - framingReserve
+	if compileBudget < budget/2 {
+		compileBudget = budget / 2
+	}
+	if compileBudget < 80 {
+		compileBudget = max(budget/2, 40)
+	}
+
+	contract := compiler.BuildContextContract(opts.Task)
+	compRes := compiler.Compile(cf.Entities, contract, compiler.Options{
+		TokenBudget: compileBudget,
+		Graph:       memory.NewStaticGraph(cf.Entities, cf.Edges),
+		Handle:      memory.InlineHandle,
+		RepoRoot:    repoRoot,
+		Symbols:     symbols,
+		SymbolEdges: symEdges,
+		Context:     ctx,
+	})
+
+	auditReason := make(map[string]string, len(compRes.Audit))
+	auditScore := make(map[string]float64, len(compRes.Audit))
+	for _, a := range compRes.Audit {
+		if a.Action == "include" {
+			if a.Reason != "" {
+				auditReason[a.ID] = a.Reason
+			}
+			if a.Score > auditScore[a.ID] {
+				auditScore[a.ID] = a.Score
+			}
+		}
+	}
+
+	symByFile := make(map[string][]state.Symbol)
+	for _, s := range symbols {
+		if s.File != "" && s.StartLine > 0 && s.EndLine >= s.StartLine {
+			symByFile[s.File] = append(symByFile[s.File], s)
+		}
+	}
+
+	type rankedFile struct {
+		rel   string
+		id    string
+		score float64
+		order int
+	}
+	var srcRanked, testRanked []rankedFile
+	for idx, id := range compRes.SelectedIDs {
+		if !strings.HasPrefix(id, "file:") {
+			continue
+		}
+		rel := strings.TrimPrefix(id, "file:")
+		rf := rankedFile{rel: rel, id: id, score: auditScore[id], order: idx}
+		if isTestFile(rel) {
+			testRanked = append(testRanked, rf)
+		} else {
+			srcRanked = append(srcRanked, rf)
+		}
+	}
+	sortRanked := func(s []rankedFile) {
+		sort.SliceStable(s, func(i, j int) bool {
+			if s[i].score != s[j].score {
+				return s[i].score > s[j].score
+			}
+			return s[i].order < s[j].order
+		})
+	}
+	sortRanked(srcRanked)
+	sortRanked(testRanked)
+
+	const maxScopeFiles = 12
+	if len(srcRanked) > maxScopeFiles {
+		srcRanked = srcRanked[:maxScopeFiles]
+	}
+	if len(testRanked) > 6 {
+		testRanked = testRanked[:6]
+	}
+
+	filesToEdit := make([]FileAnchor, 0, len(srcRanked))
+	scopedFiles := make([]string, 0, len(srcRanked)+len(testRanked))
+	for _, rf := range srcRanked {
+		scopedFiles = append(scopedFiles, rf.rel)
+		filesToEdit = append(filesToEdit, FileAnchor{
+			Path:    rf.rel,
+			Reason:  auditReason[rf.id],
+			Symbols: pickSymbolAnchors(symByFile[rf.rel], contract.Keywords, 4),
+		})
+	}
+	selectedTests := make([]string, 0, len(testRanked))
+	for _, rf := range testRanked {
+		selectedTests = append(selectedTests, rf.rel)
+		scopedFiles = append(scopedFiles, rf.rel)
+	}
+	if len(filesToEdit) == 0 && len(selectedTests) > 0 {
+		for _, rel := range selectedTests {
+			filesToEdit = append(filesToEdit, FileAnchor{
+				Path:    rel,
+				Reason:  auditReason["file:"+rel],
+				Symbols: pickSymbolAnchors(symByFile[rel], contract.Keywords, 4),
+			})
+		}
+	}
+
+	coupled := traceCoupledAssets(repoRoot, scopedFiles, cf)
+	callers, callees := collectSymbolNeighbors(filesToEdit, symEdges)
+	allTests := discoverTests(scopedFiles, selectedTests, cf, symEdges)
+	verify := buildVerificationContract(repoRoot, scopedFiles, allTests)
+	kind := inferTaskKind(opts.Task)
+	guardrails := buildGuardrails(coupled)
+	tasks := buildDeterministicTasks(filesToEdit, coupled, verify)
+
+	pkt := SpecPacket{
+		Task:            strings.TrimSpace(opts.Task),
+		Kind:            kind,
+		RepoRoot:        repoRoot,
+		FilesToEdit:     filesToEdit,
+		Tests:           allTests,
+		Guardrails:      guardrails,
+		RepoRules:       rules,
+		CoupledAssets:   coupled,
+		Callers:         callers,
+		Callees:         callees,
+		SurgicalContext: strings.TrimSpace(compRes.Context),
+		Tasks:           tasks,
+		Verification:    verify,
+		SelectedIDs:     compRes.SelectedIDs,
+	}
+
+	enforceBudget(&pkt, budget)
+	pkt.Budget = compiler.BudgetUsage{
+		TokenBudget: budget,
+		TokensUsed:  tokens.Estimate(renderOpenSpec(pkt)),
+	}
+	return pkt, nil
+}
+
+func inferTaskKind(task string) string {
+	lower := strings.ToLower(task)
+	for _, kw := range []string{"fix", "bug", "broken", "flash", "jump", "crash", "error", "regression", "stop ", "prevent", "wrong", "fail"} {
+		if strings.Contains(lower, kw) {
+			return "bugfix"
+		}
+	}
+	return "feature"
+}
+
+func isTestFile(rel string) bool {
+	lower := strings.ToLower(filepath.ToSlash(rel))
+	base := filepath.Base(lower)
+	if strings.HasPrefix(base, "test_") ||
+		strings.HasSuffix(base, "_test.go") ||
+		strings.HasSuffix(base, "_test.py") ||
+		strings.HasSuffix(base, ".test.js") ||
+		strings.HasSuffix(base, ".test.ts") ||
+		strings.HasSuffix(base, ".spec.js") ||
+		strings.HasSuffix(base, ".spec.ts") {
+		return true
+	}
+	return strings.HasPrefix(lower, "tests/") || strings.Contains(lower, "/tests/") || strings.Contains(lower, "/__tests__/")
+}
+
+func pickSymbolAnchors(fileSyms []state.Symbol, keywords []string, limit int) []SymbolAnchor {
+	if len(fileSyms) == 0 || limit <= 0 {
+		return nil
+	}
+	kws := make([]string, 0, len(keywords))
+	for _, k := range keywords {
+		k = strings.ToLower(strings.TrimSpace(k))
+		if len(k) >= 2 {
+			kws = append(kws, k)
+		}
+	}
+	type scored struct {
+		sym   state.Symbol
+		score int
+	}
+	ranked := make([]scored, 0, len(fileSyms))
+	for _, s := range fileSyms {
+		name := strings.ToLower(s.Name)
+		sc := 0
+		for _, kw := range kws {
+			if name == kw {
+				sc += 4
+			} else if strings.Contains(name, kw) {
+				sc += 2
+			}
+		}
+		ranked = append(ranked, scored{sym: s, score: sc})
+	}
+	sort.SliceStable(ranked, func(i, j int) bool {
+		if ranked[i].score != ranked[j].score {
+			return ranked[i].score > ranked[j].score
+		}
+		return ranked[i].sym.StartLine < ranked[j].sym.StartLine
+	})
+
+	out := make([]SymbolAnchor, 0, limit)
+	for _, r := range ranked {
+		if len(out) >= limit {
+			break
+		}
+		if r.score == 0 && len(out) >= 2 {
+			break
+		}
+		out = append(out, SymbolAnchor{
+			Name:      r.sym.Name,
+			Kind:      r.sym.Kind,
+			StartLine: r.sym.StartLine,
+			EndLine:   r.sym.EndLine,
+		})
+	}
+	return out
+}
+
+func loadRepoRules(repoRoot string, maxTokens int) []RuleExcerpt {
+	if repoRoot == "" || maxTokens <= 0 {
+		return nil
+	}
+	candidates := []string{"AGENTS.md", "CLAUDE.md", ".cursorrules", filepath.Join(".cc", "rules.md")}
+	remaining := maxTokens
+	var out []RuleExcerpt
+	for _, rel := range candidates {
+		if remaining < 30 {
+			break
+		}
+		data, err := os.ReadFile(filepath.Join(repoRoot, rel))
+		if err != nil {
+			continue
+		}
+		text := compactWhitespace(string(data))
+		if text == "" {
+			continue
+		}
+		excerpt := truncateToTokens(text, remaining)
+		if excerpt == "" {
+			continue
+		}
+		out = append(out, RuleExcerpt{
+			Source:  filepath.ToSlash(rel),
+			Excerpt: excerpt,
+		})
+		remaining -= tokens.Estimate(excerpt)
+	}
+	return out
+}
+
+func compactWhitespace(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	lines := strings.Split(s, "\n")
+	var out []string
+	blank := false
+	for _, line := range lines {
+		trimmed := strings.TrimRight(line, " \t")
+		if trimmed == "" {
+			if !blank && len(out) > 0 {
+				out = append(out, "")
+				blank = true
+			}
+			continue
+		}
+		blank = false
+		out = append(out, trimmed)
+	}
+	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
+func truncateToTokens(s string, maxTokens int) string {
+	if maxTokens <= 0 {
+		return ""
+	}
+	if tokens.Estimate(s) <= maxTokens {
+		return s
+	}
+	lines := strings.Split(s, "\n")
+	var b strings.Builder
+	for _, line := range lines {
+		candidate := line
+		if b.Len() > 0 {
+			candidate = "\n" + line
+		}
+		if tokens.Estimate(b.String()+candidate+"\n...") > maxTokens {
+			break
+		}
+		b.WriteString(candidate)
+	}
+	if b.Len() == 0 {
+		maxChars := maxTokens * tokens.CharsPerToken
+		if maxChars > len(s) {
+			maxChars = len(s)
+		}
+		return strings.TrimSpace(s[:maxChars])
+	}
+	return strings.TrimSpace(b.String()) + "\n..."
+}
+
+func isWebAsset(rel string) bool {
+	switch strings.ToLower(filepath.Ext(rel)) {
+	case ".html", ".htm", ".css", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx":
+		return true
+	}
+	return false
+}
+
+var htmlAssetRefRe = regexp.MustCompile(`(?i)(?:src|href)\s*=\s*["']([^"'#]+)["']`)
+var jsVersionRefRe = regexp.MustCompile(`["'](\.\.?/[^"'#]+\?v=[^"'#]+|/static/[^"'#]+\?v=[^"'#]+)["']`)
+
+func isFixturePath(rel string) bool {
+	lower := strings.ToLower(filepath.ToSlash(rel))
+	return strings.Contains(lower, "/testdata/") || strings.HasPrefix(lower, "testdata/") || strings.Contains(lower, "/fixtures/")
+}
+
+func traceCoupledAssets(repoRoot string, selectedFiles []string, cf *initproj.ContextFile) []AssetLink {
+	seeds := make(map[string]bool)
+	for _, f := range selectedFiles {
+		if isWebAsset(f) && !isFixturePath(f) && !isTestFile(f) {
+			seeds[filepath.ToSlash(f)] = true
+		}
+	}
+	if len(seeds) == 0 {
+		return nil
+	}
+
+	type edgePair struct{ from, to string }
+	adj := make(map[string][]edgePair)
+	for _, e := range cf.Edges {
+		if !strings.HasPrefix(e.FromID, "file:") || !strings.HasPrefix(e.ToID, "file:") {
+			continue
+		}
+		from := filepath.ToSlash(strings.TrimPrefix(e.FromID, "file:"))
+		to := filepath.ToSlash(strings.TrimPrefix(e.ToID, "file:"))
+		if !isWebAsset(from) || !isWebAsset(to) || isFixturePath(from) || isFixturePath(to) {
+			continue
+		}
+		adj[from] = append(adj[from], edgePair{from, to})
+		adj[to] = append(adj[to], edgePair{from, to})
+	}
+
+	visited := make(map[string]int, len(seeds))
+	queue := make([]string, 0, len(seeds))
+	for f := range seeds {
+		visited[f] = 0
+		queue = append(queue, f)
+	}
+	discoveredEdges := make(map[edgePair]bool)
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		depth := visited[cur]
+		if depth >= 2 {
+			continue
+		}
+		for _, ep := range adj[cur] {
+			discoveredEdges[ep] = true
+			next := ep.to
+			if next == cur {
+				next = ep.from
+			}
+			if _, seen := visited[next]; !seen {
+				visited[next] = depth + 1
+				queue = append(queue, next)
+			}
+		}
+	}
+
+	htmlFiles := make(map[string]bool)
+	for f := range visited {
+		ext := strings.ToLower(filepath.Ext(f))
+		if ext == ".html" || ext == ".htm" {
+			htmlFiles[f] = true
+		}
+	}
+	if len(htmlFiles) == 0 {
+		for _, fi := range cf.Files {
+			p := filepath.ToSlash(fi.Path)
+			ext := strings.ToLower(filepath.Ext(p))
+			if (ext == ".html" || ext == ".htm") && !isFixturePath(p) {
+				htmlFiles[p] = true
+			}
+		}
+	}
+
+	cacheBustMap := make(map[edgePair]string)
+	fileSet := make(map[string]bool, len(cf.Files))
+	for _, fi := range cf.Files {
+		fileSet[filepath.ToSlash(fi.Path)] = true
+	}
+	for htmlRel := range htmlFiles {
+		data, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(htmlRel)))
+		if err != nil {
+			continue
+		}
+		htmlDir := filepath.Dir(htmlRel)
+		for _, m := range htmlAssetRefRe.FindAllStringSubmatch(string(data), -1) {
+			rawRef := strings.TrimSpace(m[1])
+			if rawRef == "" || strings.HasPrefix(rawRef, "http://") || strings.HasPrefix(rawRef, "https://") || strings.HasPrefix(rawRef, "//") {
+				continue
+			}
+			cleanPath, query, hasQ := strings.Cut(rawRef, "?")
+			resolved := resolveHTMLAsset(htmlDir, cleanPath, fileSet)
+			if resolved == "" {
+				continue
+			}
+			if _, ok := visited[resolved]; !ok && !seeds[htmlRel] {
+				continue
+			}
+			ep := edgePair{from: htmlRel, to: resolved}
+			discoveredEdges[ep] = true
+			if hasQ && strings.Contains(query, "v=") {
+				cacheBustMap[ep] = rawRef
+			}
+		}
+	}
+
+	// Also scan visited JS/TS files for dynamic/static ?v= module imports.
+	for rel := range visited {
+		ext := strings.ToLower(filepath.Ext(rel))
+		if ext != ".js" && ext != ".mjs" && ext != ".ts" && ext != ".tsx" {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+		if err != nil {
+			continue
+		}
+		dir := filepath.Dir(rel)
+		for _, m := range jsVersionRefRe.FindAllStringSubmatch(string(data), -1) {
+			rawRef := strings.TrimSpace(m[1])
+			cleanPath, _, _ := strings.Cut(rawRef, "?")
+			resolved := resolveHTMLAsset(dir, cleanPath, fileSet)
+			if resolved == "" {
+				continue
+			}
+			ep := edgePair{from: rel, to: resolved}
+			discoveredEdges[ep] = true
+			cacheBustMap[ep] = rawRef
+		}
+	}
+
+	links := make([]AssetLink, 0, len(discoveredEdges))
+	for ep := range discoveredEdges {
+		if !seeds[ep.from] && !seeds[ep.to] {
+			continue
+		}
+		links = append(links, AssetLink{
+			From:      ep.from,
+			To:        ep.to,
+			CacheBust: cacheBustMap[ep],
+		})
+	}
+	sort.Slice(links, func(i, j int) bool {
+		bi := seeds[links[i].From] && seeds[links[i].To]
+		bj := seeds[links[j].From] && seeds[links[j].To]
+		if bi != bj {
+			return bi
+		}
+		hi := links[i].CacheBust != ""
+		hj := links[j].CacheBust != ""
+		if hi != hj {
+			return hi
+		}
+		if links[i].From != links[j].From {
+			return links[i].From < links[j].From
+		}
+		return links[i].To < links[j].To
+	})
+	if len(links) > 16 {
+		links = links[:16]
+	}
+	return links
+}
+
+func resolveHTMLAsset(htmlDir, rawPath string, fileSet map[string]bool) string {
+	rawPath = strings.TrimSpace(rawPath)
+	if rawPath == "" {
+		return ""
+	}
+	trimmed := strings.TrimPrefix(rawPath, "/")
+	candidates := []string{
+		filepath.ToSlash(filepath.Clean(filepath.Join(htmlDir, rawPath))),
+		filepath.ToSlash(filepath.Clean(trimmed)),
+	}
+	if strings.HasPrefix(trimmed, "static/") {
+		candidates = append(candidates, filepath.ToSlash(filepath.Clean(filepath.Join(htmlDir, strings.TrimPrefix(trimmed, "static/")))))
+	}
+	for _, c := range candidates {
+		if fileSet[c] {
+			return c
+		}
+	}
+	base := filepath.Base(trimmed)
+	if base != "" && base != "." {
+		var match string
+		for f := range fileSet {
+			if filepath.Base(f) == base && (htmlDir == "." || strings.HasPrefix(f, htmlDir+"/")) {
+				if match != "" {
+					return ""
+				}
+				match = f
+			}
+		}
+		return match
+	}
+	return ""
+}
+
+func collectSymbolNeighbors(files []FileAnchor, symEdges []state.SymbolEdge) (callers, callees []string) {
+	if len(files) == 0 || len(symEdges) == 0 {
+		return nil, nil
+	}
+	targetFile := make(map[string]bool, len(files))
+	targetSym := make(map[string]bool)
+	for _, f := range files {
+		targetFile[f.Path] = true
+		for _, s := range f.Symbols {
+			targetSym[f.Path+"::"+s.Name] = true
+		}
+	}
+
+	seenCallers := make(map[string]bool)
+	seenCallees := make(map[string]bool)
+	for _, e := range symEdges {
+		if e.Rel != initproj.RelCalls || e.FromName == "" || e.ToName == "" {
+			continue
+		}
+		toKey := e.ToFile + "::" + e.ToName
+		fromKey := e.FromFile + "::" + e.FromName
+		if (targetSym[toKey] || (len(targetSym) == 0 && targetFile[e.ToFile])) && !targetSym[fromKey] {
+			label := fmt.Sprintf("%s:%s -> %s", e.FromFile, e.FromName, e.ToName)
+			if !seenCallers[label] {
+				seenCallers[label] = true
+				callers = append(callers, label)
+			}
+		}
+		if (targetSym[fromKey] || (len(targetSym) == 0 && targetFile[e.FromFile])) && !targetSym[toKey] {
+			label := fmt.Sprintf("%s -> %s:%s", e.FromName, e.ToFile, e.ToName)
+			if !seenCallees[label] {
+				seenCallees[label] = true
+				callees = append(callees, label)
+			}
+		}
+	}
+	sort.Strings(callers)
+	sort.Strings(callees)
+	if len(callers) > 8 {
+		callers = callers[:8]
+	}
+	if len(callees) > 8 {
+		callees = callees[:8]
+	}
+	return callers, callees
+}
+
+func discoverTests(selectedFiles, selectedTests []string, cf *initproj.ContextFile, symEdges []state.SymbolEdge) []string {
+	seen := make(map[string]bool)
+	add := func(p string) {
+		p = filepath.ToSlash(strings.TrimSpace(p))
+		if p != "" && !seen[p] {
+			seen[p] = true
+		}
+	}
+	for _, t := range selectedTests {
+		add(t)
+	}
+
+	selectedSet := make(map[string]bool, len(selectedFiles))
+	for _, f := range selectedFiles {
+		selectedSet[filepath.ToSlash(f)] = true
+	}
+
+	for _, e := range cf.Edges {
+		if e.Rel != initproj.RelTests {
+			continue
+		}
+		from := filepath.ToSlash(strings.TrimPrefix(e.FromID, "file:"))
+		to := filepath.ToSlash(strings.TrimPrefix(e.ToID, "file:"))
+		if selectedSet[to] && isTestFile(from) {
+			add(from)
+		} else if selectedSet[from] && isTestFile(to) {
+			add(to)
+		}
+	}
+	for _, e := range symEdges {
+		if e.Rel != initproj.RelTests {
+			continue
+		}
+		if selectedSet[e.ToFile] && isTestFile(e.FromFile) {
+			add(e.FromFile)
+		} else if selectedSet[e.FromFile] && isTestFile(e.ToFile) {
+			add(e.ToFile)
+		}
+	}
+
+	if len(seen) < 6 {
+		stems := make(map[string]bool)
+		goDirs := make(map[string]bool)
+		for _, f := range selectedFiles {
+			if isTestFile(f) {
+				continue
+			}
+			ext := filepath.Ext(f)
+			stem := strings.TrimSuffix(filepath.Base(f), ext)
+			if len(stem) >= 3 {
+				stems[strings.ToLower(stem)] = true
+			}
+			if ext == ".go" {
+				goDirs[filepath.Dir(f)] = true
+			}
+		}
+		for _, fi := range cf.Files {
+			p := filepath.ToSlash(fi.Path)
+			if !isTestFile(p) || seen[p] {
+				continue
+			}
+			if strings.HasSuffix(p, "_test.go") && goDirs[filepath.Dir(p)] {
+				add(p)
+				continue
+			}
+			base := strings.ToLower(filepath.Base(p))
+			for stem := range stems {
+				if base == "test_"+stem+".py" || base == stem+"_test.py" ||
+					base == stem+".test.js" || base == stem+".test.ts" ||
+					base == stem+".spec.js" || base == stem+".spec.ts" {
+					add(p)
+				}
+			}
+		}
+	}
+
+	out := make([]string, 0, len(seen))
+	emitted := make(map[string]bool, len(seen))
+	for _, t := range selectedTests {
+		p := filepath.ToSlash(strings.TrimSpace(t))
+		if seen[p] && !emitted[p] {
+			emitted[p] = true
+			out = append(out, p)
+		}
+	}
+	var rest []string
+	for p := range seen {
+		if !emitted[p] {
+			rest = append(rest, p)
+		}
+	}
+	sort.Strings(rest)
+	out = append(out, rest...)
+	if len(out) > 8 {
+		out = out[:8]
+	}
+	return out
+}
+
+func buildVerificationContract(repoRoot string, selectedFiles, matchedTests []string) []VerifyCommand {
+	var cmds []VerifyCommand
+	seen := make(map[string]bool)
+	add := func(cmd, reason string) {
+		if cmd == "" || seen[cmd] {
+			return
+		}
+		seen[cmd] = true
+		cmds = append(cmds, VerifyCommand{Command: cmd, Reason: reason})
+	}
+
+	var pyTests []string
+	var jsFiles []string
+	goPkgs := make(map[string]bool)
+	hasPy := false
+
+	for _, t := range matchedTests {
+		switch {
+		case strings.HasSuffix(t, ".py"):
+			pyTests = append(pyTests, t)
+		case strings.HasSuffix(t, ".go"):
+			goPkgs[goPkgPattern(t)] = true
+		}
+	}
+	for _, f := range selectedFiles {
+		switch strings.ToLower(filepath.Ext(f)) {
+		case ".py":
+			hasPy = true
+		case ".js", ".mjs", ".cjs":
+			jsFiles = append(jsFiles, f)
+		case ".go":
+			goPkgs[goPkgPattern(f)] = true
+		}
+	}
+
+	if len(pyTests) > 0 {
+		if len(pyTests) > 6 {
+			pyTests = pyTests[:6]
+		}
+		add("pytest -q "+strings.Join(pyTests, " "), "run matched Python tests")
+	} else if hasPy && (fileExists(repoRoot, "pyproject.toml") || fileExists(repoRoot, "pytest.ini") || dirExists(repoRoot, "tests")) {
+		add("pytest -q", "run Python test suite")
+	}
+
+	if len(jsFiles) > 0 {
+		sort.Strings(jsFiles)
+		if len(jsFiles) > 5 {
+			jsFiles = jsFiles[:5]
+		}
+		parts := make([]string, len(jsFiles))
+		for i, f := range jsFiles {
+			parts[i] = "node --check " + f
+		}
+		add(strings.Join(parts, " && "), "syntax-check modified JavaScript files")
+	}
+	if hasPackageTestScript(repoRoot) && (len(jsFiles) > 0 || hasExt(selectedFiles, ".ts", ".tsx", ".jsx")) {
+		add("npm test", "run package.json test script")
+	}
+
+	if len(goPkgs) > 0 {
+		pkgs := make([]string, 0, len(goPkgs))
+		for p := range goPkgs {
+			pkgs = append(pkgs, p)
+		}
+		sort.Strings(pkgs)
+		if len(pkgs) > 6 {
+			add("go test ./...", "run Go test suite")
+		} else {
+			add("go test "+strings.Join(pkgs, " "), "run matched Go package tests")
+		}
+	}
+
+	if len(cmds) == 0 {
+		if target := makefileTestTarget(repoRoot); target != "" {
+			add("make "+target, "run Makefile "+target+" target")
+		} else if fileExists(repoRoot, "go.mod") {
+			add("go test ./...", "run Go test suite")
+		} else if fileExists(repoRoot, "pyproject.toml") || fileExists(repoRoot, "pytest.ini") {
+			add("pytest -q", "run Python test suite")
+		} else if hasPackageTestScript(repoRoot) {
+			add("npm test", "run package.json test script")
+		}
+	}
+	return cmds
+}
+
+func goPkgPattern(rel string) string {
+	dir := filepath.ToSlash(filepath.Dir(rel))
+	if dir == "." || dir == "" {
+		return "."
+	}
+	return "./" + dir
+}
+
+func hasExt(files []string, exts ...string) bool {
+	for _, f := range files {
+		e := strings.ToLower(filepath.Ext(f))
+		for _, want := range exts {
+			if e == want {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func fileExists(root, rel string) bool {
+	st, err := os.Stat(filepath.Join(root, rel))
+	return err == nil && !st.IsDir()
+}
+
+func dirExists(root, rel string) bool {
+	st, err := os.Stat(filepath.Join(root, rel))
+	return err == nil && st.IsDir()
+}
+
+func hasPackageTestScript(root string) bool {
+	data, err := os.ReadFile(filepath.Join(root, "package.json"))
+	if err != nil {
+		return false
+	}
+	var pkg struct {
+		Scripts map[string]string `json:"scripts"`
+	}
+	if err := json.Unmarshal(data, &pkg); err != nil {
+		return false
+	}
+	t := strings.TrimSpace(pkg.Scripts["test"])
+	return t != "" && !strings.Contains(strings.ToLower(t), "no test specified")
+}
+
+func makefileTestTarget(root string) string {
+	data, err := os.ReadFile(filepath.Join(root, "Makefile"))
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "test:") {
+			return "test"
+		}
+		if strings.HasPrefix(line, "check:") {
+			return "check"
+		}
+	}
+	return ""
+}
+
+func buildGuardrails(coupled []AssetLink) []string {
+	rules := []string{
+		"Edit only the scoped files listed above unless a compiler or test failure requires touching a direct caller/callee.",
+		"Keep changes minimal and preserve existing public interfaces and unrelated behavior.",
+	}
+	for _, c := range coupled {
+		if c.CacheBust != "" {
+			rules = append(rules, "Bump ?v= cache-bust query parameters in coupled HTML entrypoints whenever you edit static JS/CSS assets.")
+			break
+		}
+	}
+	return rules
+}
+
+func buildDeterministicTasks(files []FileAnchor, coupled []AssetLink, verify []VerifyCommand) []string {
+	var tasks []string
+	if len(files) > 0 {
+		var targets []string
+		for i, f := range files {
+			if i >= 4 {
+				break
+			}
+			targets = append(targets, f.Path)
+		}
+		tasks = append(tasks, "Inspect and implement the required change in: "+strings.Join(targets, ", "))
+	} else {
+		tasks = append(tasks, "Implement the requested change in the relevant repository modules.")
+	}
+	var htmlWithBust []string
+	seenHTML := make(map[string]bool)
+	for _, c := range coupled {
+		if c.CacheBust != "" && !seenHTML[c.From] {
+			seenHTML[c.From] = true
+			htmlWithBust = append(htmlWithBust, c.From)
+		}
+	}
+	if len(htmlWithBust) > 0 {
+		tasks = append(tasks, "Verify coupled static assets and bump ?v= cache-bust version in: "+strings.Join(htmlWithBust, ", "))
+	}
+	if len(verify) > 0 {
+		cmds := make([]string, len(verify))
+		for i, v := range verify {
+			cmds[i] = v.Command
+		}
+		tasks = append(tasks, "Run verification checks and ensure all pass: "+strings.Join(cmds, " ; "))
+	}
+	return tasks
+}
+
+func enforceBudget(pkt *SpecPacket, budget int) {
+	if budget <= 0 {
+		return
+	}
+	rendered := renderOpenSpec(*pkt)
+	over := tokens.Estimate(rendered) - budget
+	if over <= 0 || pkt.SurgicalContext == "" {
+		return
+	}
+	curCtxTokens := tokens.Estimate(pkt.SurgicalContext)
+	target := curCtxTokens - over - 8
+	if target < 40 {
+		target = 40
+	}
+	pkt.SurgicalContext = truncateToTokens(pkt.SurgicalContext, target)
+}

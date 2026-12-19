@@ -12,6 +12,7 @@ import (
 	"github.com/aminmortezaie/contextcompiler/internal/initproj"
 	"github.com/aminmortezaie/contextcompiler/internal/mcp"
 	"github.com/aminmortezaie/contextcompiler/internal/orchestrate"
+	"github.com/aminmortezaie/contextcompiler/internal/speccmd"
 )
 
 func main() {
@@ -31,6 +32,8 @@ func run(args []string) int {
 		return initproj.InstallCommand(args[1:], os.Stdout, os.Stderr)
 	case "compile":
 		return compilecmd.Command(args[1:], os.Stdout, os.Stderr)
+	case "spec":
+		return speccmd.Command(args[1:], os.Stdout, os.Stderr)
 	case "log":
 		return fieldlog.Command(args[1:], os.Stdout, os.Stderr)
 	case "report":
@@ -60,12 +63,13 @@ usage:
   cc init [flags]     scan a repo into compact project context
   cc install-cbm [dir] download the pinned codebase-memory-mcp used by cc init
   cc compile [flags]   compile .cc/context.json for a task
+  cc spec [flags]      compile a deterministic spec packet (openspec|speckit|kiro|json)
   cc log [flags]       append one validated v2 field-log row
   cc report [flags]    aggregate a field log (v1 and v2 rows)
   cc plan [flags]      ask a strong planner for a split; apply the cost rule
   cc run [flags]       execute a plan on the worker ladder
   cc do [flags] <task> init-if-stale, compile, plan, run, report cost/savings
-  cc mcp               serve init, compile, plan, log, report over stdio MCP
+  cc mcp               serve init, compile, spec, plan, log, report over stdio MCP
 
 Run "cc <command> -h" for flags.
 `)
