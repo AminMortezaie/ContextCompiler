@@ -13,6 +13,7 @@ import (
 	"github.com/aminmortezaie/contextcompiler/internal/fieldreport"
 	"github.com/aminmortezaie/contextcompiler/internal/initproj"
 	"github.com/aminmortezaie/contextcompiler/internal/orchestrate"
+	"github.com/aminmortezaie/contextcompiler/internal/speccmd"
 )
 
 // ToolDef describes one MCP tool and its JSON input schema.
@@ -46,6 +47,20 @@ var Tools = []ToolDef{
 			"budget":    prop("integer", "token budget (default 2000)"),
 			"out":       prop("string", "write JSON to this file instead of returning it"),
 			"audit":     prop("boolean", "return the full CLI JSON including audit and excluded ids"),
+		}, "task"),
+	},
+	{
+		Name:        "cc_spec",
+		Description: "Compile a deterministic Layer-1 spec packet ($0, no LLM) in openspec, speckit, kiro, or json format.",
+		InputSchema: schema(map[string]any{
+			"repo":      prop("string", "repo root (auto-inits .cc/ if missing)"),
+			"context":   prop("string", "explicit context.json path (overrides repo)"),
+			"task":      prop("string", "task description to compile a spec for"),
+			"task_file": prop("string", "read task description from a file"),
+			"budget":    prop("integer", "token budget (default 4000)"),
+			"format":    prop("string", "output format: openspec|speckit|kiro|json (default openspec)"),
+			"out":       prop("string", "write rendered spec to this file instead of returning it"),
+			"out_dir":   prop("string", "write multi-file spec artifacts into this directory"),
 		}, "task"),
 	},
 	{
@@ -164,6 +179,17 @@ func callTool(name string, args map[string]any, stdout, stderr *bytes.Buffer) in
 		stdout.Write(compact)
 		stdout.WriteByte('\n')
 		return 0
+	case "cc_spec":
+		var argv []string
+		argv = strFlag(argv, args, "repo", "--repo")
+		argv = strFlag(argv, args, "context", "--context")
+		argv = strFlag(argv, args, "task", "--task")
+		argv = strFlag(argv, args, "task_file", "--task-file")
+		argv = intFlag(argv, args, "budget", "--budget")
+		argv = strFlag(argv, args, "format", "--format")
+		argv = strFlag(argv, args, "out", "--out")
+		argv = strFlag(argv, args, "out_dir", "--out-dir")
+		return speccmd.Command(argv, stdout, stderr)
 	case "cc_plan":
 		var argv []string
 		argv = strFlag(argv, args, "task", "--task")

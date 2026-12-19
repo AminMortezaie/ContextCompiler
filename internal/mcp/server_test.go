@@ -112,7 +112,7 @@ func TestInitializeToolsList(t *testing.T) {
 	for _, tool := range tools {
 		got[tool.(map[string]any)["name"].(string)] = true
 	}
-	for _, name := range []string{"cc_init", "cc_compile", "cc_plan", "cc_log", "cc_report"} {
+	for _, name := range []string{"cc_init", "cc_compile", "cc_spec", "cc_plan", "cc_log", "cc_report"} {
 		if !got[name] {
 			t.Fatalf("tools/list missing %s: %v", name, got)
 		}
@@ -373,5 +373,42 @@ func TestCompileCompactAndAudit(t *testing.T) {
 	}
 	if len(fullText) <= len(compactText) {
 		t.Fatalf("audit output (%d B) not larger than compact (%d B)", len(fullText), len(compactText))
+	}
+}
+
+func TestCallSpec(t *testing.T) {
+	ctxPath := setupContext(t)
+	req := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      10,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "cc_spec",
+			"arguments": map[string]any{
+				"context": ctxPath,
+				"task":    "add pkg a helper",
+				"budget":  2000,
+				"format":  "openspec",
+			},
+		},
+	}
+	line, _ := json.Marshal(req)
+	text := resultText(t, NewServer().HandleLine(line))
+	if !strings.Contains(text, "# Proposal / Goal") {
+		t.Fatalf("cc_spec openspec output missing Proposal heading: %s", text)
+	}
+	if !strings.Contains(text, "## Verification") {
+		t.Fatalf("cc_spec openspec output missing Verification heading: %s", text)
+	}
+
+	req["params"].(map[string]any)["arguments"].(map[string]any)["format"] = "json"
+	line, _ = json.Marshal(req)
+	jsonText := resultText(t, NewServer().HandleLine(line))
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(jsonText), &parsed); err != nil {
+		t.Fatalf("cc_spec json output invalid: %v\n%s", err, jsonText)
+	}
+	if _, ok := parsed["files_to_edit"]; !ok {
+		t.Fatalf("cc_spec json output missing files_to_edit: %s", jsonText)
 	}
 }
