@@ -83,7 +83,7 @@ func parsePythonLine(line string) []string {
 // specifiers. It is regex-based so it also handles .jsx/.ts/.tsx files.
 type JavaScriptParser struct{}
 
-var jsSpecRe = regexp.MustCompile(`(?m)(?:import\s+(?:[^'"();]*?\s+from\s+)?|require\s*\(\s*|import\s*\(\s*)["']([^"']+)["']`)
+var jsSpecRe = regexp.MustCompile(`(?m)(?:(?:import|export)\s+(?:[^'"();]*?\s+from\s+)?|require\s*\(\s*|import\s*\(\s*)["']([^"']+)["']`)
 
 func (JavaScriptParser) ParseImports(_ string, src []byte) ([]string, error) {
 	matches := jsSpecRe.FindAllStringSubmatch(string(src), -1)
@@ -134,8 +134,23 @@ func ParserFor(lang string) (Parser, bool) {
 
 // ParseAll parses imports for every supported file in scan.
 func ParseAll(root string, scan *ScanResult) (map[string][]string, error) {
+	return parseImports(root, scan, nil)
+}
+
+// ParseAssetImports parses HTML/JS/TS asset and ES-module references so they
+// can augment external graph backends (like cbm) that miss static ?v= chains.
+func ParseAssetImports(root string, scan *ScanResult) (map[string][]string, error) {
+	return parseImports(root, scan, func(lang string) bool {
+		return lang == "html" || lang == "javascript" || lang == "typescript"
+	})
+}
+
+func parseImports(root string, scan *ScanResult, allow func(string) bool) (map[string][]string, error) {
 	out := make(map[string][]string)
 	for _, f := range scan.Files {
+		if allow != nil && !allow(f.Lang) {
+			continue
+		}
 		p, ok := ParserFor(f.Lang)
 		if !ok {
 			continue
@@ -271,8 +286,14 @@ func (r *resolver) resolvePython(importer, raw string) (string, bool) {
 var jsResolveExts = []string{".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"}
 
 func (r *resolver) resolveJS(importer, raw string) (string, bool) {
-	raw = stripQuery(raw)
-	if raw == "" || (!strings.HasPrefix(raw, "./") && !strings.HasPrefix(raw, "../")) {
+	raw = strings.TrimSpace(stripQuery(raw))
+	if raw == "" {
+		return "", false
+	}
+	if strings.HasPrefix(raw, "/") && !strings.HasPrefix(raw, "//") {
+		return r.resolveRootRelative(importer, strings.TrimPrefix(raw, "/"), true)
+	}
+	if !strings.HasPrefix(raw, "./") && !strings.HasPrefix(raw, "../") {
 		return "", false
 	}
 	base := path.Clean(path.Join(path.Dir(importer), raw))
@@ -289,7 +310,7 @@ var htmlAssetExts = map[string]bool{
 
 func (r *resolver) resolveHTML(importer, raw string) (string, bool) {
 	raw = strings.TrimSpace(stripQuery(raw))
-	if raw == "" || strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "#") {
+	if raw == "" || strings.HasPrefix(raw, "#") {
 		return "", false
 	}
 	low := strings.ToLower(raw)
@@ -297,6 +318,16 @@ func (r *resolver) resolveHTML(importer, raw string) (string, bool) {
 		if strings.HasPrefix(low, prefix) {
 			return "", false
 		}
+	}
+	if strings.HasPrefix(raw, "/") {
+		target, ok := r.resolveRootRelative(importer, strings.TrimPrefix(raw, "/"), false)
+		if !ok {
+			return "", false
+		}
+		if !htmlAssetExts[strings.ToLower(path.Ext(strings.TrimPrefix(target, "file:")))] {
+			return "", false
+		}
+		return target, true
 	}
 	base := path.Clean(path.Join(path.Dir(importer), raw))
 	if base == "." || strings.HasPrefix(base, "../") {
@@ -309,6 +340,48 @@ func (r *resolver) resolveHTML(importer, raw string) (string, bool) {
 		return "", false
 	}
 	return "file:" + base, true
+}
+
+// resolveRootRelative maps a leading-slash asset or module path (e.g.
+// "/static/js/app.js") to an existing repo file by checking the repo root,
+// ancestor directories of importer, and finally a unique suffix match.
+// ponytail: linear scan on suffix fallback; index by suffix if repos exceed ~10k files.
+func (r *resolver) resolveRootRelative(importer, trimmed string, allowJSExt bool) (string, bool) {
+	trimmed = path.Clean(strings.TrimLeft(trimmed, "/"))
+	if trimmed == "" || trimmed == "." || strings.HasPrefix(trimmed, "../") {
+		return "", false
+	}
+	try := func(candidate string) (string, bool) {
+		if allowJSExt {
+			return r.fileOrIndex("file:"+candidate, candidate)
+		}
+		if r.files[candidate] {
+			return "file:" + candidate, true
+		}
+		return "", false
+	}
+	if target, ok := try(trimmed); ok {
+		return target, true
+	}
+	for dir := path.Dir(importer); dir != "" && dir != "."; dir = path.Dir(dir) {
+		if target, ok := try(path.Join(dir, trimmed)); ok {
+			return target, true
+		}
+	}
+	suffix := "/" + trimmed
+	match := ""
+	for f := range r.files {
+		if strings.HasSuffix(f, suffix) {
+			if match != "" {
+				return "", false // ambiguous
+			}
+			match = f
+		}
+	}
+	if match != "" {
+		return "file:" + match, true
+	}
+	return "", false
 }
 
 // fileOrIndex resolves a JS specifier, trying the exact path, common source

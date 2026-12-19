@@ -99,6 +99,9 @@ func run(ctx context.Context, root string, opts Options) (runStats, error) {
 	entities, edges := BuildGraph(root, scan, imports)
 	if useCBM {
 		edges = cbm
+		if assetImports, aerr := ParseAssetImports(root, scan); aerr == nil && len(assetImports) > 0 {
+			edges = mergeEdges(edges, buildImportEdges(root, scan, assetImports))
+		}
 	}
 	st.edges = len(edges)
 
