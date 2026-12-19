@@ -12,8 +12,13 @@ import (
 	"github.com/aminmortezaie/contextcompiler/internal/state"
 )
 
-// RelImports is the local import relation. memory treats unknown rels as related.
-const RelImports = "imports"
+// Graph relation names emitted by initproj. memory treats unknown rels as related.
+const (
+	RelImports  = "imports"
+	RelCalls    = "calls"
+	RelTests    = "tests"
+	RelCoChange = "co_change"
+)
 
 // BuildGraph turns scanned files and parsed imports into entities and edges.
 func BuildGraph(root string, scan *ScanResult, imports map[string][]string) ([]state.Entity, []memory.Edge) {

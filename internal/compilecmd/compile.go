@@ -27,6 +27,10 @@ func CompileFromFile(path, task string, budget int) (compiler.Result, error) {
 		TokenBudget: budget,
 		Graph:       memory.NewStaticGraph(cf.Entities, cf.Edges),
 		Handle:      memory.InlineHandle,
+		RepoRoot:    cf.Root,
+	}
+	if sf, serr := initproj.ReadSymbols(filepath.Join(filepath.Dir(path), "symbols.json")); serr == nil {
+		opts.Symbols = sf.Symbols
 	}
 	return compiler.Compile(cf.Entities, contract, opts), nil
 }

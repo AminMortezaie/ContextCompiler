@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/aminmortezaie/contextcompiler/internal/fieldlog"
-	"github.com/aminmortezaie/contextcompiler/internal/memory"
 	"github.com/aminmortezaie/contextcompiler/internal/pricing"
 	"github.com/aminmortezaie/contextcompiler/internal/state"
 )
@@ -81,7 +80,7 @@ func run(ctx context.Context, root string, opts Options) (runStats, error) {
 		st.tokens += f.Tokens
 	}
 
-	var cbm []memory.Edge
+	var cbm cbmResult
 	useCBM := false
 	if st.files > 0 {
 		cbm, useCBM = cbmGraph(ctx, root, outAbs, scan, opts)
@@ -98,7 +97,7 @@ func run(ctx context.Context, root string, opts Options) (runStats, error) {
 	}
 	entities, edges := BuildGraph(root, scan, imports)
 	if useCBM {
-		edges = cbm
+		edges = cbm.Edges
 		if assetImports, aerr := ParseAssetImports(root, scan); aerr == nil && len(assetImports) > 0 {
 			edges = mergeEdges(edges, buildImportEdges(root, scan, assetImports))
 		}
@@ -136,6 +135,13 @@ func run(ctx context.Context, root string, opts Options) (runStats, error) {
 	if err := WriteContext(opts.Out, scan, entities, edges, st.graphBackend); err != nil {
 		return fail(err)
 	}
+	if useCBM && (len(cbm.Symbols) > 0 || len(cbm.SymbolEdges) > 0) {
+		if err := WriteSymbols(opts.Out, cbm.Symbols, cbm.SymbolEdges); err != nil {
+			return fail(err)
+		}
+	} else {
+		_ = os.Remove(filepath.Join(opts.Out, "symbols.json"))
+	}
 	if st.files > 0 {
 		logRow("pass")
 	}
@@ -145,26 +151,26 @@ func run(ctx context.Context, root string, opts Options) (runStats, error) {
 // cbmGraph resolves the codebase-memory-mcp binary and returns its edges;
 // false means use the built-in parser (a warning was printed if that was not
 // requested). The index lives in <out>/cbm unless CBM_CACHE_DIR says otherwise.
-func cbmGraph(ctx context.Context, root, outAbs string, scan *ScanResult, opts Options) ([]memory.Edge, bool) {
+func cbmGraph(ctx context.Context, root, outAbs string, scan *ScanResult, opts Options) (cbmResult, bool) {
 	bin := resolveCBMBin(ctx, opts)
 	if bin == "" {
-		return nil, false
+		return cbmResult{}, false
 	}
 	cacheDir := filepath.Join(outAbs, "cbm")
-	var edges []memory.Edge
+	var res cbmResult
 	err := ensureOutDir(outAbs)
 	if err == nil {
-		edges, err = cbmEdges(ctx, bin, root, cacheDir, scan)
+		res, err = cbmFetch(ctx, bin, root, cacheDir, scan)
 	}
-	if err == nil && len(edges) == 0 {
+	if err == nil && len(res.Edges) == 0 {
 		err = errors.New("no edges returned")
 	}
 	if err != nil {
 		os.Remove(cacheDir) // only removes it if empty
 		fmt.Fprintf(os.Stderr, "cc init: codebase-memory-mcp unavailable (%v); using built-in import graph\n", err)
-		return nil, false
+		return cbmResult{}, false
 	}
-	return edges, true
+	return res, true
 }
 
 func applyModuleSummaries(entities []state.Entity, summaries map[string]string) {
