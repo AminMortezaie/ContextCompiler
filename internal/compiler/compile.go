@@ -42,7 +42,8 @@ func Compile(entities []state.Entity, contract TaskContract, opts Options) Resul
 		ranked = append(ranked, relatedTests...)
 	}
 
-	packed := budgetPack(ranked, expanded.edges, expanded.episodes, opts.TokenBudget, opts.Ablation.NoBudgetFit)
+	sliceCtx := newSliceContext(opts.RepoRoot, contract.Keywords, opts.Symbols)
+	packed := budgetPackWithSlices(ranked, expanded.edges, expanded.episodes, opts.TokenBudget, opts.Ablation.NoBudgetFit, sliceCtx)
 	excluded := compilerExcludedIDs(allowed, packed.selected)
 
 	var audit []AuditEntry

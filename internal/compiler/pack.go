@@ -66,6 +66,10 @@ func (c packCand) auditID() string {
 // episode provenance snippets, under the same token budget. A share of the
 // budget is reserved for related test files and frontend/template files.
 func budgetPack(ranked []scoredEnt, edges []memory.Edge, episodes []memory.Episode, tokenBudget int, rankOrderOnly bool) packResult {
+	return budgetPackWithSlices(ranked, edges, episodes, tokenBudget, rankOrderOnly, sliceContext{})
+}
+
+func budgetPackWithSlices(ranked []scoredEnt, edges []memory.Edge, episodes []memory.Episode, tokenBudget int, rankOrderOnly bool, sliceCtx sliceContext) packResult {
 	cands := make([]packCand, 0, len(ranked)+len(edges)+len(episodes))
 	for _, r := range ranked {
 		text := r.e.PackText() + "\n\n"
@@ -346,6 +350,10 @@ func budgetPack(ranked []scoredEnt, edges []memory.Edge, episodes []memory.Episo
 			continue
 		}
 		keep(c)
+	}
+
+	if sliceCtx.enabled() && !rankOrderOnly && tokenBudget >= 400 {
+		kept, selected, fit = enrichSymbolSlices(kept, selected, fit, used, tokenBudget, sliceCtx)
 	}
 
 	for _, c := range kept {
@@ -658,4 +666,138 @@ func splitCamel(s string) []string {
 
 func filepathSlash(p string) string {
 	return strings.ReplaceAll(p, "\\", "/")
+}
+
+// enrichSymbolSlices upgrades the highest-scored selected file candidates from
+// 1-line stubs / head excerpts to surgical symbol slices (or file excerpts when
+// no CBM symbols exist for that file type, e.g. CSS/HTML). When the budget is
+// already full, it trades only the lowest-scored tail stubs (strictly weaker
+// than the file being enriched, up to 20% of tokenBudget) so top-ranked files
+// carry real code without losing high-scoring candidates.
+func enrichSymbolSlices(kept []packCand, selected []string, fit []AuditEntry, used, tokenBudget int, sc sliceContext) ([]packCand, []string, []AuditEntry) {
+	if !sc.enabled() || len(kept) == 0 {
+		return kept, selected, fit
+	}
+	idxs := make([]int, 0, len(kept))
+	for i, c := range kept {
+		if c.kind == "node" && entityFilePath(c.e) != "" {
+			idxs = append(idxs, i)
+		}
+	}
+	if len(idxs) == 0 {
+		return kept, selected, fit
+	}
+	sort.SliceStable(idxs, func(a, b int) bool {
+		return kept[idxs[a]].score > kept[idxs[b]].score
+	})
+
+	// Order candidates for tail eviction by lowest score first.
+	evictOrder := make([]int, len(idxs))
+	copy(evictOrder, idxs)
+	for i, j := 0, len(evictOrder)-1; i < j; i, j = i+1, j-1 {
+		evictOrder[i], evictOrder[j] = evictOrder[j], evictOrder[i]
+	}
+
+	dropped := make(map[int]bool)
+	evictPos := 0
+	maxTradeBudget := tokenBudget * 20 / 100
+	traded := 0
+
+	const maxSlicePerFile = 42
+	const minSlicePerFile = 14
+	const maxEnrichedFiles = 14
+
+	enriched := 0
+	for _, idx := range idxs {
+		if enriched >= maxEnrichedFiles || dropped[idx] {
+			break
+		}
+		c := kept[idx]
+		rel := entityFilePath(c.e)
+		header, _, _ := strings.Cut(c.text, "\n")
+		body := ""
+		if syms := sc.byFile[rel]; len(syms) > 0 {
+			body = ExtractSymbolSlices(sc.repoRoot, rel, sc.keywords, syms, maxSlicePerFile)
+		} else if c.e.Text != "" {
+			body = strings.TrimSpace(c.e.Text)
+		}
+		if body == "" {
+			continue
+		}
+		cand := c
+		cand.text = header + "\n" + body + "\n\n"
+		cand.tok = tokens.Estimate(cand.text)
+		maxTotal := tokens.Estimate(header+"\n") + maxSlicePerFile
+		if cand.tok > maxTotal {
+			cand = truncateCand(cand, maxTotal)
+		}
+		if cand.tok-tokens.Estimate(header+"\n") < minSlicePerFile {
+			continue
+		}
+
+		need := used + (cand.tok - c.tok) - tokenBudget
+		if need > 0 {
+			if traded+need > maxTradeBudget {
+				continue
+			}
+			// Collect lowest-scored tail nodes to trade for this slice.
+			var toDrop []int
+			freed := 0
+			for p := evictPos; p < len(evictOrder) && freed < need; p++ {
+				ei := evictOrder[p]
+				if ei == idx || dropped[ei] {
+					continue
+				}
+				if kept[ei].score >= c.score*0.60 {
+					break
+				}
+				toDrop = append(toDrop, ei)
+				freed += kept[ei].tok
+			}
+			if freed < need {
+				continue
+			}
+			for _, ei := range toDrop {
+				dropped[ei] = true
+				used -= kept[ei].tok
+			}
+			for evictPos < len(evictOrder) && dropped[evictOrder[evictPos]] {
+				evictPos++
+			}
+			traded += need
+		}
+
+		used += cand.tok - c.tok
+		kept[idx] = cand
+		enriched++
+	}
+
+	if len(dropped) == 0 {
+		return kept, selected, fit
+	}
+
+	droppedIDs := make(map[string]bool, len(dropped))
+	newKept := make([]packCand, 0, len(kept)-len(dropped))
+	for i, c := range kept {
+		if dropped[i] {
+			droppedIDs[c.e.ID] = true
+			continue
+		}
+		newKept = append(newKept, c)
+	}
+	newSelected := make([]string, 0, len(selected))
+	for _, id := range selected {
+		if !droppedIDs[id] {
+			newSelected = append(newSelected, id)
+		}
+	}
+	newFit := make([]AuditEntry, 0, len(fit))
+	for _, a := range fit {
+		if droppedIDs[a.ID] && a.Action == "include" {
+			a.Action = "exclude"
+			a.Reason = "budget-fit traded for symbol slice"
+		}
+		newFit = append(newFit, a)
+	}
+	return newKept, newSelected, newFit
 }
