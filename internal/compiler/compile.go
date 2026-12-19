@@ -31,7 +31,7 @@ func Compile(entities []state.Entity, contract TaskContract, opts Options) Resul
 	gathered := gatherCandidates(allowed, contract, opts)
 	expanded := expandCandidates(gathered, allowed, opts)
 	expanded.edges, expanded.episodes = filterGraphByPermissions(allowed, expanded.edges, expanded.episodes)
-	ranked, below := rankCandidates(expanded.candidates, contract, expanded.edges, expanded.hopOf, opts.Ablation)
+	ranked, below := rankCandidates(expanded.candidates, contract, expanded.edges, expanded.hopOf, opts.Symbols, opts.SymbolEdges, opts.Ablation)
 
 	retrieved := make([]string, 0, len(ranked))
 	for _, r := range ranked {

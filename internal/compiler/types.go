@@ -81,9 +81,11 @@ type Options struct {
 	TopK int
 	Hops int
 
-	// Optional repo root and CBM code symbols for surgical symbol-slice packing.
-	RepoRoot string
-	Symbols  []state.Symbol
+	// Optional repo root, CBM code symbols, and symbol edges for surgical
+	// symbol-slice packing and Personalized PageRank ranking.
+	RepoRoot    string
+	Symbols     []state.Symbol
+	SymbolEdges []state.SymbolEdge
 
 	Context context.Context
 }
