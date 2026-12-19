@@ -1,6 +1,7 @@
 package compiler_test
 
 import (
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -50,5 +51,27 @@ func TestRankSourceFilesOmitMagicIDs(t *testing.T) {
 		if strings.Contains(s, "ref-boost") {
 			t.Fatalf("%s still has hardcoded ref-boost", name)
 		}
+	}
+}
+
+func TestRankCapsGraphBoostForHighDegreeHubs(t *testing.T) {
+	hub := state.Entity{ID: "file:config.ini", Kind: state.KindDocument, Title: "config.ini", Text: "settings"}
+	direct := state.Entity{ID: "file:backfill/worker.go", Kind: state.KindDocument, Title: "backfill/worker.go", Text: "backfill worker retry"}
+	ents := []state.Entity{hub, direct}
+	var edges []memory.Edge
+	for i := 0; i < 40; i++ {
+		id := fmt.Sprintf("file:pkg/f%02d.go", i)
+		ents = append(ents, state.Entity{ID: id, Kind: state.KindDocument, Title: id, Text: "backfill"})
+		edges = append(edges, memory.Edge{ID: fmt.Sprintf("e%d", i), FromID: id, ToID: hub.ID, Rel: "imports"})
+	}
+	g := memory.GraphFromEntities(ents, edges, nil)
+	res := compiler.Compile(ents, compiler.TaskContract{
+		Question:      "fix backfill worker retry",
+		Keywords:      []string{"backfill", "worker", "retry"},
+		RequiredKinds: []string{"document"},
+	}, compiler.Options{Graph: g, Handle: memory.InlineHandle, TokenBudget: 2000})
+
+	if len(res.RetrievedIDs) == 0 || res.RetrievedIDs[0] != direct.ID {
+		t.Fatalf("direct keyword match should outrank high-degree hub; top=%v", res.RetrievedIDs[:min(3, len(res.RetrievedIDs))])
 	}
 }
