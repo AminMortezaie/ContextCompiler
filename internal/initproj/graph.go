@@ -1,8 +1,8 @@
 package initproj
 
 import (
+	"bytes"
 	"os"
-	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -47,7 +47,7 @@ func BuildGraph(root string, scan *ScanResult, imports map[string][]string) ([]s
 		words := ""
 		if src, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(f.Path))); err == nil {
 			text = headText(src)
-			words = frontendWordIndex(f.Path, src, 1500)
+			words = contentWordIndex(src, 1500)
 		}
 		meta := map[string]string{
 			"lang":   f.Lang,
@@ -229,13 +229,12 @@ func truncateText(s string, n int) string {
 	return strings.TrimSpace(string(r[:n]))
 }
 
-// frontendWordIndex returns a compact, whitespace-joined set of unique words
-// from a frontend file body. It is stored in entity metadata so the compiler
+// contentWordIndex returns a compact, whitespace-joined set of unique words
+// from a text file body. It is stored in entity metadata so the compiler
 // can match task keywords against full file content without packing the whole
 // file into the token budget.
-func frontendWordIndex(p string, src []byte, maxWords int) string {
-	ext := strings.ToLower(path.Ext(p))
-	if !frontendSearchExts[ext] {
+func contentWordIndex(src []byte, maxWords int) string {
+	if bytes.IndexByte(src, 0) >= 0 {
 		return ""
 	}
 	seen := make(map[string]bool, maxWords)
@@ -253,13 +252,4 @@ func frontendWordIndex(p string, src []byte, maxWords int) string {
 		}
 	}
 	return strings.Join(words, " ")
-}
-
-var frontendSearchExts = map[string]bool{
-	".css": true, ".html": true, ".htm": true,
-	".js": true, ".mjs": true, ".cjs": true, ".jsx": true,
-	".ts": true, ".tsx": true,
-	".vue": true, ".svelte": true,
-	".tmpl": true, ".tpl": true, ".hbs": true, ".handlebars": true,
-	".ejs": true, ".erb": true, ".liquid": true, ".j2": true, ".jinja": true,
 }
