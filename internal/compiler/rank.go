@@ -155,6 +155,10 @@ func rankCandidates(cands []candidate, contract TaskContract, edges []memory.Edg
 					boost += 0.6 * w
 				}
 			}
+			const maxGraphBoost = 8.0
+			if boost > maxGraphBoost {
+				boost = maxGraphBoost
+			}
 			if boost > 0 {
 				drafts[i].score += boost
 				drafts[i].reason += fmt.Sprintf(",graph-boost=%.1f", boost)

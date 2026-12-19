@@ -82,3 +82,42 @@ func TestBuildGraphJSAndHTMLAssets(t *testing.T) {
 		t.Fatalf("js edge fact = %q, want imports", f)
 	}
 }
+
+func TestBuildGraphRootRelativeAssetsAndESExports(t *testing.T) {
+	root := writeTestTree(t, map[string]string{
+		"pkg/web/templates/company.html": `<link rel="stylesheet" href="/static/theme.css?v=9"><script type="module" src="/static/js/company-page.js?v=16"></script><script src="//cdn.example/lib.js"></script>`,
+		"pkg/static/theme.css":           "body { margin: 0; }\n",
+		"pkg/static/js/company-page.js":  "export { initDetail } from './detail.js?v=3';\nimport '/static/js/boot.js?v=1';\n",
+		"pkg/static/js/detail.js":        "export function initDetail() {}\n",
+		"pkg/static/js/boot.js":          "console.log('boot');\n",
+	})
+
+	scan, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imports, err := ParseAssetImports(root, scan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, edges := BuildGraph(root, scan, imports)
+
+	want := map[string]bool{
+		"file:pkg/web/templates/company.html->file:pkg/static/theme.css":          true,
+		"file:pkg/web/templates/company.html->file:pkg/static/js/company-page.js": true,
+		"file:pkg/static/js/company-page.js->file:pkg/static/js/detail.js":        true,
+		"file:pkg/static/js/company-page.js->file:pkg/static/js/boot.js":          true,
+	}
+	got := make(map[string]bool, len(edges))
+	for _, e := range edges {
+		got[e.FromID+"->"+e.ToID] = true
+	}
+	for k := range want {
+		if !got[k] {
+			t.Fatalf("missing asset edge %s; got=%v", k, got)
+		}
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d edges (%v), want %d (%v)", len(got), got, len(want), want)
+	}
+}

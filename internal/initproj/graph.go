@@ -120,6 +120,23 @@ func sortedEdges(seen map[string]memory.Edge) []memory.Edge {
 	return edges
 }
 
+func mergeEdges(base, extra []memory.Edge) []memory.Edge {
+	if len(extra) == 0 {
+		return base
+	}
+	seen := make(map[string]memory.Edge, len(base)+len(extra))
+	for _, e := range base {
+		seen[e.FromID+"->"+e.ToID+":"+e.Rel] = e
+	}
+	for _, e := range extra {
+		k := e.FromID + "->" + e.ToID + ":" + e.Rel
+		if _, ok := seen[k]; !ok {
+			seen[k] = e
+		}
+	}
+	return sortedEdges(seen)
+}
+
 // moduleFallbackText builds a deterministic, model-free summary from the
 // leading source lines plus the module file list. It is replaced by a model
 // summary when cc init runs with summarization enabled.
