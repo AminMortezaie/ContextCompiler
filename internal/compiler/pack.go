@@ -16,7 +16,7 @@ import (
 // reservedBudgetShare is the fraction of the token budget held back for test
 // files related to retrieved sources and for frontend/template files, so dense
 // recurrent source files cannot crowd them out.
-const reservedBudgetShare = 0.30
+const reservedBudgetShare = 0.40
 
 // frontendSummaryTokens caps a related frontend file that no longer fits the
 // remaining budget: it is packed as a short head/selector summary instead of
@@ -73,7 +73,14 @@ func budgetPack(ranked []scoredEnt, edges []memory.Edge, episodes []memory.Episo
 		if tok <= 0 {
 			tok = 1
 		}
-		cands = append(cands, packCand{scoredEnt: r, tok: tok, density: r.score / float64(tok), kind: "node", text: text})
+		// Density uses the header-only size when that is smaller than the
+		// stored excerpt, so a file is not ranked down merely because its
+		// excerpt is long while it ends up packed as a short stub.
+		cost := tok
+		if h := headerTokens(r.e); frontendFilePath(entityFilePath(r.e)) && h < cost {
+			cost = (3*h + cost) / 4
+		}
+		cands = append(cands, packCand{scoredEnt: r, tok: tok, density: r.score / float64(cost), kind: "node", text: text})
 	}
 	for _, e := range edges {
 		text := e.PackText() + "\n"
@@ -345,6 +352,15 @@ func budgetPack(ranked []scoredEnt, edges []memory.Edge, episodes []memory.Episo
 		b.WriteString(c.text)
 	}
 	return packResult{text: b.String(), selected: selected, edges: packedEdges, audit: fit}
+}
+
+// headerTokens is the token cost of an entity packed as its header line only.
+func headerTokens(e state.Entity) int {
+	h := tokens.Estimate("[" + string(e.Kind) + ":" + e.ID + "] " + e.Title + "\n")
+	if h <= 0 {
+		return 1
+	}
+	return h
 }
 
 // entityFilePath returns a repo-relative path for file-backed entities.

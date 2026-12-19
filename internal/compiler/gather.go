@@ -18,8 +18,8 @@ const (
 	keywordPathWeight = 8.0
 	keywordBodyWeight = 3.0
 	keywordPathCap    = 24.0
-	keywordBodyCap    = 6.0
-	keywordTotalCap   = 24.0
+	keywordBodyCap    = 18.0
+	keywordTotalCap   = 40.0
 )
 
 // maxBruteVector skips on-the-fly cosine when the allowed set is huge.
