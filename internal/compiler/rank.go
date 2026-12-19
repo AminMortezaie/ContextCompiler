@@ -25,7 +25,7 @@ var relWeight = map[string]float64{
 	memory.RelRelated:    0.5,
 }
 
-func rankCandidates(cands []candidate, contract TaskContract, edges []memory.Edge, hopOf map[string]int, ab Ablation) ([]scoredEnt, map[string]string) {
+func rankCandidates(cands []candidate, contract TaskContract, edges []memory.Edge, hopOf map[string]int, symbols []state.Symbol, symbolEdges []state.SymbolEdge, ab Ablation) ([]scoredEnt, map[string]string) {
 	if ab.NoRanking {
 		var ranked []scoredEnt
 		for _, c := range cands {
@@ -51,29 +51,31 @@ func rankCandidates(cands []candidate, contract TaskContract, edges []memory.Edg
 		state.KindCompany:      0.2,
 	}
 
-	// Adjacency for graph features (typed edges only — no fixture-ID special cases).
-	type link struct {
-		rel string
-		id  string
-	}
-	adj := make(map[string][]link)
-	for _, e := range edges {
-		adj[e.FromID] = append(adj[e.FromID], link{rel: e.Rel, id: e.ToID})
-		adj[e.ToID] = append(adj[e.ToID], link{rel: e.Rel, id: e.FromID})
-	}
-
-	seed := make(map[string]bool)
 	kwEnts := make([]state.Entity, len(cands))
 	for i, c := range cands {
 		kwEnts[i] = c.e
 	}
 	kwWeights := keywordWeights(kwEnts, contract.Keywords)
-	for _, c := range cands {
-		if c.source == SourceLexical || c.source == SourceGraph || c.source == SourceVector {
-			if lexicalScore(c.e, contract, kwWeights) > 0 || c.source == SourceGraph {
-				seed[c.e.ID] = true
+	kwScores := make([]float64, len(cands))
+	kwHits := make([]int, len(cands))
+	lexSeeds := make([]float64, len(cands))
+	for i, c := range cands {
+		ks, kh := keywordScore(c.e, contract, kwWeights)
+		kwScores[i], kwHits[i] = ks, kh
+		seed := ks
+		titleLower := strings.ToLower(c.e.Title)
+		textLower := strings.ToLower(c.e.Text)
+		for _, ph := range contract.ProjectHints {
+			if strings.Contains(titleLower, ph) || strings.Contains(textLower, ph) ||
+				strings.Contains(strings.ToLower(c.e.ID), strings.ReplaceAll(ph, " ", "-")) {
+				seed += 4.0
 			}
 		}
+		lexSeeds[i] = seed
+	}
+	var ppr map[string]float64
+	if !ab.NoRefExpansion {
+		ppr = pagerankScores(cands, contract, lexSeeds, edges, symbols, symbolEdges)
 	}
 
 	var ranked []scoredEnt
@@ -83,9 +85,8 @@ func rankCandidates(cands []candidate, contract TaskContract, edges []memory.Edg
 		scoredEnt
 	}
 	drafts := make([]draft, 0, len(cands))
-	scoreByID := make(map[string]float64, len(cands))
 
-	for _, c := range cands {
+	for i, c := range cands {
 		e := c.e
 		score := kindPrior[e.Kind]
 		reasons := []string{"src=" + c.source}
@@ -99,7 +100,7 @@ func rankCandidates(cands []candidate, contract TaskContract, edges []memory.Edg
 
 		titleLower := strings.ToLower(e.Title)
 		textLower := strings.ToLower(e.Text)
-		kwScore, kwHits := keywordScore(e, contract, kwWeights)
+		kwScore, kwHits := kwScores[i], kwHits[i]
 		score += kwScore
 		if kwHits > 0 {
 			reasons = append(reasons, fmt.Sprintf("keyword-hits=%d", kwHits))
@@ -131,37 +132,15 @@ func rankCandidates(cands []candidate, contract TaskContract, edges []memory.Edg
 			scoredEnt: scoredEnt{e: e, score: score, reason: strings.Join(reasons, ","), source: c.source, kwHits: kwHits},
 		}
 		drafts = append(drafts, d)
-		scoreByID[e.ID] = score
 	}
 
-	// Second pass: typed-neighbor features. No hardcoded entity IDs.
-	if !ab.NoRefExpansion {
-		baseScore := make(map[string]float64, len(scoreByID))
-		for id, score := range scoreByID {
-			baseScore[id] = score
-		}
+	// Second pass: hybrid Personalized PageRank boost over the context graph.
+	if !ab.NoRefExpansion && len(ppr) > 0 {
 		for i := range drafts {
-			boost := 0.0
-			for _, ln := range adj[drafts[i].e.ID] {
-				w := relWeight[ln.rel]
-				if w == 0 {
-					w = relWeight[memory.RelRelated]
-				}
-				if seed[ln.id] {
-					boost += w
-					continue
-				}
-				if s, ok := baseScore[ln.id]; ok && s >= 5 {
-					boost += 0.6 * w
-				}
-			}
-			const maxGraphBoost = 8.0
-			if boost > maxGraphBoost {
-				boost = maxGraphBoost
-			}
-			if boost > 0 {
+			if s := ppr[drafts[i].e.ID]; s > 0 {
+				boost := pprMaxBoost * s
 				drafts[i].score += boost
-				drafts[i].reason += fmt.Sprintf(",graph-boost=%.1f", boost)
+				drafts[i].reason += fmt.Sprintf(",ppr=%.1f", boost)
 			}
 		}
 	}
