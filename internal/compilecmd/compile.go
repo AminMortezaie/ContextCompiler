@@ -31,6 +31,7 @@ func CompileFromFile(path, task string, budget int) (compiler.Result, error) {
 	}
 	if sf, serr := initproj.ReadSymbols(filepath.Join(filepath.Dir(path), "symbols.json")); serr == nil {
 		opts.Symbols = sf.Symbols
+		opts.SymbolEdges = sf.Edges
 	}
 	return compiler.Compile(cf.Entities, contract, opts), nil
 }

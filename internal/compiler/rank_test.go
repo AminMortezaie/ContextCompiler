@@ -75,3 +75,42 @@ func TestRankCapsGraphBoostForHighDegreeHubs(t *testing.T) {
 		t.Fatalf("direct keyword match should outrank high-degree hub; top=%v", res.RetrievedIDs[:min(3, len(res.RetrievedIDs))])
 	}
 }
+
+func TestRankPersonalizedPageRankBoostsSymbolNeighbor(t *testing.T) {
+	ents := []state.Entity{
+		{ID: "file:web/chart.go", Kind: state.KindDocument, Title: "web/chart.go", Text: "chart board drawing"},
+		{ID: "file:web/dom.go", Kind: state.KindDocument, Title: "web/dom.go", Text: "cell layout helper"},
+		{ID: "file:web/mail.go", Kind: state.KindDocument, Title: "web/mail.go", Text: "message composer"},
+	}
+	symbols := []state.Symbol{
+		{Name: "renderBoard", Kind: "Function", File: "web/chart.go", StartLine: 1, EndLine: 5},
+		{Name: "updateCell", Kind: "Function", File: "web/dom.go", StartLine: 1, EndLine: 5},
+		{Name: "sendMessage", Kind: "Function", File: "web/mail.go", StartLine: 1, EndLine: 5},
+	}
+	symEdges := []state.SymbolEdge{
+		{Rel: "calls", FromFile: "web/chart.go", FromName: "renderBoard", ToFile: "web/dom.go", ToName: "updateCell"},
+	}
+	res := compiler.Compile(ents, compiler.TaskContract{
+		Question:      "update renderBoard cell",
+		Keywords:      []string{"chart", "board", "cell", "message"},
+		RequiredKinds: []string{"document"},
+	}, compiler.Options{
+		TokenBudget: 2000,
+		Graph:       memory.NewStaticGraph(ents, nil),
+		Handle:      memory.InlineHandle,
+		Symbols:     symbols,
+		SymbolEdges: symEdges,
+	})
+	rank := make(map[string]int, len(res.RetrievedIDs))
+	for i, id := range res.RetrievedIDs {
+		rank[id] = i
+	}
+	domRank, domOK := rank["file:web/dom.go"]
+	mailRank, mailOK := rank["file:web/mail.go"]
+	if !domOK || !mailOK {
+		t.Fatalf("expected both neighbor files ranked: %v", res.RetrievedIDs)
+	}
+	if domRank >= mailRank {
+		t.Fatalf("symbol-call neighbor should outrank unrelated file: dom=%d mail=%d %v", domRank, mailRank, res.RetrievedIDs)
+	}
+}
