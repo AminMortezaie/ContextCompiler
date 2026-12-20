@@ -118,48 +118,51 @@ func TestFlowGraphGoModuleAndTSAliasResolution(t *testing.T) {
 	}
 }
 
-func TestRefineVerifiedEditsDemotesWeakNeighborsAndDocs(t *testing.T) {
-	root := t.TempDir()
-	mustWrite := func(rel, body string) {
-		p := filepath.Join(root, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	mustWrite("app/salary_badge.py", "def format_salary_badge(amount):\n    return str(amount)\n")
-	mustWrite("app/unrelated_peer.py", "def ping():\n    return 1\n")
-	mustWrite("docs/salary.md", "# salary badge docs\n")
-	mustWrite("engineering/launch.html", "<html><body>blog post</body></html>\n")
-
-	graph := FlowGraph{Imports: map[string][]string{"app/salary_badge.py": {"app/unrelated_peer.py"}}}
-	co := CoChangeGraph{Neighbors: map[string][]CoChangeEdge{
-		"app/salary_badge.py": {{Path: "app/unrelated_peer.py", Prob: 0.9, Support: 4}},
-	}}
-	edit, ro := refineVerifiedEdits(root, "Fix salary badge formatter", []FileAnchor{
+func TestRefineVerifiedEditsKeepsStage2EditsAndFiltersNonCode(t *testing.T) {
+	edit, ro := refineVerifiedEdits([]FileAnchor{
 		{Path: "app/salary_badge.py", Reason: "format_salary_badge"},
 		{Path: "app/unrelated_peer.py", Reason: "cochange neighbor"},
 		{Path: "docs/salary.md", Reason: "docs"},
 		{Path: "engineering/launch.html", Reason: "blog"},
 		{Path: "tests/test_salary_badge.py", Reason: "test"},
-	}, nil, graph, co, false)
+	}, nil, false)
 
-	if len(edit) != 1 || edit[0].Path != "app/salary_badge.py" {
-		t.Fatalf("expected only salary_badge.py to remain an Edit Target, got %+v", edit)
+	if len(edit) != 2 || edit[0].Path != "app/salary_badge.py" || edit[1].Path != "app/unrelated_peer.py" {
+		t.Fatalf("expected Stage-2 edits kept without weak-neighbor demotion, got %+v", edit)
 	}
-	foundPeer := false
 	for _, a := range ro {
 		if a.Path == "app/unrelated_peer.py" {
-			foundPeer = true
+			t.Fatalf("Stage-2 edit was demoted to read_only: %+v", ro)
 		}
-		if isForbiddenEditTarget(a.Path) && a.Path != "app/unrelated_peer.py" {
+		if isForbiddenEditTarget(a.Path) || isTestFile(a.Path) {
 			t.Fatalf("docs/blog/test leaked into read-only unexpectedly: %+v", ro)
 		}
 	}
-	if !foundPeer {
-		t.Fatalf("expected weak co-change/flow neighbor demoted to read_only, got %+v", ro)
+}
+
+func TestRefineVerifiedEditsKeepsStage2EditWithoutTaskTokens(t *testing.T) {
+	edit, ro := refineVerifiedEdits([]FileAnchor{
+		{Path: "paper/repo.py", Reason: "stage-2 edit pick"},
+		{Path: "copytrade/api/control.py", Reason: "stage-2 edit pick"},
+	}, []FileAnchor{
+		{Path: "copytrade/engine.py"},
+		{Path: "paper/copytrade_client.py"},
+		{Path: "paper/panel.html"},
+		{Path: "copytrade/panel/config_api.py"},
+		{Path: "copytrade/api/internal.py"},
+		{Path: "copytrade/api/state.py"},
+	}, true)
+
+	if len(edit) != 2 || edit[0].Path != "paper/repo.py" || edit[1].Path != "copytrade/api/control.py" {
+		t.Fatalf("expected tokenless Stage-2 edit paper/repo.py kept in files_to_edit, got %+v", edit)
+	}
+	if len(ro) != 5 {
+		t.Fatalf("expected read_only capped at 5, got %d: %+v", len(ro), ro)
+	}
+	for _, a := range ro {
+		if a.Path == "paper/repo.py" || a.Reason == "demoted-weak-neighbor" {
+			t.Fatalf("paper/repo.py must not be demoted or dropped: %+v", ro)
+		}
 	}
 }
 
