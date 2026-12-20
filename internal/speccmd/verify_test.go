@@ -51,6 +51,7 @@ func TestMergeRecallPoolMonotonicQuotas(t *testing.T) {
 		"ChC_mod":       mk("c", 12),
 		"ChD_1hop":      mk("d", 12),
 		"ChE_http_flow": mk("e", 10),
+		"ChF_cochange":  mk("f", 8),
 	}
 	pool := mergeRecallPool(channels, maxVerifyPool)
 	if len(pool) != maxVerifyPool {
@@ -61,7 +62,7 @@ func TestMergeRecallPoolMonotonicQuotas(t *testing.T) {
 		inPool[f] = true
 	}
 	// Every channel must retain its top unique files without crowding.
-	for _, want := range []string{"a_0.py", "a_6.py", "b_0.py", "b_7.py", "c_0.py", "c_5.py", "d_0.py", "d_7.py", "e_0.py", "e_6.py"} {
+	for _, want := range []string{"a_0.py", "a_4.py", "b_0.py", "b_6.py", "c_0.py", "c_4.py", "d_0.py", "d_6.py", "e_0.py", "e_5.py", "f_0.py", "f_5.py"} {
 		if !inPool[want] {
 			t.Fatalf("expected %s in 36-file recall union, missing", want)
 		}

@@ -280,3 +280,42 @@ func filterTestsByEditLang(editPaths, tests []string) []string {
 	}
 	return out
 }
+
+var docOrSkillTaskRe = regexp.MustCompile(`(?i)\b(?:docs?|documentation|markdown|readme|skills?|prompts?)\b|\.md\b`)
+
+// isNonCodeDocOrSkill reports whether rel is a documentation or agent-skill/prompt
+// path that should be excluded from default code Edit Targets and fallback lists.
+func isNonCodeDocOrSkill(rel string) bool {
+	p := strings.ToLower(filepath.ToSlash(rel))
+	if strings.HasSuffix(p, ".md") || strings.HasSuffix(p, ".mdx") {
+		return true
+	}
+	for _, prefix := range []string{".cursor/skills/", ".claude/", "docs/"} {
+		if strings.HasPrefix(p, prefix) || strings.Contains(p, "/"+prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// taskMentionsDocsOrSkills reports whether the task explicitly asks about docs,
+// markdown, READMEs, skills, or prompts.
+func taskMentionsDocsOrSkills(task string) bool {
+	return docOrSkillTaskRe.MatchString(task)
+}
+
+// filterDefaultCodeAnchors strips non-code doc/skill paths unless allowDocs is true
+// and caps the returned slice at maxKeep (when maxKeep > 0).
+func filterDefaultCodeAnchors(anchors []FileAnchor, allowDocs bool, maxKeep int) []FileAnchor {
+	out := make([]FileAnchor, 0, len(anchors))
+	for _, a := range anchors {
+		if !allowDocs && isNonCodeDocOrSkill(a.Path) {
+			continue
+		}
+		out = append(out, a)
+		if maxKeep > 0 && len(out) >= maxKeep {
+			break
+		}
+	}
+	return out
+}
