@@ -1,0 +1,282 @@
+package speccmd
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"github.com/aminmortezaie/contextcompiler/internal/state"
+	"github.com/aminmortezaie/contextcompiler/internal/tokens"
+)
+
+var skeletonLineRe = regexp.MustCompile(`^(?:def |async def |class |func |type |interface |export |function |async function |const [A-Za-z0-9_]+\s*=|@\w+\.|package )`)
+
+// packTieredContext builds a budget-aware surgical context giving ~75% of budget
+// to full enclosing symbol bodies of Edit Targets (lifting any 42-token cap) and
+// ~25% to compact signature skeletons of Read-Only Context.
+// It returns the rendered context plus the subset of edit and read-only anchors
+// that actually fit, preventing stale file lists.
+func packTieredContext(
+	repoRoot string,
+	editTargets []FileAnchor,
+	readOnly []FileAnchor,
+	symByFile map[string][]state.Symbol,
+	keywords []string,
+	budgetTokens int,
+) (string, []FileAnchor, []FileAnchor) {
+	if repoRoot == "" || budgetTokens <= 0 || (len(editTargets) == 0 && len(readOnly) == 0) {
+		return "", editTargets, readOnly
+	}
+
+	editBudget := budgetTokens * 75 / 100
+	if len(readOnly) == 0 {
+		editBudget = budgetTokens
+	}
+	if editBudget < 80 {
+		editBudget = budgetTokens
+	}
+
+	var b strings.Builder
+	used := 0
+	var keptEdit []FileAnchor
+
+	for i, f := range editTargets {
+		remaining := editBudget - used
+		if i > 0 && remaining < 60 {
+			break
+		}
+		share := remaining
+		if left := len(editTargets) - i; left > 1 {
+			// Give #1 target up to 55% of remaining edit budget so primary function bodies fit in full.
+			if i == 0 {
+				share = remaining * 55 / 100
+			} else {
+				share = remaining / left
+			}
+			if share < 120 && remaining >= 120 {
+				share = 120
+			}
+		}
+		block := renderEditTargetBlock(repoRoot, f, symByFile[f.Path], keywords, share)
+		if block == "" {
+			continue
+		}
+		toks := tokens.Estimate(block)
+		if i > 0 && used+toks > editBudget {
+			block = truncateToTokens(block, remaining)
+			toks = tokens.Estimate(block)
+		}
+		if b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
+		b.WriteString(block)
+		used += toks
+		keptEdit = append(keptEdit, f)
+	}
+
+	var keptRO []FileAnchor
+	roRemaining := budgetTokens - used
+	if len(readOnly) > 0 && roRemaining >= 60 {
+		perRO := roRemaining / len(readOnly)
+		if perRO > 220 {
+			perRO = 220
+		}
+		if perRO < 60 {
+			perRO = 60
+		}
+		for _, f := range readOnly {
+			if budgetTokens-used < 50 {
+				break
+			}
+			limit := perRO
+			if avail := budgetTokens - used; limit > avail {
+				limit = avail
+			}
+			block := renderReadOnlySkeletonBlock(repoRoot, f, limit)
+			if block == "" {
+				continue
+			}
+			toks := tokens.Estimate(block)
+			if used+toks > budgetTokens {
+				break
+			}
+			if b.Len() > 0 {
+				b.WriteString("\n\n")
+			}
+			b.WriteString(block)
+			used += toks
+			keptRO = append(keptRO, f)
+		}
+	}
+
+	if len(keptEdit) == 0 && len(editTargets) > 0 {
+		keptEdit = editTargets[:1]
+	}
+	return strings.TrimSpace(b.String()), keptEdit, keptRO
+}
+
+func renderEditTargetBlock(repoRoot string, f FileAnchor, fileSyms []state.Symbol, keywords []string, maxTokens int) string {
+	data, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(f.Path)))
+	if err != nil || len(data) == 0 {
+		return ""
+	}
+	lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+
+	var out strings.Builder
+	fmt.Fprintf(&out, "### [EDIT] %s", f.Path)
+	if f.Reason != "" {
+		fmt.Fprintf(&out, " (%s)", f.Reason)
+	}
+	out.WriteByte('\n')
+
+	// If the entire file fits cleanly inside maxTokens, include it directly.
+	if tokens.Estimate(string(data))+20 <= maxTokens && len(lines) <= 220 {
+		writeNumberedLines(&out, lines, 1, len(lines))
+		return strings.TrimSpace(out.String())
+	}
+
+	// Otherwise render full enclosing symbol bodies for anchored symbols (no 42-token cap!).
+	anchors := f.Symbols
+	if len(anchors) == 0 && len(fileSyms) > 0 {
+		anchors = pickSymbolAnchors(fileSyms, keywords, 3)
+	}
+	if len(anchors) > 0 {
+		type span struct {
+			name  string
+			start int
+			end   int
+		}
+		var spans []span
+		for _, a := range anchors {
+			s, e := a.StartLine, a.EndLine
+			if s < 1 {
+				s = 1
+			}
+			if e > len(lines) {
+				e = len(lines)
+			}
+			if e < s {
+				continue
+			}
+			if e-s+1 > 160 {
+				e = s + 159
+			}
+			spans = append(spans, span{name: a.Name, start: s, end: e})
+		}
+		for idx, sp := range spans {
+			var seg strings.Builder
+			fmt.Fprintf(&seg, "# symbol %s (L%d-L%d)\n", sp.name, sp.start, sp.end)
+			writeNumberedLines(&seg, lines, sp.start, sp.end)
+			if idx > 0 && tokens.Estimate(out.String()+seg.String()) > maxTokens {
+				break
+			}
+			out.WriteString(seg.String())
+		}
+		return truncateToTokens(strings.TrimSpace(out.String()), maxTokens)
+	}
+
+	// Fallback: keyword-centered window or top of file.
+	maxLines := 120
+	if maxLines > len(lines) {
+		maxLines = len(lines)
+	}
+	writeNumberedLines(&out, lines, 1, maxLines)
+	return truncateToTokens(strings.TrimSpace(out.String()), maxTokens)
+}
+
+func renderReadOnlySkeletonBlock(repoRoot string, f FileAnchor, maxTokens int) string {
+	data, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(f.Path)))
+	if err != nil || len(data) == 0 {
+		return ""
+	}
+	skel := extractCompactSkeleton(string(data), 28)
+	if skel == "" {
+		return ""
+	}
+	var out strings.Builder
+	fmt.Fprintf(&out, "### [READ-ONLY] %s (signatures)\n", f.Path)
+	out.WriteString(skel)
+	return truncateToTokens(strings.TrimSpace(out.String()), maxTokens)
+}
+
+func extractCompactSkeleton(content string, maxLines int) string {
+	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+	var out []string
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if skeletonLineRe.MatchString(trimmed) {
+			if len(trimmed) > 140 {
+				trimmed = trimmed[:140]
+			}
+			out = append(out, fmt.Sprintf("L%d: %s", i+1, trimmed))
+			if len(out) >= maxLines {
+				break
+			}
+		}
+	}
+	if len(out) == 0 {
+		for i := 0; i < len(lines) && i < 12; i++ {
+			trimmed := strings.TrimSpace(lines[i])
+			if trimmed != "" {
+				out = append(out, fmt.Sprintf("L%d: %s", i+1, trimmed))
+			}
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+func writeNumberedLines(b *strings.Builder, lines []string, start, end int) {
+	if start < 1 {
+		start = 1
+	}
+	if end > len(lines) {
+		end = len(lines)
+	}
+	for i := start; i <= end; i++ {
+		fmt.Fprintf(b, "%4d: %s\n", i, lines[i-1])
+	}
+}
+
+// filterTestsByEditLang keeps only tests whose language matches at least one Edit Target.
+func filterTestsByEditLang(editPaths, tests []string) []string {
+	if len(editPaths) == 0 || len(tests) == 0 {
+		return nil
+	}
+	hasPy, hasGo, hasWeb := false, false, false
+	for _, p := range editPaths {
+		switch strings.ToLower(filepath.Ext(p)) {
+		case ".py":
+			hasPy = true
+		case ".go":
+			hasGo = true
+		case ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".html", ".htm", ".css":
+			hasWeb = true
+		}
+	}
+	var out []string
+	for _, t := range tests {
+		ext := strings.ToLower(filepath.Ext(t))
+		switch ext {
+		case ".py":
+			if hasPy {
+				out = append(out, t)
+			}
+		case ".go":
+			if hasGo {
+				out = append(out, t)
+			}
+		case ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx":
+			if hasWeb {
+				out = append(out, t)
+			}
+		default:
+			out = append(out, t)
+		}
+	}
+	return out
+}
