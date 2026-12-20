@@ -196,7 +196,7 @@ func BuildSurfaceManifest(ctx context.Context, repoRoot string, srcFiles []strin
 }
 
 const (
-	surfaceFlowCacheVersion = 1
+	surfaceFlowCacheVersion = 2
 	surfaceFlowCacheFile    = "surface-flow-cache.json"
 )
 
@@ -205,6 +205,7 @@ type surfaceFlowCache struct {
 	Head     string          `json:"head"`
 	Manifest SurfaceManifest `json:"manifest"`
 	Flow     FlowGraph       `json:"flow"`
+	CoChange CoChangeGraph   `json:"cochange,omitempty"`
 }
 
 func gitHeadSHA(ctx context.Context, repoRoot string) string {
@@ -221,10 +222,16 @@ func gitHeadSHA(ctx context.Context, repoRoot string) string {
 }
 
 // LoadOrBuildSurfaceAndFlow loads a HEAD-keyed SurfaceManifest + FlowGraph cache
-// from <ccDir>/surface-flow-cache.json when the repository HEAD matches, or builds
-// and atomically refreshes the cache on miss/HEAD change. Non-git repos and
-// unwritable cache directories degrade gracefully with zero errors.
+// from <ccDir>/surface-flow-cache.json when the repository HEAD matches.
 func LoadOrBuildSurfaceAndFlow(ctx context.Context, repoRoot, ccDir string, srcFiles []string) (SurfaceManifest, FlowGraph) {
+	m, f, _ := LoadOrBuildRepoSignals(ctx, repoRoot, ccDir, srcFiles)
+	return m, f
+}
+
+// LoadOrBuildRepoSignals loads a HEAD-keyed SurfaceManifest + FlowGraph + CoChangeGraph
+// cache from <ccDir>/surface-flow-cache.json when HEAD matches, or builds and atomically
+// refreshes it on miss/HEAD change. Non-git repos and unwritable cache dirs degrade gracefully.
+func LoadOrBuildRepoSignals(ctx context.Context, repoRoot, ccDir string, srcFiles []string) (SurfaceManifest, FlowGraph, CoChangeGraph) {
 	head := gitHeadSHA(ctx, repoRoot)
 	cachePath := ""
 	if head != "" && ccDir != "" {
@@ -232,13 +239,14 @@ func LoadOrBuildSurfaceAndFlow(ctx context.Context, repoRoot, ccDir string, srcF
 		if raw, err := os.ReadFile(cachePath); err == nil {
 			var cached surfaceFlowCache
 			if json.Unmarshal(raw, &cached) == nil && cached.Version == surfaceFlowCacheVersion && cached.Head == head {
-				return cached.Manifest, cached.Flow
+				return cached.Manifest, cached.Flow, cached.CoChange
 			}
 		}
 	}
 
 	manifest := BuildSurfaceManifest(ctx, repoRoot, srcFiles)
 	flow := BuildFlowGraph(repoRoot, srcFiles)
+	cochange := BuildCoChangeGraph(ctx, repoRoot, srcFiles)
 
 	if cachePath != "" {
 		payload, err := json.Marshal(surfaceFlowCache{
@@ -246,6 +254,7 @@ func LoadOrBuildSurfaceAndFlow(ctx context.Context, repoRoot, ccDir string, srcF
 			Head:     head,
 			Manifest: manifest,
 			Flow:     flow,
+			CoChange: cochange,
 		})
 		if err == nil {
 			if tmp, terr := os.CreateTemp(ccDir, ".surface-flow-cache-*.tmp"); terr == nil {
@@ -262,5 +271,5 @@ func LoadOrBuildSurfaceAndFlow(ctx context.Context, repoRoot, ccDir string, srcF
 			}
 		}
 	}
-	return manifest, flow
+	return manifest, flow, cochange
 }
