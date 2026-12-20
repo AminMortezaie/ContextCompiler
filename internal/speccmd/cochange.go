@@ -2,6 +2,7 @@ package speccmd
 
 import (
 	"context"
+	"io"
 	"os/exec"
 	"path"
 	"path/filepath"
@@ -17,6 +18,7 @@ const (
 	coChangeMinProb             = 0.30
 	coChangeMaxNeighborsPerFile = 12
 	coChangeMaxCandidates       = 8
+	coChangeMaxLogBytes         = 8 << 20
 )
 
 // CoChangeEdge records conditional co-change probability P(Path|seed) and commit support.
@@ -71,11 +73,20 @@ func BuildCoChangeGraph(ctx context.Context, repoRoot string, srcFiles []string)
 	gctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(gctx, "git", "-C", repoRoot, "log", "HEAD", "-n", coChangeMaxCommits, "--name-only", "--pretty=format:---")
-	out, err := cmd.Output()
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return CoChangeGraph{}
 	}
-	return parseCoChangeLog(string(out), validFiles)
+	if err := cmd.Start(); err != nil {
+		return CoChangeGraph{}
+	}
+	raw, rerr := io.ReadAll(io.LimitReader(stdout, coChangeMaxLogBytes))
+	_, _ = io.Copy(io.Discard, stdout)
+	werr := cmd.Wait()
+	if len(raw) == 0 && (rerr != nil || werr != nil) {
+		return CoChangeGraph{}
+	}
+	return parseCoChangeLog(string(raw), validFiles)
 }
 
 func parseCoChangeLog(raw string, validFiles map[string]bool) CoChangeGraph {

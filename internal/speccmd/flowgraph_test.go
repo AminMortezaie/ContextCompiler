@@ -259,3 +259,62 @@ func TestFilenameStemBoostAndChannelMergeSurvival(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildFlowGraphJavaMultiModuleImportsAndTestPairing(t *testing.T) {
+	root := t.TempDir()
+	mustWrite := func(rel, body string) {
+		t.Helper()
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite("clients/src/main/java/org/apache/kafka/clients/Consumer.java",
+		"package org.apache.kafka.clients;\n"+
+			"import org.apache.kafka.common.utils.Utils;\n"+
+			"import static org.apache.kafka.common.utils.Utils.format;\n"+
+			"public class Consumer {\n"+
+			"  public String poll() { return Utils.format(\"x\"); }\n"+
+			"}\n")
+	mustWrite("clients/src/main/java/org/apache/kafka/common/utils/Utils.java",
+		"package org.apache.kafka.common.utils;\n"+
+			"public class Utils {\n"+
+			"  public static String format(String s) { return s; }\n"+
+			"}\n")
+	mustWrite("core/src/main/java/kafka/server/KafkaServer.java",
+		"package kafka.server;\n"+
+			"import org.apache.kafka.clients.Consumer;\n"+
+			"public class KafkaServer {\n"+
+			"  public void start() { new Consumer().poll(); }\n"+
+			"}\n")
+	mustWrite("clients/src/test/java/org/apache/kafka/clients/ConsumerTest.java",
+		"package org.apache.kafka.clients;\n"+
+			"import org.apache.kafka.clients.Consumer;\n"+
+			"public class ConsumerTest {\n"+
+			"  public void testPoll() { new Consumer().poll(); }\n"+
+			"}\n")
+	mustWrite("clients/target/generated/Skip.java", "package skip;\npublic class Skip {}\n")
+
+	src := []string{
+		"clients/src/main/java/org/apache/kafka/clients/Consumer.java",
+		"clients/src/main/java/org/apache/kafka/common/utils/Utils.java",
+		"core/src/main/java/kafka/server/KafkaServer.java",
+		"clients/src/test/java/org/apache/kafka/clients/ConsumerTest.java",
+	}
+	g := BuildFlowGraph(root, src)
+	assertEdge := func(from, to string) {
+		t.Helper()
+		if !slices.Contains(g.Imports[from], to) {
+			t.Fatalf("expected Imports[%s] to contain %s; got %v", from, to, g.Imports[from])
+		}
+	}
+	assertEdge("clients/src/main/java/org/apache/kafka/clients/Consumer.java", "clients/src/main/java/org/apache/kafka/common/utils/Utils.java")
+	assertEdge("core/src/main/java/kafka/server/KafkaServer.java", "clients/src/main/java/org/apache/kafka/clients/Consumer.java")
+	assertEdge("clients/src/test/java/org/apache/kafka/clients/ConsumerTest.java", "clients/src/main/java/org/apache/kafka/clients/Consumer.java")
+	if slices.Contains(g.Imports["clients/src/main/java/org/apache/kafka/clients/Consumer.java"], "clients/target/generated/Skip.java") {
+		t.Fatalf("generated target/ sources must not enter the flow graph")
+	}
+}

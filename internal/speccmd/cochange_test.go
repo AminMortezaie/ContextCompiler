@@ -250,7 +250,7 @@ func TestNonCodeFilteringAndVerifyFallbackTop3Cap(t *testing.T) {
 func TestNewFilesParsingRenderingAndNonFallbackAcceptance(t *testing.T) {
 	srcSet := map[string]bool{"app/existing.py": true}
 	raw := "{\"edit\": [], \"read_only\": [\"app/existing.py\"], \"new_files\": [{\"path\": \"./app/new_worker.py\", \"reason\": \"standalone worker module\"}, {\"path\": \"app/existing.py\", \"reason\": \"already exists\"}, {\"path\": \"../escape.py\", \"reason\": \"bad\"}]}"
-	parsed, err := parseStage2Result(raw, srcSet)
+	parsed, err := parseStage2Result(raw, srcSet, nil)
 	if err != nil {
 		t.Fatalf("parseStage2Result error: %v", err)
 	}
