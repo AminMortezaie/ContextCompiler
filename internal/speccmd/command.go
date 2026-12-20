@@ -21,16 +21,18 @@ func Command(args []string, stdout, stderr io.Writer) int {
 	}
 
 	var (
-		repo     = fs.String("repo", ".", "repo root (auto-inits .cc/ if missing)")
-		ctxPath  = fs.String("context", "", "explicit context.json path (overrides -repo)")
-		task     = fs.String("task", "", "task description to compile a spec for")
-		taskFile = fs.String("task-file", "", "read task description from a file")
-		budget   = fs.Int("budget", DefaultBudget, "token budget")
-		format   = fs.String("format", FormatOpenSpec, "output format: openspec|speckit|kiro|json")
-		out      = fs.String("out", "", "write rendered spec to this file instead of stdout")
-		outDir   = fs.String("out-dir", "", "write multi-file spec artifacts into this directory")
-		useLLM   = fs.Bool("llm", false, "enrich proposal and tasks with a cheap LLM (Layer 2; default off)")
-		model    = fs.String("model", "", "model override for -llm (defaults to OPENAI_MODEL or gpt-4o-mini)")
+		repo        = fs.String("repo", ".", "repo root (auto-inits .cc/ if missing)")
+		ctxPath     = fs.String("context", "", "explicit context.json path (overrides -repo)")
+		task        = fs.String("task", "", "task description to compile a spec for")
+		taskFile    = fs.String("task-file", "", "read task description from a file")
+		budget      = fs.Int("budget", DefaultBudget, "token budget")
+		format      = fs.String("format", FormatOpenSpec, "output format: openspec|speckit|kiro|json")
+		out         = fs.String("out", "", "write rendered spec to this file instead of stdout")
+		outDir      = fs.String("out-dir", "", "write multi-file spec artifacts into this directory")
+		useLLM      = fs.Bool("llm", false, "enrich proposal and tasks with a cheap LLM (Layer 2; default off)")
+		model       = fs.String("model", "", "model override for -llm (defaults to OPENAI_MODEL or gpt-4o-mini)")
+		verify      = fs.Bool("verify", false, "run Layer-2 Hybrid M5 multi-channel recall + code-snippet verifier (default off)")
+		verifyModel = fs.String("verify-model", "", "model for -verify (default "+DefaultVerifyModel+")")
 	)
 
 	if err := fs.Parse(args); err != nil {
@@ -79,6 +81,8 @@ func Command(args []string, stdout, stderr io.Writer) int {
 		Format:      fmtName,
 		UseLLM:      *useLLM,
 		Model:       *model,
+		Verify:      *verify,
+		VerifyModel: *verifyModel,
 		Warn:        stderr,
 	})
 	if err != nil {

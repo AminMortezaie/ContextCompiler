@@ -1,0 +1,942 @@
+package speccmd
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/aminmortezaie/contextcompiler/internal/llm"
+	"github.com/aminmortezaie/contextcompiler/internal/state"
+)
+
+// DefaultVerifyModel is the default cheap model for Layer-2 Hybrid M5 verification.
+const DefaultVerifyModel = "opencode-go/deepseek-v4.1-flash"
+
+const maxVerifyPool = 36
+
+var (
+	camelSplitRe   = regexp.MustCompile(`([a-z])([A-Z])`)
+	tokenWordRe    = regexp.MustCompile(`[a-zA-Z0-9_]{3,}`)
+	promptQuoteRe  = regexp.MustCompile(`"([^"]{3,40})"`)
+	promptIdentRe  = regexp.MustCompile(`\b(?:[a-z]+[A-Z][a-zA-Z0-9]*|[a-z]+_[a-z0-9_]+)\b`)
+	verifyStopword = map[string]bool{
+		"the": true, "and": true, "for": true, "with": true, "that": true, "this": true,
+		"from": true, "when": true, "into": true, "show": true, "shows": true, "showing": true,
+		"make": true, "only": true, "each": true, "have": true, "has": true, "not": true,
+		"but": true, "are": true, "was": true, "were": true, "can": true, "will": true,
+		"should": true, "instead": true, "such": true, "other": true, "page": true, "file": true,
+		"code": true, "data": true, "item": true, "list": true, "user": true, "using": true,
+		"used": true, "also": true, "more": true, "some": true, "all": true, "any": true,
+		"its": true, "their": true, "them": true, "they": true, "then": true, "than": true,
+		"what": true, "which": true, "where": true, "while": true, "after": true, "before": true,
+		"without": true,
+	}
+)
+
+// openCodeClient invokes `opencode run --format json` passing the prompt via stdin
+// (never CLI argv, avoiding E2BIG on large code-evidence dossiers).
+type openCodeClient struct {
+	bin   string
+	model string
+}
+
+func (c *openCodeClient) Name() string { return "opencode:" + c.model }
+
+func (c *openCodeClient) Generate(ctx context.Context, req llm.Request) (llm.Response, error) {
+	tmpDir, err := os.MkdirTemp("", "cc-verify-*")
+	if err != nil {
+		return llm.Response{}, err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	fullPrompt := "IMPORTANT: Do NOT call any tools, shell commands, or file readers. " +
+		"You have NO workspace files. Answer ONLY from the information provided below.\n" +
+		"Return ONLY a single valid JSON object (no markdown fences, no commentary outside JSON).\n\n"
+	if req.System != "" {
+		fullPrompt += req.System + "\n\n"
+	}
+	fullPrompt += req.Prompt
+
+	gctx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(gctx, c.bin, "run", "--format", "json", "-m", c.model, "--dir", tmpDir)
+	cmd.Stdin = strings.NewReader(fullPrompt)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return llm.Response{}, fmt.Errorf("opencode run failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
+	}
+
+	var text strings.Builder
+	scanner := bufio.NewScanner(&stdout)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var ev struct {
+			Type string `json:"type"`
+			Part struct {
+				Text string `json:"text"`
+			} `json:"part"`
+		}
+		if json.Unmarshal([]byte(line), &ev) == nil && ev.Type == "text" && ev.Part.Text != "" {
+			text.WriteString(ev.Part.Text)
+		}
+	}
+	out := strings.TrimSpace(text.String())
+	if out == "" {
+		return llm.Response{}, fmt.Errorf("opencode returned empty text output")
+	}
+	return llm.Response{Text: out}, nil
+}
+
+func findOpenCodeBin() string {
+	if p, err := exec.LookPath("opencode"); err == nil {
+		return p
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		cand := filepath.Join(home, ".opencode", "bin", "opencode")
+		if st, serr := os.Stat(cand); serr == nil && !st.IsDir() {
+			return cand
+		}
+	}
+	return ""
+}
+
+func resolveVerifyClient(modelOverride string) (llm.Client, bool) {
+	model := strings.TrimSpace(modelOverride)
+	if model == "" {
+		model = DefaultVerifyModel
+	}
+	if bin := findOpenCodeBin(); bin != "" {
+		return &openCodeClient{bin: bin, model: model}, true
+	}
+	return resolveLLMClient(modelOverride)
+}
+
+type stage1Plan struct {
+	GrepTerms     []string `json:"grep_terms"`
+	TargetModules []string `json:"target_modules"`
+}
+
+type stage2EditItem struct {
+	Path   string `json:"path"`
+	Symbol string `json:"symbol"`
+	Reason string `json:"reason"`
+}
+
+type stage2Result struct {
+	Edit     []stage2EditItem
+	ReadOnly []string
+}
+
+type grepHit struct {
+	Line int
+	Term string
+	Text string
+}
+
+// runHybridVerify runs the validated M5 2-stage pipeline:
+// Stage 1: 5-channel conflict-free recall union (cap 36).
+// Stage 2: Evidence-grounded code-snippet verifier returning strict edit/read_only anchors.
+// On any LLM/parse failure it logs a warning and returns ok=false for Layer-1 fallback.
+func runHybridVerify(
+	ctx context.Context,
+	repoRoot string,
+	task string,
+	allSrcFiles []string,
+	ccRanked []string,
+	manifest SurfaceManifest,
+	graph FlowGraph,
+	symByFile map[string][]state.Symbol,
+	keywords []string,
+	opts Options,
+) ([]FileAnchor, []FileAnchor, bool) {
+	client := opts.VerifyClient
+	if client == nil {
+		var ok bool
+		client, ok = resolveVerifyClient(opts.VerifyModel)
+		if !ok {
+			warnf(opts.Warn, "cc spec: -verify requested but neither opencode nor OPENAI_API_KEY/GROQ_API_KEY is available; falling back to Layer-1 deterministic spec\n")
+			return nil, nil, false
+		}
+	}
+
+	srcSet := make(map[string]bool, len(allSrcFiles))
+	for _, f := range allSrcFiles {
+		srcSet[filepath.ToSlash(f)] = true
+	}
+
+	// Ch-A: cc deterministic BM25+PPR top active source files.
+	var chA []string
+	for _, f := range ccRanked {
+		if !srcSet[f] {
+			continue
+		}
+		if manifest.StatusFor(f) == SurfaceLowActivity && len(chA) >= 2 {
+			continue
+		}
+		chA = append(chA, f)
+		if len(chA) >= 12 {
+			break
+		}
+	}
+
+	// Build compact module directory list for Stage-1 routing.
+	modGroups := groupByModuleDir(allSrcFiles)
+	var modNames []string
+	for m := range modGroups {
+		modNames = append(modNames, m)
+	}
+	sort.Strings(modNames)
+	var modLines []string
+	for _, m := range modNames {
+		flist := modGroups[m]
+		st := manifest.StatusFor(flist[0])
+		sample := flist
+		if len(sample) > 4 {
+			sample = sample[:4]
+		}
+		baseNames := make([]string, len(sample))
+		for i, f := range sample {
+			baseNames[i] = path.Base(f)
+		}
+		modLines = append(modLines, fmt.Sprintf("- %s [%s] (%d files: %s)", m, st, len(flist), strings.Join(baseNames, ", ")))
+	}
+
+	s1Prompt := fmt.Sprintf(
+		"Issue Description:\n%s\n\n%s\n\nRepository Modules:\n%s\n\n"+
+			"You are Stage 1 (HIGH-RECALL search planner) of a code localization system.\n"+
+			"Propose:\n"+
+			"1. grep_terms: 6-10 concrete literal strings to grep in the codebase: exact UI text/labels, API route fragments (e.g. '/api/...'), JSON keys/fields, domain identifiers, or function concepts.\n"+
+			"2. target_modules: 3-5 module directories from the list above most likely involved across ALL layers (UI/JS, web routes, backend service, repo/types). Prefer [ACTIVE-PRIMARY] modules unless the issue explicitly asks for a secondary app.\n\n"+
+			`Return JSON ONLY: {"grep_terms": [...], "target_modules": [...]}`,
+		task, manifest.Summary, strings.Join(modLines, "\n"),
+	)
+
+	s1Resp, err := client.Generate(ctx, llm.Request{Prompt: s1Prompt})
+	if err != nil {
+		warnf(opts.Warn, "cc spec: -verify Stage 1 failed (%v); falling back to Layer-1 deterministic spec\n", err)
+		return nil, nil, false
+	}
+	plan, _ := parseStage1Plan(s1Resp.Text)
+
+	grepTerms := collectGrepTerms(plan.GrepTerms, task)
+	var targetMods []string
+	for _, m := range plan.TargetModules {
+		m = strings.TrimRight(strings.TrimSpace(m), "/")
+		if _, ok := modGroups[m]; ok {
+			targetMods = append(targetMods, m)
+			if len(targetMods) >= 5 {
+				break
+			}
+		}
+	}
+
+	// Ch-B: IDF-weighted literal grep across active source files.
+	grepScores, grepHits := grepActiveFiles(ctx, repoRoot, grepTerms, allSrcFiles, srcSet, manifest)
+	chB := topScoredKeys(grepScores, 12)
+
+	allQueryTokens := tokenizeText(task)
+	for _, gt := range grepTerms {
+		for tok := range tokenizeText(gt) {
+			allQueryTokens[tok] = true
+		}
+	}
+
+	// Ch-C: Module router scoring.
+	chCScores := make(map[string]float64)
+	for rankM, m := range targetMods {
+		modW := 1.0 / (1.0 + 0.25*float64(rankM))
+		for _, f := range modGroups[m] {
+			skel := readCompactSkeleton(repoRoot, f, 20)
+			ov := tokenOverlap(tokenizeText(f+" "+skel), allQueryTokens)
+			gBoost := 0.0
+			if _, ok := grepScores[f]; ok {
+				gBoost = 2.0
+			}
+			chCScores[f] += modW * (1.0 + float64(ov) + gBoost)
+		}
+	}
+	chC := topScoredKeys(chCScores, 12)
+
+	// Ch-E: Dedicated HTTP route/fetch cross-layer expansion.
+	chEScores := make(map[string]float64)
+	flowSeeds := uniqueStrings(append(append(sliceHead(chB, 5), sliceHead(chA, 4)...), sliceHead(chC, 4)...))
+	for rankS, f := range flowSeeds {
+		sw := 1.0 / (1.0 + 0.2*float64(rankS))
+		for _, beRoute := range graph.FEToBE[f] {
+			routesTxt := strings.Join(graph.FileRoutes[beRoute], " ")
+			ovR := tokenOverlap(tokenizeText(beRoute+" "+routesTxt), allQueryTokens)
+			chEScores[beRoute] += sw * (5.0 + 1.5*float64(ovR))
+			for _, svc := range graph.Imports[beRoute] {
+				if manifest.StatusFor(svc) != SurfaceLowActivity && !strings.HasSuffix(svc, "/__init__.py") {
+					skel := readCompactSkeleton(repoRoot, svc, 20)
+					ovS := tokenOverlap(tokenizeText(svc+" "+skel), allQueryTokens)
+					if ovS >= 2 {
+						chEScores[svc] += sw * (2.5 + float64(ovS))
+					}
+				}
+			}
+		}
+		for _, fe := range graph.BEToFE[f] {
+			if manifest.StatusFor(fe) != SurfaceLowActivity {
+				ovF := tokenOverlap(tokenizeText(fe), allQueryTokens)
+				chEScores[fe] += sw * (4.0 + float64(ovF))
+			}
+		}
+	}
+	chE := topScoredKeys(chEScores, 10)
+
+	// Ch-D: Deterministic 1-hop import/callee/caller expansion (with called-symbol tracking near grep hits).
+	chDScores := make(map[string]float64)
+	calledSyms := make(map[string]map[string]bool)
+	seeds1Hop := uniqueStrings(append(append(sliceHead(chB, 8), sliceHead(chA, 6)...), sliceHead(chC, 6)...))
+	for _, f := range seeds1Hop {
+		fDir := path.Dir(f)
+		symMap := graph.SymImports[f]
+		if hits := grepHits[f]; len(hits) > 0 && len(symMap) > 0 {
+			if lines := readFileLines(repoRoot, f); len(lines) > 0 {
+				var win strings.Builder
+				for _, h := range hits {
+					lo := max(0, h.Line-10)
+					hi := min(len(lines), h.Line+10)
+					for i := lo; i < hi; i++ {
+						win.WriteString(lines[i])
+						win.WriteByte('\n')
+					}
+				}
+				winText := win.String()
+				for sym, tgt := range symMap {
+					if len(sym) >= 3 && strings.Contains(winText, sym) {
+						chDScores[tgt] += 10.0
+						if calledSyms[tgt] == nil {
+							calledSyms[tgt] = make(map[string]bool)
+						}
+						calledSyms[tgt][sym] = true
+					}
+				}
+			}
+		}
+		for _, tgt := range graph.Imports[f] {
+			if srcSet[tgt] && manifest.StatusFor(tgt) != SurfaceLowActivity {
+				skel := readCompactSkeleton(repoRoot, tgt, 18)
+				ov := tokenOverlap(tokenizeText(tgt+" "+skel), allQueryTokens)
+				samePkg := 0.0
+				if path.Dir(tgt) == fDir {
+					samePkg = 2.5
+				}
+				chDScores[tgt] += 2.0 + samePkg + 0.8*float64(ov)
+			}
+		}
+		callers := graph.ImportedBy[f]
+		if len(callers) > 8 {
+			callers = callers[:8]
+		}
+		for _, caller := range callers {
+			if srcSet[caller] && manifest.StatusFor(caller) != SurfaceLowActivity {
+				ov := tokenOverlap(tokenizeText(caller), allQueryTokens)
+				samePkg := 0.0
+				if path.Dir(caller) == fDir {
+					samePkg = 1.5
+				}
+				chDScores[caller] += 1.2 + samePkg + 0.6*float64(ov)
+			}
+		}
+	}
+	chD := topScoredKeys(chDScores, 12)
+
+	channels := map[string][]string{
+		"ChA_cc":        chA,
+		"ChB_grep":      chB,
+		"ChC_mod":       chC,
+		"ChD_1hop":      chD,
+		"ChE_http_flow": chE,
+	}
+	pool := mergeRecallPool(channels, maxVerifyPool)
+	if len(pool) == 0 {
+		return nil, nil, false
+	}
+
+	// Stage 2: Build evidence-grounded code-snippet dossier for pool candidates.
+	poolSet := make(map[string]bool, len(pool))
+	for _, f := range pool {
+		poolSet[f] = true
+	}
+
+	var dossiers []string
+	for idx, f := range pool {
+		st := manifest.StatusFor(f)
+		var edgeParts []string
+		if imp := filterInSet(graph.Imports[f], poolSet, 5); len(imp) > 0 {
+			edgeParts = append(edgeParts, "imports: "+strings.Join(imp, ", "))
+		}
+		if by := filterInSet(graph.ImportedBy[f], poolSet, 5); len(by) > 0 {
+			edgeParts = append(edgeParts, "imported_by: "+strings.Join(by, ", "))
+		}
+		if fb := filterInSet(graph.FEToBE[f], poolSet, 4); len(fb) > 0 {
+			edgeParts = append(edgeParts, "fetches_routes_in: "+strings.Join(fb, ", "))
+		}
+		if bf := filterInSet(graph.BEToFE[f], poolSet, 4); len(bf) > 0 {
+			edgeParts = append(edgeParts, "fetched_by: "+strings.Join(bf, ", "))
+		}
+		if cs := sortedKeys(calledSyms[f], 5); len(cs) > 0 {
+			edgeParts = append(edgeParts, "called_syms_near_hit: "+strings.Join(cs, ", "))
+		}
+		edgeStr := ""
+		if len(edgeParts) > 0 {
+			edgeStr = " | " + strings.Join(edgeParts, " ; ")
+		}
+		snip := extractEvidenceSnippet(repoRoot, f, grepHits[f], calledSyms[f], allQueryTokens, 42, 2000)
+		dossiers = append(dossiers, fmt.Sprintf("=== [%d] %s [%s]%s ===\n%s", idx+1, f, st, edgeStr, snip))
+	}
+
+	s2Prompt := fmt.Sprintf(
+		"Issue Description:\n%s\n\n%s\n\n"+
+			"You are Stage 2 (Evidence-Grounded Code Verifier) of a precision code localization system.\n"+
+			"Below are the ONLY candidate source files from Stage 1, with their REAL code snippets and in-pool import/HTTP edges.\n\n"+
+			"DECISION RULES (read carefully):\n"+
+			"1. Put a file in edit ONLY if its code snippet shows concrete evidence that THIS file's logic, route handler, query, data types/schema, or UI rendering MUST be modified to fix/implement the issue. Cite the exact symbol/function and a 1-sentence reason.\n"+
+			"2. ROOT-CAUSE vs CALLER: If File A calls helper fn() defined in File B, check BOTH snippets carefully! If fn() in File B returns the wrong type/format (or is shared across multiple callers), fix the root cause in File B (edit) and put File A in read_only unless File A itself must also change.\n"+
+			"3. CROSS-LAYER COMPLETENESS: If the issue spans multiple layers (e.g. Frontend JS -> Backend HTTP Route -> Service -> Repo/Types), include EVERY layer whose code must change in edit! Trace fetches_routes_in and imports edges carefully.\n"+
+			"4. ACTIVE SURFACE: Never edit a [LOW-ACTIVITY/UNWIRED] shadow directory file when an [ACTIVE-PRIMARY] file implements the live feature.\n"+
+			"5. Drop all unrelated files (do not list them). Be surgical: zero speculative edits, zero missed required layers.\n\n"+
+			"CANDIDATE CODE EVIDENCE:\n%s\n\n"+
+			`Return JSON ONLY: {"edit": [{"path": "...", "symbol": "...", "reason": "..."}], "read_only": ["..."]}`,
+		task, manifest.Summary, strings.Join(dossiers, "\n\n"),
+	)
+
+	s2Resp, err := client.Generate(ctx, llm.Request{Prompt: s2Prompt})
+	if err != nil {
+		warnf(opts.Warn, "cc spec: -verify Stage 2 failed (%v); falling back to Layer-1 deterministic spec\n", err)
+		return nil, nil, false
+	}
+	parsed, err := parseStage2Result(s2Resp.Text, srcSet)
+	if err != nil || len(parsed.Edit) == 0 {
+		warnf(opts.Warn, "cc spec: -verify Stage 2 returned invalid/empty edit set (%v); falling back to Layer-1 deterministic spec\n", err)
+		return nil, nil, false
+	}
+
+	editAnchors := make([]FileAnchor, 0, len(parsed.Edit))
+	editSeen := make(map[string]bool, len(parsed.Edit))
+	for _, item := range parsed.Edit {
+		if editSeen[item.Path] {
+			continue
+		}
+		editSeen[item.Path] = true
+		syms := resolveVerifiedSymbols(symByFile[item.Path], item.Symbol, keywords)
+		reason := strings.TrimSpace(item.Reason)
+		if reason == "" {
+			reason = "verified"
+		}
+		editAnchors = append(editAnchors, FileAnchor{
+			Path:    item.Path,
+			Reason:  reason,
+			Symbols: syms,
+		})
+	}
+
+	var roAnchors []FileAnchor
+	roSeen := make(map[string]bool)
+	for _, p := range parsed.ReadOnly {
+		if editSeen[p] || roSeen[p] {
+			continue
+		}
+		roSeen[p] = true
+		roAnchors = append(roAnchors, FileAnchor{
+			Path:    p,
+			Reason:  "verified-read-only",
+			Symbols: pickSymbolAnchors(symByFile[p], keywords, 2),
+		})
+		if len(roAnchors) >= 5 {
+			break
+		}
+	}
+	return editAnchors, roAnchors, true
+}
+
+// mergeRecallPool performs a monotonic multi-channel union with reserved per-channel quotas
+// followed by RRF backfill up to capN, ensuring no channel crowds out another.
+func mergeRecallPool(channels map[string][]string, capN int) []string {
+	quotas := []struct {
+		name  string
+		quota int
+	}{
+		{"ChB_grep", 8},
+		{"ChD_1hop", 8},
+		{"ChE_http_flow", 7},
+		{"ChC_mod", 6},
+		{"ChA_cc", 7},
+	}
+	var pool []string
+	seen := make(map[string]bool, capN)
+	for _, q := range quotas {
+		list := channels[q.name]
+		for i := 0; i < len(list) && i < q.quota && len(pool) < capN; i++ {
+			f := list[i]
+			if !seen[f] {
+				seen[f] = true
+				pool = append(pool, f)
+			}
+		}
+	}
+	rrf := make(map[string]float64)
+	for _, list := range channels {
+		for idx, f := range list {
+			rrf[f] += 1.0 / (10.0 + float64(idx))
+		}
+	}
+	for _, f := range topScoredKeys(rrf, capN*2) {
+		if len(pool) >= capN {
+			break
+		}
+		if !seen[f] {
+			seen[f] = true
+			pool = append(pool, f)
+		}
+	}
+	return pool
+}
+
+func parseStage1Plan(raw string) (stage1Plan, error) {
+	s := extractJSONObject(raw)
+	var out stage1Plan
+	if err := json.Unmarshal([]byte(s), &out); err != nil {
+		return stage1Plan{}, err
+	}
+	return out, nil
+}
+
+func parseStage2Result(raw string, srcSet map[string]bool) (stage2Result, error) {
+	s := extractJSONObject(raw)
+	var envelope struct {
+		Edit     []json.RawMessage `json:"edit"`
+		ReadOnly []string          `json:"read_only"`
+	}
+	if err := json.Unmarshal([]byte(s), &envelope); err != nil {
+		return stage2Result{}, err
+	}
+	var res stage2Result
+	for _, item := range envelope.Edit {
+		var obj stage2EditItem
+		if json.Unmarshal(item, &obj) == nil && obj.Path != "" {
+			p := sanitizeRepoPath(obj.Path, srcSet)
+			if p != "" {
+				obj.Path = p
+				res.Edit = append(res.Edit, obj)
+			}
+			continue
+		}
+		var str string
+		if json.Unmarshal(item, &str) == nil && str != "" {
+			if p := sanitizeRepoPath(str, srcSet); p != "" {
+				res.Edit = append(res.Edit, stage2EditItem{Path: p})
+			}
+		}
+	}
+	for _, r := range envelope.ReadOnly {
+		if p := sanitizeRepoPath(r, srcSet); p != "" {
+			res.ReadOnly = append(res.ReadOnly, p)
+		}
+	}
+	return res, nil
+}
+
+func extractJSONObject(raw string) string {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, "```") {
+		if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+			s = s[nl+1:]
+		}
+		if end := strings.LastIndex(s, "```"); end >= 0 {
+			s = s[:end]
+		}
+		s = strings.TrimSpace(s)
+	}
+	start := strings.IndexByte(s, '{')
+	end := strings.LastIndexByte(s, '}')
+	if start >= 0 && end > start {
+		return s[start : end+1]
+	}
+	return s
+}
+
+func sanitizeRepoPath(p string, srcSet map[string]bool) string {
+	p = strings.TrimSpace(strings.Trim(p, "`'\""))
+	p = strings.TrimPrefix(filepath.ToSlash(p), "./")
+	if srcSet[p] {
+		return p
+	}
+	return ""
+}
+
+func resolveVerifiedSymbols(fileSyms []state.Symbol, verifiedName string, keywords []string) []SymbolAnchor {
+	var out []SymbolAnchor
+	name := strings.TrimSpace(verifiedName)
+	if name != "" {
+		// Strip trailing () or module prefix if the model included it.
+		name = strings.TrimSuffix(name, "()")
+		if dot := strings.LastIndexByte(name, '.'); dot >= 0 {
+			name = name[dot+1:]
+		}
+		for _, s := range fileSyms {
+			if strings.EqualFold(s.Name, name) {
+				out = append(out, SymbolAnchor{Name: s.Name, Kind: s.Kind, StartLine: s.StartLine, EndLine: s.EndLine})
+				break
+			}
+		}
+	}
+	for _, s := range pickSymbolAnchors(fileSyms, keywords, 3) {
+		dup := false
+		for _, existing := range out {
+			if existing.Name == s.Name && existing.StartLine == s.StartLine {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, s)
+		}
+		if len(out) >= 4 {
+			break
+		}
+	}
+	return out
+}
+
+func grepActiveFiles(
+	ctx context.Context,
+	repoRoot string,
+	terms []string,
+	allSrcFiles []string,
+	srcSet map[string]bool,
+	manifest SurfaceManifest,
+) (map[string]float64, map[string][]grepHit) {
+	scores := make(map[string]float64)
+	hits := make(map[string][]grepHit)
+	N := float64(max(len(allSrcFiles), 1))
+	useGit := dirExists(repoRoot, ".git")
+
+	for _, term := range terms {
+		term = strings.TrimSpace(term)
+		if len(term) < 3 {
+			continue
+		}
+		perFile := make(map[string][]grepHit)
+		if useGit {
+			gctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			cmd := exec.CommandContext(gctx, "git", "-C", repoRoot, "grep", "-I", "-F", "-i", "-n", term)
+			out, _ := cmd.Output()
+			cancel()
+			for _, line := range strings.Split(string(out), "\n") {
+				parts := strings.SplitN(line, ":", 3)
+				if len(parts) != 3 {
+					continue
+				}
+				f := filepath.ToSlash(parts[0])
+				if !srcSet[f] {
+					continue
+				}
+				lno, err := strconv.Atoi(parts[1])
+				if err != nil {
+					continue
+				}
+				if len(perFile[f]) < 3 {
+					perFile[f] = append(perFile[f], grepHit{Line: lno, Term: term, Text: strings.TrimSpace(parts[2])})
+				}
+			}
+		} else {
+			lowTerm := strings.ToLower(term)
+			for _, f := range allSrcFiles {
+				lines := readFileLines(repoRoot, f)
+				for idx, ln := range lines {
+					if strings.Contains(strings.ToLower(ln), lowTerm) {
+						perFile[f] = append(perFile[f], grepHit{Line: idx + 1, Term: term, Text: strings.TrimSpace(ln)})
+						if len(perFile[f]) >= 3 {
+							break
+						}
+					}
+				}
+			}
+		}
+		df := float64(len(perFile))
+		if df == 0 {
+			continue
+		}
+		idf := math.Log((N + 1.0) / (df + 1.0))
+		for f, fhits := range perFile {
+			w := 1.0
+			switch manifest.StatusFor(f) {
+			case SurfaceLowActivity:
+				w = 0.25
+			case SurfaceSecondary:
+				w = 0.7
+			}
+			scores[f] += idf * w * (1.0 + 0.15*float64(len(fhits)-1))
+			hits[f] = append(hits[f], fhits...)
+		}
+	}
+	return scores, hits
+}
+
+func extractEvidenceSnippet(
+	repoRoot, rel string,
+	hits []grepHit,
+	calledSyms map[string]bool,
+	queryTokens map[string]bool,
+	maxLines, maxChars int,
+) string {
+	lines := readFileLines(repoRoot, rel)
+	if len(lines) == 0 {
+		return ""
+	}
+	selected := make(map[int]bool)
+	addWindow := func(center, radius int) {
+		lo := max(1, center-radius)
+		hi := min(len(lines), center+radius)
+		for i := lo; i <= hi && len(selected) < maxLines; i++ {
+			selected[i] = true
+		}
+	}
+	// Priority 1: definitions of symbols called near grep hits.
+	if len(calledSyms) > 0 {
+		for idx, ln := range lines {
+			for sym := range calledSyms {
+				if strings.Contains(ln, "def "+sym) || strings.Contains(ln, "function "+sym) ||
+					strings.Contains(ln, "func "+sym) || strings.Contains(ln, "const "+sym) {
+					addWindow(idx+1, 10)
+				}
+			}
+		}
+	}
+	// Priority 2: grep hit windows.
+	for _, h := range hits {
+		addWindow(h.Line, 5)
+	}
+	// Priority 3: lines matching >=2 query tokens (for Ch-A/Ch-C/Ch-E files without grep hits) and skeleton headers.
+	if len(queryTokens) > 0 {
+		for idx, ln := range lines {
+			if len(selected) >= maxLines {
+				break
+			}
+			if tokenOverlap(tokenizeText(ln), queryTokens) >= 2 {
+				addWindow(idx+1, 2)
+			}
+		}
+	}
+	for idx, ln := range lines {
+		if len(selected) >= maxLines {
+			break
+		}
+		trimmed := strings.TrimSpace(ln)
+		if skeletonLineRe.MatchString(trimmed) {
+			selected[idx+1] = true
+		}
+	}
+	if len(selected) == 0 {
+		for i := 1; i <= len(lines) && i <= maxLines; i++ {
+			selected[i] = true
+		}
+	}
+	var lineNums []int
+	for n := range selected {
+		lineNums = append(lineNums, n)
+	}
+	sort.Ints(lineNums)
+	var b strings.Builder
+	for _, n := range lineNums {
+		row := fmt.Sprintf("%4d: %s\n", n, lines[n-1])
+		if b.Len()+len(row) > maxChars {
+			break
+		}
+		b.WriteString(row)
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func groupByModuleDir(files []string) map[string][]string {
+	groups := make(map[string][]string)
+	for _, f := range files {
+		f = filepath.ToSlash(f)
+		parts := strings.Split(f, "/")
+		mod := "."
+		switch {
+		case len(parts) >= 3:
+			mod = parts[0] + "/" + parts[1]
+		case len(parts) == 2:
+			mod = parts[0]
+		}
+		groups[mod] = append(groups[mod], f)
+	}
+	return groups
+}
+
+func collectGrepTerms(llmTerms []string, task string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(t string) {
+		t = strings.TrimSpace(t)
+		if len(t) < 3 {
+			return
+		}
+		low := strings.ToLower(t)
+		if seen[low] {
+			return
+		}
+		seen[low] = true
+		out = append(out, t)
+	}
+	for _, t := range llmTerms {
+		add(t)
+		if len(out) >= 10 {
+			break
+		}
+	}
+	for _, m := range promptQuoteRe.FindAllStringSubmatch(task, -1) {
+		add(m[1])
+	}
+	for _, m := range promptIdentRe.FindAllString(task, -1) {
+		add(m)
+	}
+	return out
+}
+
+func tokenizeText(s string) map[string]bool {
+	s = camelSplitRe.ReplaceAllString(s, "$1 $2")
+	out := make(map[string]bool)
+	for _, tok := range tokenWordRe.FindAllString(strings.ToLower(s), -1) {
+		for _, part := range strings.Split(tok, "_") {
+			if len(part) >= 3 && !verifyStopword[part] {
+				out[part] = true
+			}
+		}
+		if len(tok) >= 3 && !verifyStopword[tok] {
+			out[tok] = true
+		}
+	}
+	return out
+}
+
+func tokenOverlap(a, b map[string]bool) int {
+	n := 0
+	for k := range a {
+		if b[k] {
+			n++
+		}
+	}
+	return n
+}
+
+func topScoredKeys(m map[string]float64, limit int) []string {
+	type kv struct {
+		k string
+		v float64
+	}
+	arr := make([]kv, 0, len(m))
+	for k, v := range m {
+		arr = append(arr, kv{k, v})
+	}
+	sort.Slice(arr, func(i, j int) bool {
+		if arr[i].v != arr[j].v {
+			return arr[i].v > arr[j].v
+		}
+		return arr[i].k < arr[j].k
+	})
+	if len(arr) > limit {
+		arr = arr[:limit]
+	}
+	out := make([]string, len(arr))
+	for i, x := range arr {
+		out[i] = x.k
+	}
+	return out
+}
+
+func readFileLines(repoRoot, rel string) []string {
+	data, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+	if err != nil || len(data) == 0 {
+		return nil
+	}
+	if len(data) > 256*1024 {
+		data = data[:256*1024]
+	}
+	return strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+}
+
+func readCompactSkeleton(repoRoot, rel string, maxLines int) string {
+	data, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+	if err != nil || len(data) == 0 {
+		return ""
+	}
+	if len(data) > 64*1024 {
+		data = data[:64*1024]
+	}
+	return extractCompactSkeleton(string(data), maxLines)
+}
+
+func sliceHead(s []string, n int) []string {
+	if len(s) <= n {
+		return append([]string(nil), s...)
+	}
+	return append([]string(nil), s[:n]...)
+}
+
+func uniqueStrings(in []string) []string {
+	seen := make(map[string]bool, len(in))
+	var out []string
+	for _, s := range in {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func filterInSet(in []string, set map[string]bool, limit int) []string {
+	var out []string
+	for _, s := range in {
+		if set[s] {
+			out = append(out, s)
+			if len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out
+}
+
+func sortedKeys(m map[string]bool, limit int) []string {
+	var out []string
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+func warnf(w io.Writer, format string, args ...any) {
+	if w != nil {
+		fmt.Fprintf(w, format, args...)
+	}
+}

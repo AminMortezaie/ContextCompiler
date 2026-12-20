@@ -53,14 +53,16 @@ var Tools = []ToolDef{
 		Name:        "cc_spec",
 		Description: "Compile a deterministic Layer-1 spec packet ($0, no LLM) in openspec, speckit, kiro, or json format.",
 		InputSchema: schema(map[string]any{
-			"repo":      prop("string", "repo root (auto-inits .cc/ if missing)"),
-			"context":   prop("string", "explicit context.json path (overrides repo)"),
-			"task":      prop("string", "task description to compile a spec for"),
-			"task_file": prop("string", "read task description from a file"),
-			"budget":    prop("integer", "token budget (default 4000)"),
-			"format":    prop("string", "output format: openspec|speckit|kiro|json (default openspec)"),
-			"out":       prop("string", "write rendered spec to this file instead of returning it"),
-			"out_dir":   prop("string", "write multi-file spec artifacts into this directory"),
+			"repo":         prop("string", "repo root (auto-inits .cc/ if missing)"),
+			"context":      prop("string", "explicit context.json path (overrides repo)"),
+			"task":         prop("string", "task description to compile a spec for"),
+			"task_file":    prop("string", "read task description from a file"),
+			"budget":       prop("integer", "token budget (default 4000)"),
+			"format":       prop("string", "output format: openspec|speckit|kiro|json (default openspec)"),
+			"out":          prop("string", "write rendered spec to this file instead of returning it"),
+			"out_dir":      prop("string", "write multi-file spec artifacts into this directory"),
+			"verify":       prop("boolean", "run Layer-2 Hybrid M5 multi-channel recall + code-snippet verifier (default false)"),
+			"verify_model": prop("string", "model override for verify (default opencode-go/deepseek-v4.1-flash)"),
 		}, "task"),
 	},
 	{
@@ -189,6 +191,8 @@ func callTool(name string, args map[string]any, stdout, stderr *bytes.Buffer) in
 		argv = strFlag(argv, args, "format", "--format")
 		argv = strFlag(argv, args, "out", "--out")
 		argv = strFlag(argv, args, "out_dir", "--out-dir")
+		argv = boolFlag(argv, args, "verify", "--verify")
+		argv = strFlag(argv, args, "verify_model", "--verify-model")
 		return speccmd.Command(argv, stdout, stderr)
 	case "cc_plan":
 		var argv []string
