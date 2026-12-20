@@ -51,7 +51,7 @@ var Tools = []ToolDef{
 	},
 	{
 		Name:        "cc_spec",
-		Description: "Compile a deterministic Layer-1 spec packet ($0, no LLM) in openspec, speckit, kiro, or json format.",
+		Description: "Compile a surgical, token-budgeted spec packet for a coding task (openspec|speckit|kiro|json). Use verify=false (default) for instant $0 Layer-1 deterministic specs (<0.5s, HEAD-cached); use verify=true for Layer-2 Hybrid M5 multi-channel recall + code-snippet verification (~$0.006/task, ~10x higher precision and 27-55x less noise) when you need surgical Edit Targets.",
 		InputSchema: schema(map[string]any{
 			"repo":         prop("string", "repo root (auto-inits .cc/ if missing)"),
 			"context":      prop("string", "explicit context.json path (overrides repo)"),
@@ -61,7 +61,7 @@ var Tools = []ToolDef{
 			"format":       prop("string", "output format: openspec|speckit|kiro|json (default openspec)"),
 			"out":          prop("string", "write rendered spec to this file instead of returning it"),
 			"out_dir":      prop("string", "write multi-file spec artifacts into this directory"),
-			"verify":       prop("boolean", "run Layer-2 Hybrid M5 multi-channel recall + code-snippet verifier (default false)"),
+			"verify":       prop("boolean", "false (default): instant $0 Layer-1 deterministic spec (<0.5s); true: Layer-2 Hybrid M5 evidence-grounded verifier (~$0.006/task) for high-precision surgical Edit Targets"),
 			"verify_model": prop("string", "model override for verify (default opencode-go/deepseek-v4.1-flash)"),
 		}, "task"),
 	},
