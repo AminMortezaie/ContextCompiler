@@ -103,6 +103,7 @@ func renderOpenSpec(pkt SpecPacket) string {
 	writeGuardrails(&b, pkt.Guardrails)
 	writeRepoRules(&b, "## Repo Rules", pkt.RepoRules)
 	writeFileAnchors(&b, "## Edit Targets", pkt.FilesToEdit, pkt.ReadOnlyFiles, pkt.Tests, pkt.Callers, pkt.Callees)
+	writeNewFiles(&b, "## Files to Create", pkt.NewFiles)
 	writeCoupledAssets(&b, "## Coupled Asset / Cache-Bust Chain", pkt.CoupledAssets)
 	writeSurgicalContext(&b, "## Surgical Context", pkt.SurgicalContext)
 	writeTasks(&b, "## Tasks", pkt.Tasks)
@@ -125,6 +126,7 @@ func renderOpenSpecDesign(pkt SpecPacket) string {
 	var b strings.Builder
 	b.WriteString("# Design & Context\n\n")
 	writeFileAnchors(&b, "## Edit Targets", pkt.FilesToEdit, pkt.ReadOnlyFiles, pkt.Tests, pkt.Callers, pkt.Callees)
+	writeNewFiles(&b, "## Files to Create", pkt.NewFiles)
 	writeCoupledAssets(&b, "## Coupled Asset / Cache-Bust Chain", pkt.CoupledAssets)
 	writeSurgicalContext(&b, "## Surgical Context", pkt.SurgicalContext)
 	return b.String()
@@ -139,6 +141,7 @@ func renderSpecKit(pkt SpecPacket) string {
 	writeGuardrails(&b, pkt.Guardrails)
 	writeRepoRules(&b, "## Constitution", pkt.RepoRules)
 	writeFileAnchors(&b, "## Implementation Plan", pkt.FilesToEdit, pkt.ReadOnlyFiles, pkt.Tests, pkt.Callers, pkt.Callees)
+	writeNewFiles(&b, "## Files to Create", pkt.NewFiles)
 	writeCoupledAssets(&b, "## Coupled Assets & Cache-Bust Chain", pkt.CoupledAssets)
 	writeSurgicalContext(&b, "## Surgical Context", pkt.SurgicalContext)
 	writeTasks(&b, "## Tasks", pkt.Tasks)
@@ -161,6 +164,7 @@ func renderSpecKitPlan(pkt SpecPacket) string {
 	var b strings.Builder
 	b.WriteString("# Implementation Plan\n\n")
 	writeFileAnchors(&b, "## Edit Targets", pkt.FilesToEdit, pkt.ReadOnlyFiles, pkt.Tests, pkt.Callers, pkt.Callees)
+	writeNewFiles(&b, "## Files to Create", pkt.NewFiles)
 	writeCoupledAssets(&b, "## Coupled Assets & Cache-Bust Chain", pkt.CoupledAssets)
 	writeSurgicalContext(&b, "## Surgical Context", pkt.SurgicalContext)
 	return b.String()
@@ -178,6 +182,7 @@ func renderKiro(pkt SpecPacket) string {
 	writeGuardrails(&b, pkt.Guardrails)
 	writeRepoRules(&b, "## Steering Rules", pkt.RepoRules)
 	writeFileAnchors(&b, "## Design", pkt.FilesToEdit, pkt.ReadOnlyFiles, pkt.Tests, pkt.Callers, pkt.Callees)
+	writeNewFiles(&b, "## Files to Create", pkt.NewFiles)
 	writeCoupledAssets(&b, "## Coupled Assets & Cache-Bust Chain", pkt.CoupledAssets)
 	writeSurgicalContext(&b, "## Surgical Context", pkt.SurgicalContext)
 	writeTasks(&b, "## Tasks", pkt.Tasks)
@@ -203,6 +208,7 @@ func renderKiroDesign(pkt SpecPacket) string {
 	var b strings.Builder
 	b.WriteString("# Design\n\n")
 	writeFileAnchors(&b, "## Edit Targets", pkt.FilesToEdit, pkt.ReadOnlyFiles, pkt.Tests, pkt.Callers, pkt.Callees)
+	writeNewFiles(&b, "## Files to Create", pkt.NewFiles)
 	writeCoupledAssets(&b, "## Coupled Assets & Cache-Bust Chain", pkt.CoupledAssets)
 	writeSurgicalContext(&b, "## Surgical Context", pkt.SurgicalContext)
 	return b.String()
@@ -301,6 +307,21 @@ func writeFileAnchors(b *strings.Builder, heading string, files, readOnly []File
 		}
 		b.WriteByte('\n')
 	}
+}
+
+func writeNewFiles(b *strings.Builder, heading string, newFiles []NewFileTarget) {
+	if len(newFiles) == 0 {
+		return
+	}
+	b.WriteString(heading + "\n\n")
+	for _, nf := range newFiles {
+		line := "- `" + nf.Path + "`"
+		if nf.Reason != "" {
+			line += " _(" + nf.Reason + ")_"
+		}
+		b.WriteString(line + "\n")
+	}
+	b.WriteByte('\n')
 }
 
 func writeCoupledAssets(b *strings.Builder, heading string, links []AssetLink) {

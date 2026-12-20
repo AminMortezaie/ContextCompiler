@@ -55,6 +55,12 @@ type FileAnchor struct {
 	Symbols []SymbolAnchor `json:"symbols,omitempty"`
 }
 
+// NewFileTarget is a brand-new source file that the task requires creating.
+type NewFileTarget struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason,omitempty"`
+}
+
 // RuleExcerpt is a budget-capped excerpt of a repo rules/constitution file.
 type RuleExcerpt struct {
 	Source  string `json:"source"`
@@ -82,6 +88,7 @@ type SpecPacket struct {
 	SynthesizedBy   string               `json:"synthesized_by,omitempty"`
 	RepoRoot        string               `json:"repo_root"`
 	FilesToEdit     []FileAnchor         `json:"files_to_edit"`
+	NewFiles        []NewFileTarget      `json:"new_files,omitempty"`
 	ReadOnlyFiles   []FileAnchor         `json:"read_only_files,omitempty"`
 	Tests           []string             `json:"tests,omitempty"`
 	Guardrails      []string             `json:"guardrails"`
@@ -205,7 +212,8 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 	}
 
 	allSrcFiles := collectSourceFiles(cf)
-	manifest, flowGraph := LoadOrBuildSurfaceAndFlow(ctx, repoRoot, filepath.Dir(ctxPath), allSrcFiles)
+	manifest, flowGraph, coChangeGraph := LoadOrBuildRepoSignals(ctx, repoRoot, filepath.Dir(ctxPath), allSrcFiles)
+	allowDocs := taskMentionsDocsOrSkills(opts.Task)
 
 	type rankedFile struct {
 		rel   string
@@ -219,6 +227,9 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 			continue
 		}
 		rel := filepath.ToSlash(strings.TrimPrefix(id, "file:"))
+		if !allowDocs && isNonCodeDocOrSkill(rel) {
+			continue
+		}
 		score := auditScore[id]
 		if !isTestFile(rel) && manifest.StatusFor(rel) == SurfaceLowActivity {
 			score *= 0.5
@@ -311,14 +322,29 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 		}
 	}
 
+	const maxVerifyFallbackEditTargets = 3
+	var newFiles []NewFileTarget
 	if opts.Verify {
+		verifySrcFiles := allSrcFiles
+		if !allowDocs {
+			filtered := make([]string, 0, len(allSrcFiles))
+			for _, f := range allSrcFiles {
+				if !isNonCodeDocOrSkill(f) {
+					filtered = append(filtered, f)
+				}
+			}
+			verifySrcFiles = filtered
+		}
 		ccRankedPaths := make([]string, 0, len(srcRanked))
 		for _, rf := range srcRanked {
 			ccRankedPaths = append(ccRankedPaths, rf.rel)
 		}
-		if vEdit, vRO, ok := runHybridVerify(ctx, repoRoot, opts.Task, allSrcFiles, ccRankedPaths, manifest, flowGraph, symByFile, contract.Keywords, opts); ok {
-			filesToEdit = vEdit
-			readOnlyFiles = vRO
+		if vres, ok := runHybridVerify(ctx, repoRoot, opts.Task, verifySrcFiles, ccRankedPaths, manifest, flowGraph, coChangeGraph, symByFile, contract.Keywords, opts); ok {
+			filesToEdit = vres.Edit
+			readOnlyFiles = vres.ReadOnly
+			newFiles = vres.NewFiles
+		} else {
+			filesToEdit = filterDefaultCodeAnchors(filesToEdit, allowDocs, maxVerifyFallbackEditTargets)
 		}
 	}
 
@@ -326,7 +352,7 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 	if surgicalCtx != "" {
 		filesToEdit = keptEdit
 		readOnlyFiles = keptRO
-	} else {
+	} else if len(newFiles) == 0 {
 		surgicalCtx = strings.TrimSpace(compRes.Context)
 	}
 
@@ -343,13 +369,14 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 	verify := buildVerificationContract(repoRoot, editPaths, webScope, allTests)
 	kind := inferTaskKind(opts.Task)
 	guardrails := buildGuardrails(coupled)
-	tasks := buildDeterministicTasks(filesToEdit, coupled, verify)
+	tasks := buildDeterministicTasks(filesToEdit, newFiles, coupled, verify)
 
 	pkt := SpecPacket{
 		Task:            strings.TrimSpace(opts.Task),
 		Kind:            kind,
 		RepoRoot:        repoRoot,
 		FilesToEdit:     filesToEdit,
+		NewFiles:        newFiles,
 		ReadOnlyFiles:   readOnlyFiles,
 		Tests:           allTests,
 		Guardrails:      guardrails,
@@ -1093,7 +1120,7 @@ func buildGuardrails(coupled []AssetLink) []string {
 	return rules
 }
 
-func buildDeterministicTasks(files []FileAnchor, coupled []AssetLink, verify []VerifyCommand) []string {
+func buildDeterministicTasks(files []FileAnchor, newFiles []NewFileTarget, coupled []AssetLink, verify []VerifyCommand) []string {
 	var tasks []string
 	if len(files) > 0 {
 		var targets []string
@@ -1114,8 +1141,18 @@ func buildDeterministicTasks(files []FileAnchor, coupled []AssetLink, verify []V
 			}
 		}
 		tasks = append(tasks, "Inspect and implement the required change in: "+strings.Join(targets, ", "))
-	} else {
+	} else if len(newFiles) == 0 {
 		tasks = append(tasks, "Implement the requested change in the relevant repository modules.")
+	}
+	if len(newFiles) > 0 {
+		paths := make([]string, 0, len(newFiles))
+		for i, nf := range newFiles {
+			if i >= 6 {
+				break
+			}
+			paths = append(paths, nf.Path)
+		}
+		tasks = append(tasks, "Create new source file(s): "+strings.Join(paths, ", "))
 	}
 	var htmlWithBust []string
 	seenHTML := make(map[string]bool)

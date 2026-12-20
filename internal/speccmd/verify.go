@@ -148,9 +148,17 @@ type stage2EditItem struct {
 	Reason string `json:"reason"`
 }
 
+// VerifyResult holds the structured output of Stage-2 verification.
+type VerifyResult struct {
+	Edit     []FileAnchor    `json:"edit"`
+	ReadOnly []FileAnchor    `json:"read_only,omitempty"`
+	NewFiles []NewFileTarget `json:"new_files,omitempty"`
+}
+
 type stage2Result struct {
 	Edit     []stage2EditItem
 	ReadOnly []string
+	NewFiles []NewFileTarget
 }
 
 type grepHit struct {
@@ -160,8 +168,8 @@ type grepHit struct {
 }
 
 // runHybridVerify runs the validated M5 2-stage pipeline:
-// Stage 1: 5-channel conflict-free recall union (cap 36).
-// Stage 2: Evidence-grounded code-snippet verifier returning strict edit/read_only anchors.
+// Stage 1: 6-channel conflict-free recall union including git co-change (cap 36).
+// Stage 2: Evidence-grounded code-snippet verifier returning strict edit/read_only/new_files anchors.
 // On any LLM/parse failure it logs a warning and returns ok=false for Layer-1 fallback.
 func runHybridVerify(
 	ctx context.Context,
@@ -171,17 +179,18 @@ func runHybridVerify(
 	ccRanked []string,
 	manifest SurfaceManifest,
 	graph FlowGraph,
+	cochange CoChangeGraph,
 	symByFile map[string][]state.Symbol,
 	keywords []string,
 	opts Options,
-) ([]FileAnchor, []FileAnchor, bool) {
+) (VerifyResult, bool) {
 	client := opts.VerifyClient
 	if client == nil {
 		var ok bool
 		client, ok = resolveVerifyClient(opts.VerifyModel)
 		if !ok {
 			warnf(opts.Warn, "cc spec: -verify requested but neither opencode nor OPENAI_API_KEY/GROQ_API_KEY is available; falling back to Layer-1 deterministic spec\n")
-			return nil, nil, false
+			return VerifyResult{}, false
 		}
 	}
 
@@ -240,7 +249,7 @@ func runHybridVerify(
 	s1Resp, err := client.Generate(ctx, llm.Request{Prompt: s1Prompt})
 	if err != nil {
 		warnf(opts.Warn, "cc spec: -verify Stage 1 failed (%v); falling back to Layer-1 deterministic spec\n", err)
-		return nil, nil, false
+		return VerifyResult{}, false
 	}
 	plan, _ := parseStage1Plan(s1Resp.Text)
 
@@ -369,16 +378,30 @@ func runHybridVerify(
 	}
 	chD := topScoredKeys(chDScores, 12)
 
+	// Ch-F: Pure-Go git co-change neighbor expansion from top Stage-1 seeds.
+	coSeeds := uniqueStrings(append(append(sliceHead(chB, 4), sliceHead(chA, 3)...), sliceHead(chC, 3)...))
+	if len(coSeeds) > 8 {
+		coSeeds = coSeeds[:8]
+	}
+	activeAllowed := make(map[string]bool, len(srcSet))
+	for f := range srcSet {
+		if manifest.StatusFor(f) != SurfaceLowActivity {
+			activeAllowed[f] = true
+		}
+	}
+	chF := cochange.Expand(coSeeds, activeAllowed, coChangeMaxCandidates)
+
 	channels := map[string][]string{
 		"ChA_cc":        chA,
 		"ChB_grep":      chB,
 		"ChC_mod":       chC,
 		"ChD_1hop":      chD,
 		"ChE_http_flow": chE,
+		"ChF_cochange":  chF,
 	}
 	pool := mergeRecallPool(channels, maxVerifyPool)
 	if len(pool) == 0 {
-		return nil, nil, false
+		return VerifyResult{}, false
 	}
 
 	// Stage 2: Build evidence-grounded code-snippet dossier for pool candidates.
@@ -398,12 +421,12 @@ func runHybridVerify(
 	}
 	if err != nil {
 		warnf(opts.Warn, "cc spec: -verify Stage 2 failed (%v); falling back to Layer-1 deterministic spec\n", err)
-		return nil, nil, false
+		return VerifyResult{}, false
 	}
 	parsed, err := parseStage2Result(s2Resp.Text, srcSet)
-	if err != nil || len(parsed.Edit) == 0 {
+	if err != nil || (len(parsed.Edit) == 0 && len(parsed.NewFiles) == 0) {
 		warnf(opts.Warn, "cc spec: -verify Stage 2 returned invalid/empty edit set (%v); falling back to Layer-1 deterministic spec\n", err)
-		return nil, nil, false
+		return VerifyResult{}, false
 	}
 
 	editAnchors := make([]FileAnchor, 0, len(parsed.Edit))
@@ -441,7 +464,11 @@ func runHybridVerify(
 			break
 		}
 	}
-	return editAnchors, roAnchors, true
+	return VerifyResult{
+		Edit:     editAnchors,
+		ReadOnly: roAnchors,
+		NewFiles: parsed.NewFiles,
+	}, true
 }
 
 // mergeRecallPool performs a monotonic multi-channel union with reserved per-channel quotas
@@ -451,11 +478,12 @@ func mergeRecallPool(channels map[string][]string, capN int) []string {
 		name  string
 		quota int
 	}{
-		{"ChB_grep", 8},
-		{"ChD_1hop", 8},
-		{"ChE_http_flow", 7},
-		{"ChC_mod", 6},
-		{"ChA_cc", 7},
+		{"ChB_grep", 7},
+		{"ChD_1hop", 7},
+		{"ChE_http_flow", 6},
+		{"ChF_cochange", 6},
+		{"ChC_mod", 5},
+		{"ChA_cc", 5},
 	}
 	var pool []string
 	seen := make(map[string]bool, capN)
@@ -501,6 +529,7 @@ func parseStage2Result(raw string, srcSet map[string]bool) (stage2Result, error)
 	var envelope struct {
 		Edit     []json.RawMessage `json:"edit"`
 		ReadOnly []string          `json:"read_only"`
+		NewFiles []json.RawMessage `json:"new_files"`
 	}
 	if err := json.Unmarshal([]byte(s), &envelope); err != nil {
 		return stage2Result{}, err
@@ -528,7 +557,37 @@ func parseStage2Result(raw string, srcSet map[string]bool) (stage2Result, error)
 			res.ReadOnly = append(res.ReadOnly, p)
 		}
 	}
+	newSeen := make(map[string]bool)
+	for _, item := range envelope.NewFiles {
+		var obj NewFileTarget
+		if json.Unmarshal(item, &obj) == nil && obj.Path != "" {
+			if p := sanitizeNewFilePath(obj.Path, srcSet); p != "" && !newSeen[p] {
+				newSeen[p] = true
+				res.NewFiles = append(res.NewFiles, NewFileTarget{Path: p, Reason: strings.TrimSpace(obj.Reason)})
+			}
+			continue
+		}
+		var str string
+		if json.Unmarshal(item, &str) == nil && str != "" {
+			if p := sanitizeNewFilePath(str, srcSet); p != "" && !newSeen[p] {
+				newSeen[p] = true
+				res.NewFiles = append(res.NewFiles, NewFileTarget{Path: p})
+			}
+		}
+	}
 	return res, nil
+}
+
+func sanitizeNewFilePath(p string, srcSet map[string]bool) string {
+	p = strings.TrimSpace(strings.Trim(p, "`'\""))
+	p = strings.TrimPrefix(filepath.ToSlash(p), "./")
+	if p == "" || strings.HasPrefix(p, "/") || strings.Contains(p, "..") || strings.HasSuffix(p, "/") {
+		return ""
+	}
+	if srcSet[p] {
+		return ""
+	}
+	return path.Clean(p)
 }
 
 func extractJSONObject(raw string) string {
@@ -961,11 +1020,12 @@ func buildStage2Prompt(task, surfaceSummary string, dossiers []string) string {
 			"DECISION RULES (read carefully):\n"+
 			"1. Put a file in edit ONLY if its code snippet shows concrete evidence that THIS file's logic, route handler, query, data types/schema, or UI rendering MUST be modified to fix/implement the issue. Cite the exact symbol/function and a 1-sentence reason.\n"+
 			"2. SHARED-HELPER ROOT-CAUSE PRIORITY: When a bug involves formatting, parsing, data conversion, validation, or shared business logic (e.g. a date formatter like formatFriendlyDate in utils.js, or a salary/unit helper like _salary_unit_label in service.py) and BOTH a UI/route caller (e.g. render.js) and the shared helper file appear in the candidate pool, the shared helper file MUST be placed in edit (fixing the root cause once for all callers and unit tests) — NEVER relegate the shared helper to read_only while patching around it in a caller. Put the caller in read_only unless the caller itself also passes wrong arguments or must change its own rendering/wiring.\n"+
-			"3. CROSS-LAYER COMPLETENESS: If the issue spans multiple layers (e.g. Frontend JS -> Backend HTTP Route -> Service -> Repo/Types), include EVERY layer whose code must change in edit! Trace fetches_routes_in and imports edges carefully.\n"+
-			"4. ACTIVE SURFACE: Never edit a [LOW-ACTIVITY/UNWIRED] shadow directory file when an [ACTIVE-PRIMARY] file implements the live feature.\n"+
-			"5. Drop all unrelated files (do not list them). Be surgical: zero speculative edits, zero missed required layers.\n\n"+
+			"3. CROSS-LAYER & COMPANION PROMOTION: If the issue spans multiple layers or coordinated companion files (HTML templates, CSS stylesheets, shared JS/Python helpers, route/handler wiring, repository/service pairs), promote EVERY companion file that must be co-edited into edit — do NOT leave required companion files in read_only. Trace fetches_routes_in and imports edges carefully.\n"+
+			"4. NEW FILES: If the task requires creating brand-new source files (e.g. a new module, script, or package not present in the pool), list them in new_files with a concise path and reason (edit may be empty when only new files are required).\n"+
+			"5. ACTIVE SURFACE: Never edit a [LOW-ACTIVITY/UNWIRED] shadow directory file when an [ACTIVE-PRIMARY] file implements the live feature.\n"+
+			"6. Drop all unrelated files (do not list them). Be surgical: zero speculative edits, zero missed required layers.\n\n"+
 			"CANDIDATE CODE EVIDENCE:\n%s\n\n"+
-			`Return JSON ONLY: {"edit": [{"path": "...", "symbol": "...", "reason": "..."}], "read_only": ["..."]}`,
+			`Return JSON ONLY: {"edit": [{"path": "...", "symbol": "...", "reason": "..."}], "read_only": ["..."], "new_files": [{"path": "...", "reason": "..."}]}`,
 		task, surfaceSummary, strings.Join(dossiers, "\n\n"),
 	)
 }
