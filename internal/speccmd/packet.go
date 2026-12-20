@@ -79,6 +79,7 @@ type SpecPacket struct {
 	SynthesizedBy   string               `json:"synthesized_by,omitempty"`
 	RepoRoot        string               `json:"repo_root"`
 	FilesToEdit     []FileAnchor         `json:"files_to_edit"`
+	ReadOnlyFiles   []FileAnchor         `json:"read_only_files,omitempty"`
 	Tests           []string             `json:"tests,omitempty"`
 	Guardrails      []string             `json:"guardrails"`
 	RepoRules       []RuleExcerpt        `json:"repo_rules,omitempty"`
@@ -200,6 +201,10 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 		}
 	}
 
+	allSrcFiles := collectSourceFiles(cf)
+	manifest := BuildSurfaceManifest(ctx, repoRoot, allSrcFiles)
+	flowGraph := BuildFlowGraph(repoRoot, allSrcFiles)
+
 	type rankedFile struct {
 		rel   string
 		id    string
@@ -211,8 +216,12 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 		if !strings.HasPrefix(id, "file:") {
 			continue
 		}
-		rel := strings.TrimPrefix(id, "file:")
-		rf := rankedFile{rel: rel, id: id, score: auditScore[id], order: idx}
+		rel := filepath.ToSlash(strings.TrimPrefix(id, "file:"))
+		score := auditScore[id]
+		if !isTestFile(rel) && manifest.StatusFor(rel) == SurfaceLowActivity {
+			score *= 0.5
+		}
+		rf := rankedFile{rel: rel, id: id, score: score, order: idx}
 		if isTestFile(rel) {
 			testRanked = append(testRanked, rf)
 		} else {
@@ -230,28 +239,65 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 	sortRanked(srcRanked)
 	sortRanked(testRanked)
 
-	const maxScopeFiles = 12
-	if len(srcRanked) > maxScopeFiles {
-		srcRanked = srcRanked[:maxScopeFiles]
+	const (
+		maxEditTargets = 5
+		maxReadOnly    = 5
+	)
+	editCut := len(srcRanked)
+	if editCut > maxEditTargets {
+		editCut = maxEditTargets
 	}
 	if len(testRanked) > 6 {
 		testRanked = testRanked[:6]
 	}
 
-	filesToEdit := make([]FileAnchor, 0, len(srcRanked))
-	scopedFiles := make([]string, 0, len(srcRanked)+len(testRanked))
-	for _, rf := range srcRanked {
-		scopedFiles = append(scopedFiles, rf.rel)
+	filesToEdit := make([]FileAnchor, 0, editCut)
+	editSet := make(map[string]bool, editCut)
+	for _, rf := range srcRanked[:editCut] {
+		editSet[rf.rel] = true
 		filesToEdit = append(filesToEdit, FileAnchor{
 			Path:    rf.rel,
 			Reason:  auditReason[rf.id],
 			Symbols: pickSymbolAnchors(symByFile[rf.rel], contract.Keywords, 4),
 		})
 	}
+
+	readOnlyFiles := make([]FileAnchor, 0, maxReadOnly)
+	roSet := make(map[string]bool, maxReadOnly)
+	addRO := func(rel, reason string) {
+		rel = filepath.ToSlash(rel)
+		if rel == "" || editSet[rel] || roSet[rel] || len(readOnlyFiles) >= maxReadOnly {
+			return
+		}
+		if manifest.StatusFor(rel) == SurfaceLowActivity {
+			return
+		}
+		roSet[rel] = true
+		readOnlyFiles = append(readOnlyFiles, FileAnchor{
+			Path:    rel,
+			Reason:  reason,
+			Symbols: pickSymbolAnchors(symByFile[rel], contract.Keywords, 2),
+		})
+	}
+	// Prefer 1-hop import and HTTP flow neighbors of Edit Targets, then next ranked files.
+	for _, ef := range filesToEdit {
+		for _, nb := range flowGraph.FEToBE[ef.Path] {
+			addRO(nb, "http-flow")
+		}
+		for _, nb := range flowGraph.BEToFE[ef.Path] {
+			addRO(nb, "http-flow")
+		}
+		for _, nb := range flowGraph.Imports[ef.Path] {
+			addRO(nb, "1-hop-import")
+		}
+	}
+	for _, rf := range srcRanked[editCut:] {
+		addRO(rf.rel, auditReason[rf.id])
+	}
+
 	selectedTests := make([]string, 0, len(testRanked))
 	for _, rf := range testRanked {
 		selectedTests = append(selectedTests, rf.rel)
-		scopedFiles = append(scopedFiles, rf.rel)
 	}
 	if len(filesToEdit) == 0 && len(selectedTests) > 0 {
 		for _, rel := range selectedTests {
@@ -263,11 +309,25 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 		}
 	}
 
+	surgicalCtx, keptEdit, keptRO := packTieredContext(repoRoot, filesToEdit, readOnlyFiles, symByFile, contract.Keywords, compileBudget)
+	if surgicalCtx != "" {
+		filesToEdit = keptEdit
+		readOnlyFiles = keptRO
+	} else {
+		surgicalCtx = strings.TrimSpace(compRes.Context)
+	}
+
+	editPaths := make([]string, 0, len(filesToEdit))
+	for _, f := range filesToEdit {
+		editPaths = append(editPaths, f.Path)
+	}
+	langTests := filterTestsByEditLang(editPaths, selectedTests)
+
 	webScope := primaryWebScope(filesToEdit)
 	coupled := traceCoupledAssets(repoRoot, webScope, cf)
 	callers, callees := collectSymbolNeighbors(filesToEdit, symEdges)
-	allTests := discoverTests(scopedFiles, selectedTests, cf, symEdges)
-	verify := buildVerificationContract(repoRoot, scopedFiles, webScope, allTests)
+	allTests := discoverTests(editPaths, langTests, cf, symEdges)
+	verify := buildVerificationContract(repoRoot, editPaths, webScope, allTests)
 	kind := inferTaskKind(opts.Task)
 	guardrails := buildGuardrails(coupled)
 	tasks := buildDeterministicTasks(filesToEdit, coupled, verify)
@@ -277,13 +337,14 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 		Kind:            kind,
 		RepoRoot:        repoRoot,
 		FilesToEdit:     filesToEdit,
+		ReadOnlyFiles:   readOnlyFiles,
 		Tests:           allTests,
 		Guardrails:      guardrails,
 		RepoRules:       rules,
 		CoupledAssets:   coupled,
 		Callers:         callers,
 		Callees:         callees,
-		SurgicalContext: strings.TrimSpace(compRes.Context),
+		SurgicalContext: surgicalCtx,
 		Tasks:           tasks,
 		Verification:    verify,
 		SelectedIDs:     compRes.SelectedIDs,
@@ -1007,7 +1068,7 @@ func makefileTestTarget(root string) string {
 
 func buildGuardrails(coupled []AssetLink) []string {
 	rules := []string{
-		"Edit only the scoped files listed above unless a compiler or test failure requires touching a direct caller/callee.",
+		"Edit only the Edit Targets listed below unless a compiler or test failure requires touching a direct caller/callee.",
 		"Keep changes minimal and preserve existing public interfaces and unrelated behavior.",
 	}
 	for _, c := range coupled {
@@ -1079,4 +1140,30 @@ func enforceBudget(pkt *SpecPacket, budget int) {
 		target = 40
 	}
 	pkt.SurgicalContext = truncateToTokens(pkt.SurgicalContext, target)
+}
+
+func collectSourceFiles(cf *initproj.ContextFile) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, fi := range cf.Files {
+		p := filepath.ToSlash(fi.Path)
+		if p != "" && !isTestFile(p) && !isFixturePath(p) && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		for _, e := range cf.Entities {
+			if !strings.HasPrefix(e.ID, "file:") {
+				continue
+			}
+			p := filepath.ToSlash(strings.TrimPrefix(e.ID, "file:"))
+			if p != "" && !isTestFile(p) && !isFixturePath(p) && !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
 }
