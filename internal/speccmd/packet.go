@@ -335,7 +335,7 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 			ccRankedPaths = append(ccRankedPaths, rf.rel)
 		}
 		if vres, ok := runHybridVerify(ctx, repoRoot, opts.Task, verifySrcFiles, allTestFiles, ccRankedPaths, manifest, flowGraph, coChangeGraph, symByFile, contract.Keywords, opts); ok {
-			filesToEdit, readOnlyFiles = refineVerifiedEdits(repoRoot, opts.Task, vres.Edit, vres.ReadOnly, flowGraph, coChangeGraph, allowDocs)
+			filesToEdit, readOnlyFiles = refineVerifiedEdits(vres.Edit, vres.ReadOnly, allowDocs)
 			newFiles = vres.NewFiles
 			if len(filesToEdit) == 0 && len(newFiles) == 0 {
 				filesToEdit = consensusFallbackAnchors(opts.Task, ccRankedPaths, verifySrcFiles, manifest, flowGraph, coChangeGraph, allowDocs, maxVerifyFallbackEditTargets, auditReason, symByFile, contract.Keywords)
@@ -1489,14 +1489,7 @@ func rankConsensusCodeFiles(
 	return topScoredKeys(scores, maxKeep)
 }
 
-func refineVerifiedEdits(
-	repoRoot, task string,
-	edit, readOnly []FileAnchor,
-	graph FlowGraph,
-	cochange CoChangeGraph,
-	allowDocs bool,
-) ([]FileAnchor, []FileAnchor) {
-	taskTokens := tokenizeText(task)
+func refineVerifiedEdits(edit, readOnly []FileAnchor, allowDocs bool) ([]FileAnchor, []FileAnchor) {
 	var kept []FileAnchor
 	seen := make(map[string]bool)
 	for _, a := range edit {
@@ -1507,33 +1500,9 @@ func refineVerifiedEdits(
 		kept = append(kept, a)
 	}
 
-	var strong, weak []FileAnchor
-	for _, a := range kept {
-		if hasDirectTaskEvidence(repoRoot, a.Path, taskTokens) {
-			strong = append(strong, a)
-			continue
-		}
-		neighbor := false
-		for _, b := range kept {
-			if b.Path != a.Path && isFlowOrCochangeNeighbor(a.Path, b.Path, graph, cochange) {
-				neighbor = true
-				break
-			}
-		}
-		if neighbor {
-			weak = append(weak, a)
-		} else {
-			strong = append(strong, a)
-		}
-	}
-	if len(strong) == 0 {
-		strong = kept
-		weak = nil
-	}
-
 	roSeen := make(map[string]bool)
-	editSeen := make(map[string]bool, len(strong))
-	for _, a := range strong {
+	editSeen := make(map[string]bool, len(kept))
+	for _, a := range kept {
 		editSeen[a.Path] = true
 	}
 	var ro []FileAnchor
@@ -1553,57 +1522,8 @@ func refineVerifiedEdits(
 	for _, a := range readOnly {
 		addRO(a)
 	}
-	for _, a := range weak {
-		a.Reason = "demoted-weak-neighbor"
-		addRO(a)
-	}
 	if len(ro) > 5 {
 		ro = ro[:5]
 	}
-	return strong, ro
-}
-
-func hasDirectTaskEvidence(repoRoot, rel string, taskTokens map[string]bool) bool {
-	if filenameStemBoost(rel, taskTokens) >= 5 {
-		return true
-	}
-	if tokenOverlap(tokenizeText(rel), taskTokens) >= 1 {
-		return true
-	}
-	skel := readCompactSkeleton(repoRoot, rel, 24)
-	return tokenOverlap(tokenizeText(skel+" "+rel), taskTokens) >= 1
-}
-
-func isFlowOrCochangeNeighbor(a, b string, graph FlowGraph, cochange CoChangeGraph) bool {
-	for _, nb := range graph.Imports[a] {
-		if nb == b {
-			return true
-		}
-	}
-	for _, nb := range graph.ImportedBy[a] {
-		if nb == b {
-			return true
-		}
-	}
-	for _, nb := range graph.FEToBE[a] {
-		if nb == b {
-			return true
-		}
-	}
-	for _, nb := range graph.BEToFE[a] {
-		if nb == b {
-			return true
-		}
-	}
-	for _, e := range cochange.Neighbors[a] {
-		if e.Path == b {
-			return true
-		}
-	}
-	for _, e := range cochange.Neighbors[b] {
-		if e.Path == a {
-			return true
-		}
-	}
-	return false
+	return kept, ro
 }
