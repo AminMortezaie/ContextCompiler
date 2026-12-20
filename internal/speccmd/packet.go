@@ -26,15 +26,18 @@ const DefaultBudget = 4000
 
 // Options configures a deterministic spec compilation pass.
 type Options struct {
-	Repo        string     // repo root (default ".")
-	ContextPath string     // explicit .cc/context.json path (optional)
-	Task        string     // required task description
-	Budget      int        // token budget (default DefaultBudget)
-	Format      string     // openspec | speckit | kiro | json (default openspec)
-	UseLLM      bool       // optional Layer-2 cheap-model prose synthesis (default false)
-	Model       string     // optional model override when UseLLM is true
-	LLMClient   llm.Client // optional injected LLM client (for tests)
-	Warn        io.Writer  // optional warning writer for Layer-2 fallbacks
+	Repo         string     // repo root (default ".")
+	ContextPath  string     // explicit .cc/context.json path (optional)
+	Task         string     // required task description
+	Budget       int        // token budget (default DefaultBudget)
+	Format       string     // openspec | speckit | kiro | json (default openspec)
+	UseLLM       bool       // optional Layer-2 cheap-model prose synthesis (default false)
+	Model        string     // optional model override when UseLLM is true
+	LLMClient    llm.Client // optional injected LLM client (for tests)
+	Verify       bool       // optional Layer-2 Hybrid M5 multi-channel verifier (default false)
+	VerifyModel  string     // optional model override when Verify is true
+	VerifyClient llm.Client // optional injected verifier LLM client (for tests)
+	Warn         io.Writer  // optional warning writer for Layer-2 fallbacks
 }
 
 // SymbolAnchor identifies one relevant code symbol in a file.
@@ -306,6 +309,17 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 				Reason:  auditReason["file:"+rel],
 				Symbols: pickSymbolAnchors(symByFile[rel], contract.Keywords, 4),
 			})
+		}
+	}
+
+	if opts.Verify {
+		ccRankedPaths := make([]string, 0, len(srcRanked))
+		for _, rf := range srcRanked {
+			ccRankedPaths = append(ccRankedPaths, rf.rel)
+		}
+		if vEdit, vRO, ok := runHybridVerify(ctx, repoRoot, opts.Task, allSrcFiles, ccRankedPaths, manifest, flowGraph, symByFile, contract.Keywords, opts); ok {
+			filesToEdit = vEdit
+			readOnlyFiles = vRO
 		}
 	}
 
