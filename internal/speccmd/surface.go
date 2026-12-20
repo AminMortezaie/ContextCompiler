@@ -2,6 +2,7 @@ package speccmd
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -30,9 +31,9 @@ type SurfaceInfo struct {
 
 // SurfaceManifest maps top-level directories to their active-surface status.
 type SurfaceManifest struct {
-	Surfaces map[string]SurfaceInfo
-	ActiveUI []string
-	Summary  string
+	Surfaces map[string]SurfaceInfo `json:"surfaces"`
+	ActiveUI []string               `json:"active_ui"`
+	Summary  string                 `json:"summary"`
 }
 
 // StatusFor returns the active-surface classification for rel.
@@ -192,4 +193,74 @@ func BuildSurfaceManifest(ctx context.Context, repoRoot string, srcFiles []strin
 		ActiveUI: activeUI,
 		Summary:  strings.Join(lines, "\n"),
 	}
+}
+
+const (
+	surfaceFlowCacheVersion = 1
+	surfaceFlowCacheFile    = "surface-flow-cache.json"
+)
+
+type surfaceFlowCache struct {
+	Version  int             `json:"version"`
+	Head     string          `json:"head"`
+	Manifest SurfaceManifest `json:"manifest"`
+	Flow     FlowGraph       `json:"flow"`
+}
+
+func gitHeadSHA(ctx context.Context, repoRoot string) string {
+	if repoRoot == "" {
+		return ""
+	}
+	gctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(gctx, "git", "-C", repoRoot, "rev-parse", "HEAD").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// LoadOrBuildSurfaceAndFlow loads a HEAD-keyed SurfaceManifest + FlowGraph cache
+// from <ccDir>/surface-flow-cache.json when the repository HEAD matches, or builds
+// and atomically refreshes the cache on miss/HEAD change. Non-git repos and
+// unwritable cache directories degrade gracefully with zero errors.
+func LoadOrBuildSurfaceAndFlow(ctx context.Context, repoRoot, ccDir string, srcFiles []string) (SurfaceManifest, FlowGraph) {
+	head := gitHeadSHA(ctx, repoRoot)
+	cachePath := ""
+	if head != "" && ccDir != "" {
+		cachePath = filepath.Join(ccDir, surfaceFlowCacheFile)
+		if raw, err := os.ReadFile(cachePath); err == nil {
+			var cached surfaceFlowCache
+			if json.Unmarshal(raw, &cached) == nil && cached.Version == surfaceFlowCacheVersion && cached.Head == head {
+				return cached.Manifest, cached.Flow
+			}
+		}
+	}
+
+	manifest := BuildSurfaceManifest(ctx, repoRoot, srcFiles)
+	flow := BuildFlowGraph(repoRoot, srcFiles)
+
+	if cachePath != "" {
+		payload, err := json.Marshal(surfaceFlowCache{
+			Version:  surfaceFlowCacheVersion,
+			Head:     head,
+			Manifest: manifest,
+			Flow:     flow,
+		})
+		if err == nil {
+			if tmp, terr := os.CreateTemp(ccDir, ".surface-flow-cache-*.tmp"); terr == nil {
+				tmpName := tmp.Name()
+				_, werr := tmp.Write(payload)
+				cerr := tmp.Close()
+				if werr == nil && cerr == nil {
+					if rerr := os.Rename(tmpName, cachePath); rerr != nil {
+						_ = os.Remove(tmpName)
+					}
+				} else {
+					_ = os.Remove(tmpName)
+				}
+			}
+		}
+	}
+	return manifest, flow
 }
