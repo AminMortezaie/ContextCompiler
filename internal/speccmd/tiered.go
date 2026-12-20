@@ -11,7 +11,19 @@ import (
 	"github.com/aminmortezaie/contextcompiler/internal/tokens"
 )
 
-var skeletonLineRe = regexp.MustCompile(`^(?:def |async def |class |func |type |interface |export |function |async function |const [A-Za-z0-9_]+\s*=|@\w+\.|package |(?:public|protected|private)\b)`)
+var (
+	skeletonLineRe = regexp.MustCompile(`^(?:def |async def |class |func |type |interface |export |function |async function |const [A-Za-z0-9_]+\s*=|@\w+\.|package )`)
+	javaTypeSkelRe = regexp.MustCompile(`^(?:(?:public|protected|private|static|final|abstract|sealed|non-sealed|strictfp)\s+)*(?:class|interface|enum|record)\b`)
+	javaMethSkelRe = regexp.MustCompile(`^(?:(?:public|protected|private|static|final|abstract|synchronized|native|default|strictfp)\s+)*(?:[\w.<>,\[\]?]+\s+)+[A-Za-z_]\w*\s*\(`)
+	javaCtorSkelRe = regexp.MustCompile(`^(?:(?:public|protected|private)\s+)+[A-Z]\w*\s*\(`)
+)
+
+func isSkeletonLine(trimmed string) bool {
+	return skeletonLineRe.MatchString(trimmed) ||
+		javaTypeSkelRe.MatchString(trimmed) ||
+		javaMethSkelRe.MatchString(trimmed) ||
+		javaCtorSkelRe.MatchString(trimmed)
+}
 
 // packTieredContext builds a budget-aware surgical context giving ~75% of budget
 // to full enclosing symbol bodies of Edit Targets (lifting any 42-token cap) and
@@ -209,7 +221,7 @@ func extractCompactSkeleton(content string, maxLines int) string {
 		if trimmed == "" {
 			continue
 		}
-		if skeletonLineRe.MatchString(trimmed) {
+		if isSkeletonLine(trimmed) {
 			if len(trimmed) > 140 {
 				trimmed = trimmed[:140]
 			}
@@ -287,19 +299,36 @@ func filterTestsByEditLang(editPaths, tests []string) []string {
 	return out
 }
 
-var docOrSkillTaskRe = regexp.MustCompile(`(?i)\b(?:docs?|documentation|markdown|readme|skills?|prompts?)\b|\.md\b`)
+var docOrSkillTaskRe = regexp.MustCompile(`(?i)\b(?:docs?|documentation|markdown|readme|skills?|prompts?|blog|article)\b|\.md\b|\.mdx\b`)
 
 // isNonCodeDocOrSkill reports whether rel is a documentation or agent-skill/prompt
 // path that should be excluded from default code Edit Targets and fallback lists.
 func isNonCodeDocOrSkill(rel string) bool {
 	p := strings.ToLower(filepath.ToSlash(rel))
-	if strings.HasSuffix(p, ".md") || strings.HasSuffix(p, ".mdx") {
+	if strings.HasSuffix(p, ".md") || strings.HasSuffix(p, ".mdx") || strings.HasSuffix(p, ".txt") {
 		return true
 	}
-	for _, prefix := range []string{".cursor/skills/", ".claude/", "docs/"} {
+	for _, prefix := range []string{".cursor/", ".claude/", "docs/", "skills/"} {
 		if strings.HasPrefix(p, prefix) || strings.Contains(p, "/"+prefix) {
 			return true
 		}
+	}
+	return false
+}
+
+// isForbiddenEditTarget reports whether rel must stay out of files_to_edit on a
+// normal code task: docs/blog HTML, skills, lockfiles, and test files.
+func isForbiddenEditTarget(rel string) bool {
+	if isTestFile(rel) || isNonCodeDocOrSkill(rel) {
+		return true
+	}
+	p := strings.ToLower(filepath.ToSlash(rel))
+	if coChangeNoiseNames[filepath.Base(p)] {
+		return true
+	}
+	if (strings.HasSuffix(p, ".html") || strings.HasSuffix(p, ".htm")) &&
+		(strings.HasPrefix(p, "engineering/") || strings.Contains(p, "/engineering/")) {
+		return true
 	}
 	return false
 }
@@ -315,7 +344,7 @@ func taskMentionsDocsOrSkills(task string) bool {
 func filterDefaultCodeAnchors(anchors []FileAnchor, allowDocs bool, maxKeep int) []FileAnchor {
 	out := make([]FileAnchor, 0, len(anchors))
 	for _, a := range anchors {
-		if !allowDocs && isNonCodeDocOrSkill(a.Path) {
+		if isTestFile(a.Path) || (!allowDocs && isForbiddenEditTarget(a.Path)) {
 			continue
 		}
 		out = append(out, a)

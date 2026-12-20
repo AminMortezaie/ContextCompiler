@@ -1,13 +1,13 @@
 package speccmd
 
 import (
+	"encoding/json"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
-	"sync"
 )
 
 // FlowGraph stores lightweight deterministic local import and HTTP route/fetch edges.
@@ -69,6 +69,7 @@ func BuildFlowGraph(repoRoot string, srcFiles []string) FlowGraph {
 	}
 
 	goModule := readGoModulePath(repoRoot)
+	tsCfg := readTSConfigPaths(repoRoot)
 
 	impSet := make(map[string]map[string]bool)
 	impBySet := make(map[string]map[string]bool)
@@ -126,13 +127,42 @@ func BuildFlowGraph(repoRoot string, srcFiles []string) FlowGraph {
 	}
 
 	const maxReadBytes = 256 * 1024
-	type fileBlob struct {
-		rel, ext, content string
+	readSrc := func(rel string) string {
+		data, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+		if err != nil || len(data) == 0 {
+			return ""
+		}
+		if len(data) > maxReadBytes {
+			data = data[:maxReadBytes]
+		}
+		return string(data)
 	}
-	blobs := make([]fileBlob, len(srcFiles))
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 8)
-	for i, rel := range srcFiles {
+
+	javaByFQCN := make(map[string]string)
+	javaByPkg := make(map[string][]string)
+	for _, rel := range srcFiles {
+		rel = filepath.ToSlash(rel)
+		if !strings.HasSuffix(strings.ToLower(rel), ".java") {
+			continue
+		}
+		content := readSrc(rel)
+		if content == "" {
+			continue
+		}
+		pkg := javaPackageOf(rel, content)
+		cls := strings.TrimSuffix(path.Base(rel), ".java")
+		fqcn := cls
+		if pkg != "" {
+			fqcn = pkg + "." + cls
+		}
+		javaByFQCN[fqcn] = rel
+		javaByPkg[pkg] = append(javaByPkg[pkg], rel)
+	}
+	for pkg := range javaByPkg {
+		sort.Strings(javaByPkg[pkg])
+	}
+
+	for _, rel := range srcFiles {
 		rel = filepath.ToSlash(rel)
 		ext := strings.ToLower(path.Ext(rel))
 		switch ext {
@@ -140,53 +170,16 @@ func BuildFlowGraph(repoRoot string, srcFiles []string) FlowGraph {
 		default:
 			continue
 		}
-		wg.Add(1)
-		go func(i int, rel, ext string) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			data, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(rel)))
-			if err != nil || len(data) == 0 {
-				return
-			}
-			if len(data) > maxReadBytes {
-				data = data[:maxReadBytes]
-			}
-			blobs[i] = fileBlob{rel: rel, ext: ext, content: string(data)}
-		}(i, rel, ext)
-	}
-	wg.Wait()
-
-	javaByFQCN := make(map[string]string)
-	javaByPkg := make(map[string][]string)
-	for _, b := range blobs {
-		if b.ext != ".java" || b.rel == "" {
+		content := readSrc(rel)
+		if content == "" {
 			continue
 		}
-		pkg := javaPackageOf(b.rel, b.content)
-		cls := strings.TrimSuffix(path.Base(b.rel), ".java")
-		fqcn := cls
-		if pkg != "" {
-			fqcn = pkg + "." + cls
-		}
-		javaByFQCN[fqcn] = b.rel
-		javaByPkg[pkg] = append(javaByPkg[pkg], b.rel)
-	}
-	for pkg := range javaByPkg {
-		sort.Strings(javaByPkg[pkg])
-	}
-
-	for _, b := range blobs {
-		if b.rel == "" {
-			continue
-		}
-		rel, ext, content := b.rel, b.ext, b.content
 		switch ext {
 		case ".py":
 			scanPythonFlow(rel, content, srcSet, addEdge, addSym, addRoute)
 			scanTemplateRefs(rel, content, srcSet, byBase, addEdge)
 		case ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx":
-			scanJSFlow(rel, content, srcSet, byBase, addEdge, addSym, addFetch)
+			scanJSFlow(rel, content, srcSet, byBase, tsCfg, addEdge, addSym, addFetch)
 			scanTemplateRefs(rel, content, srcSet, byBase, addEdge)
 		case ".html", ".htm", ".jinja", ".jinja2", ".tmpl":
 			scanHTMLAssets(rel, content, srcSet, byBase, addEdge)
@@ -194,7 +187,12 @@ func BuildFlowGraph(repoRoot string, srcFiles []string) FlowGraph {
 			if goModule != "" {
 				for _, m := range goImportLineRe.FindAllStringSubmatch(content, -1) {
 					imp := m[1]
-					if strings.HasPrefix(imp, goModule+"/") {
+					switch {
+					case imp == goModule:
+						if tgt, ok := dirGoFile["."]; ok {
+							addEdge(rel, tgt)
+						}
+					case strings.HasPrefix(imp, goModule+"/"):
 						sub := strings.TrimPrefix(imp, goModule+"/")
 						if tgt, ok := dirGoFile[sub]; ok {
 							addEdge(rel, tgt)
@@ -365,20 +363,41 @@ func scanPythonFlow(rel, content string, srcSet map[string]bool, addEdge func(st
 	}
 }
 
-func scanJSFlow(rel, content string, srcSet map[string]bool, byBase map[string][]string, addEdge func(string, string), addSym func(string, string, string), addFetch func(string, string)) {
+func scanJSFlow(rel, content string, srcSet map[string]bool, byBase map[string][]string, tsCfg tsPathConfig, addEdge func(string, string), addSym func(string, string, string), addFetch func(string, string)) {
 	baseDir := path.Dir(rel)
+	tryJS := func(cand string) string {
+		cand = path.Clean(cand)
+		if cand == "." || strings.HasPrefix(cand, "..") {
+			return ""
+		}
+		if srcSet[cand] {
+			return cand
+		}
+		for _, ext := range []string{".js", ".ts", ".tsx", ".jsx", ".mjs", "/index.js", "/index.ts", "/index.tsx"} {
+			if srcSet[cand+ext] {
+				return cand + ext
+			}
+		}
+		return ""
+	}
 	resolveJS := func(spec string) string {
 		if strings.HasPrefix(spec, ".") || strings.HasPrefix(spec, "/") {
 			cand := strings.TrimLeft(spec, "/")
 			if strings.HasPrefix(spec, ".") {
 				cand = path.Clean(path.Join(baseDir, spec))
 			}
-			if srcSet[cand] {
-				return cand
+			if tgt := tryJS(cand); tgt != "" {
+				return tgt
 			}
-			for _, ext := range []string{".js", ".ts", ".tsx", ".jsx", "/index.js", "/index.ts", "/index.tsx"} {
-				if srcSet[cand+ext] {
-					return cand + ext
+		}
+		if tgt := resolveTSAlias(spec, tsCfg, tryJS); tgt != "" {
+			return tgt
+		}
+		if strings.HasPrefix(spec, "@/") {
+			rest := strings.TrimPrefix(spec, "@/")
+			for _, root := range []string{"", "src/", "app/"} {
+				if tgt := tryJS(root + rest); tgt != "" {
+					return tgt
 				}
 			}
 		}
@@ -497,6 +516,75 @@ func readGoModulePath(repoRoot string) string {
 		}
 	}
 	return ""
+}
+
+type tsPathConfig struct {
+	baseURL string
+	aliases [][2]string // prefix -> replacement dir, e.g. "@/" -> "src/"
+}
+
+func readTSConfigPaths(repoRoot string) tsPathConfig {
+	data, err := os.ReadFile(filepath.Join(repoRoot, "tsconfig.json"))
+	if err != nil {
+		return tsPathConfig{}
+	}
+	var raw struct {
+		CompilerOptions struct {
+			BaseURL string              `json:"baseUrl"`
+			Paths   map[string][]string `json:"paths"`
+		} `json:"compilerOptions"`
+	}
+	if json.Unmarshal(stripJSONLineComments(data), &raw) != nil {
+		return tsPathConfig{}
+	}
+	cfg := tsPathConfig{baseURL: strings.Trim(filepath.ToSlash(raw.CompilerOptions.BaseURL), "/")}
+	if cfg.baseURL == "." {
+		cfg.baseURL = ""
+	}
+	for alias, targets := range raw.CompilerOptions.Paths {
+		if len(targets) == 0 {
+			continue
+		}
+		from := strings.TrimSuffix(alias, "*")
+		to := strings.TrimSuffix(filepath.ToSlash(targets[0]), "*")
+		to = strings.TrimPrefix(to, "./")
+		if cfg.baseURL != "" && !strings.HasPrefix(to, cfg.baseURL+"/") && to != cfg.baseURL {
+			to = path.Join(cfg.baseURL, to)
+		}
+		if from != "" && to != "" {
+			cfg.aliases = append(cfg.aliases, [2]string{from, to})
+		}
+	}
+	sort.Slice(cfg.aliases, func(i, j int) bool {
+		return len(cfg.aliases[i][0]) > len(cfg.aliases[j][0])
+	})
+	return cfg
+}
+
+func resolveTSAlias(spec string, cfg tsPathConfig, tryJS func(string) string) string {
+	for _, a := range cfg.aliases {
+		if strings.HasPrefix(spec, a[0]) {
+			if tgt := tryJS(a[1] + strings.TrimPrefix(spec, a[0])); tgt != "" {
+				return tgt
+			}
+		}
+	}
+	return ""
+}
+
+func stripJSONLineComments(data []byte) []byte {
+	lines := strings.Split(string(data), "\n")
+	for i, ln := range lines {
+		trim := strings.TrimSpace(ln)
+		if strings.HasPrefix(trim, "//") {
+			lines[i] = ""
+			continue
+		}
+		if idx := strings.Index(ln, "//"); idx >= 0 && !strings.Contains(ln[:idx], "://") {
+			lines[i] = ln[:idx]
+		}
+	}
+	return []byte(strings.Join(lines, "\n"))
 }
 
 func normRoute(r string) string {

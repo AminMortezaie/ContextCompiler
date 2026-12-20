@@ -861,6 +861,53 @@ func extractEvidenceSnippet(
 	if len(lines) == 0 {
 		return ""
 	}
+	if maxLines <= 0 {
+		maxLines = stage2SnippetLines
+	}
+	if maxChars <= 0 {
+		maxChars = stage2SnippetChars
+	}
+
+	grepAt := make(map[int]bool, len(hits))
+	for _, h := range hits {
+		grepAt[h.Line] = true
+	}
+
+	type scoredLine struct {
+		line, score int
+	}
+	var centers []scoredLine
+	for idx, ln := range lines {
+		n := idx + 1
+		trimmed := strings.TrimSpace(ln)
+		score := tokenOverlap(tokenizeText(ln), queryTokens) * 3
+		if grepAt[n] {
+			score += 8
+		}
+		if len(calledSyms) > 0 {
+			for sym := range calledSyms {
+				if strings.Contains(ln, "def "+sym) || strings.Contains(ln, "function "+sym) ||
+					strings.Contains(ln, "func "+sym) || strings.Contains(ln, "const "+sym) ||
+					(strings.Contains(ln, sym+"(") && (strings.Contains(ln, "public ") || strings.Contains(ln, "private ") || strings.Contains(ln, "protected ") || strings.Contains(ln, "void ") || strings.Contains(ln, "static "))) {
+					score += 10
+					break
+				}
+			}
+		}
+		if isImportBoilerplate(trimmed) {
+			score -= 6
+		}
+		if score > 0 {
+			centers = append(centers, scoredLine{n, score})
+		}
+	}
+	sort.Slice(centers, func(i, j int) bool {
+		if centers[i].score != centers[j].score {
+			return centers[i].score > centers[j].score
+		}
+		return centers[i].line < centers[j].line
+	})
+
 	selected := make(map[int]bool)
 	addWindow := func(center, radius int) {
 		lo := max(1, center-radius)
@@ -869,40 +916,34 @@ func extractEvidenceSnippet(
 			selected[i] = true
 		}
 	}
-	// Priority 1: definitions of symbols called near grep hits.
-	if len(calledSyms) > 0 {
-		for idx, ln := range lines {
-			for sym := range calledSyms {
-				if strings.Contains(ln, "def "+sym) || strings.Contains(ln, "function "+sym) ||
-					strings.Contains(ln, "func "+sym) || strings.Contains(ln, "const "+sym) ||
-					(strings.Contains(ln, sym+"(") && (strings.Contains(ln, "public ") || strings.Contains(ln, "private ") || strings.Contains(ln, "protected ") || strings.Contains(ln, "void ") || strings.Contains(ln, "static "))) {
-					addWindow(idx+1, 10)
-				}
-			}
+	for _, c := range centers {
+		if len(selected) >= maxLines {
+			break
+		}
+		addWindow(c.line, 4)
+	}
+
+	sigBudget := maxChars / 3
+	if sigBudget < 180 {
+		sigBudget = min(180, maxChars)
+	}
+	skel := extractCompactSkeleton(strings.Join(lines, "\n"), 8)
+	head := ""
+	if skel != "" {
+		head = "signatures:\n" + skel
+		if len(head) > sigBudget {
+			head = head[:sigBudget]
 		}
 	}
-	// Priority 2: grep hit windows.
-	for _, h := range hits {
-		addWindow(h.Line, 5)
-	}
-	// Priority 3: lines matching >=2 query tokens (for Ch-A/Ch-C/Ch-E files without grep hits) and skeleton headers.
-	if len(queryTokens) > 0 {
+
+	if len(selected) == 0 {
 		for idx, ln := range lines {
 			if len(selected) >= maxLines {
 				break
 			}
-			if tokenOverlap(tokenizeText(ln), queryTokens) >= 2 {
-				addWindow(idx+1, 2)
+			if isSkeletonLine(strings.TrimSpace(ln)) {
+				selected[idx+1] = true
 			}
-		}
-	}
-	for idx, ln := range lines {
-		if len(selected) >= maxLines {
-			break
-		}
-		trimmed := strings.TrimSpace(ln)
-		if skeletonLineRe.MatchString(trimmed) {
-			selected[idx+1] = true
 		}
 	}
 	if len(selected) == 0 {
@@ -910,46 +951,45 @@ func extractEvidenceSnippet(
 			selected[i] = true
 		}
 	}
+
 	var lineNums []int
 	for n := range selected {
 		lineNums = append(lineNums, n)
 	}
 	sort.Ints(lineNums)
+	remain := maxChars - len(head)
+	if head != "" {
+		remain--
+	}
+	if remain < 0 {
+		remain = 0
+	}
 	var b strings.Builder
 	for _, n := range lineNums {
 		row := fmt.Sprintf("%4d: %s\n", n, lines[n-1])
-		if b.Len()+len(row) > maxChars {
+		if b.Len()+len(row) > remain {
 			break
 		}
 		b.WriteString(row)
 	}
 	evidence := strings.TrimRight(b.String(), "\n")
-	skel := extractCompactSkeleton(strings.Join(lines, "\n"), 12)
-	if skel == "" {
+	switch {
+	case head == "":
 		return evidence
-	}
-	head := "signatures:\n" + skel
-	if evidence == "" {
-		if len(head) > maxChars {
-			return head[:maxChars]
-		}
+	case evidence == "":
 		return head
+	default:
+		return head + "\n" + evidence
 	}
-	combined := head + "\n" + evidence
-	if len(combined) <= maxChars {
-		return combined
-	}
-	remain := maxChars - len(head) - 1
-	if remain < 0 {
-		if len(head) > maxChars {
-			return head[:maxChars]
-		}
-		return head
-	}
-	if remain > len(evidence) {
-		remain = len(evidence)
-	}
-	return head + "\n" + evidence[:remain]
+}
+
+func isImportBoilerplate(trimmed string) bool {
+	return strings.HasPrefix(trimmed, "import ") ||
+		strings.HasPrefix(trimmed, "from ") ||
+		strings.HasPrefix(trimmed, "package ") ||
+		strings.HasPrefix(trimmed, "#include") ||
+		strings.HasPrefix(trimmed, "using ") ||
+		strings.HasPrefix(trimmed, "require(")
 }
 
 func groupByModuleDir(files []string) map[string][]string {
@@ -1173,12 +1213,14 @@ func buildStage2Prompt(task, surfaceSummary string, dossiers []string) string {
 		"Issue:\n%s\n\n%s\n\n"+
 			"Stage 2 verifier. Candidates below are the only files you may select. Use the [n] index.\n"+
 			"Rules:\n"+
-			"1. edit only files whose snippet shows the logic/handler/query/schema/UI that must change. reason: <=8 words.\n"+
+			"1. edit ONLY files whose code MUST be modified to complete the task. Each reason must name the specific function/class/route/logic change. reason: <=8 words.\n"+
 			"2. SHARED-HELPER ROOT-CAUSE PRIORITY: When a bug involves formatting, parsing, data conversion, validation, or shared business logic and BOTH a caller and the shared helper file appear in the candidate pool, the shared helper file MUST be placed in edit — NEVER relegate the shared helper to read_only while patching around it in a caller.\n"+
-			"3. CROSS-LAYER & COMPANION PROMOTION: promote every companion that must be co-edited (handler/service/repository, template, CSS/JS). Trace imports and fetches_routes_in.\n"+
-			"4. new_files only for paths that do not exist yet.\n"+
-			"5. Never edit [LOW-ACTIVITY/UNWIRED] files when an [ACTIVE-PRIMARY] file implements the live feature.\n"+
-			"6. Tests stay out of edit. Drop unrelated files.\n\n"+
+			"3. read_only: files that only define shared types/schemas, call/consume the target, provide config constants, or are read-only references. Do NOT put those in edit.\n"+
+			"4. Prefer 1-3 high-confidence edit files. Never pad up to 5. Never add speculative siblings or co-change/flow neighbors without snippet evidence they must change.\n"+
+			"5. CROSS-LAYER: promote a companion into edit ONLY when its snippet shows it must be co-edited. Weak neighbors stay read_only. Trace imports and fetches_routes_in.\n"+
+			"6. new_files only for paths that do not exist yet.\n"+
+			"7. Never edit [LOW-ACTIVITY/UNWIRED] files when an [ACTIVE-PRIMARY] file implements the live feature.\n"+
+			"8. Tests, docs, markdown, and blog HTML stay out of edit. Drop unrelated files.\n\n"+
 			"%s\n\n"+
 			`Return JSON ONLY: {"edit":[{"i":1,"reason":"short"}],"read_only":[2],"new_files":[{"path":"...","reason":"short"}]}`,
 		task, surfaceSummary, strings.Join(dossiers, "\n\n"),
