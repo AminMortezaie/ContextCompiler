@@ -73,6 +73,7 @@ var alwaysSkipDirs = map[string]bool{
 var defaultNoiseDirs = map[string]bool{
 	"_next": true, "node_modules": true, ".next": true,
 	"dist": true, "build": true, "__pycache__": true,
+	"target": true, "out": true, ".gradle": true, ".mvn": true, ".venv": true,
 }
 
 var defaultLockfiles = map[string]bool{
@@ -246,6 +247,8 @@ func langOf(path string) string {
 		return "javascript"
 	case ".ts", ".tsx":
 		return "typescript"
+	case ".java":
+		return "java"
 	case ".html", ".htm":
 		return "html"
 	default:

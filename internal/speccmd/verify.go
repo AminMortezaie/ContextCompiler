@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aminmortezaie/contextcompiler/internal/llm"
@@ -144,6 +145,7 @@ type stage1Plan struct {
 
 type stage2EditItem struct {
 	Path   string `json:"path"`
+	Index  int    `json:"i"`
 	Symbol string `json:"symbol"`
 	Reason string `json:"reason"`
 }
@@ -176,6 +178,7 @@ func runHybridVerify(
 	repoRoot string,
 	task string,
 	allSrcFiles []string,
+	testFiles []string,
 	ccRanked []string,
 	manifest SurfaceManifest,
 	graph FlowGraph,
@@ -405,6 +408,7 @@ func runHybridVerify(
 		"ChG_stem":      chG,
 	}
 	pool := mergeRecallPool(channels, maxVerifyPool)
+	pool = injectPairedSources(opts.Task, pool, testFiles, srcSet, maxVerifyPool)
 	if len(pool) == 0 {
 		return VerifyResult{}, false
 	}
@@ -428,11 +432,12 @@ func runHybridVerify(
 		warnf(opts.Warn, "cc spec: -verify Stage 2 failed (%v); falling back to Layer-1 deterministic spec\n", err)
 		return VerifyResult{}, false
 	}
-	parsed, err := parseStage2Result(s2Resp.Text, srcSet)
+	parsed, err := parseStage2Result(s2Resp.Text, srcSet, pool)
 	if err != nil || (len(parsed.Edit) == 0 && len(parsed.NewFiles) == 0) {
 		warnf(opts.Warn, "cc spec: -verify Stage 2 returned invalid/empty edit set (%v); falling back to Layer-1 deterministic spec\n", err)
 		return VerifyResult{}, false
 	}
+	parsed = remapParsedTests(parsed, srcSet)
 
 	editAnchors := make([]FileAnchor, 0, len(parsed.Edit))
 	editSeen := make(map[string]bool, len(parsed.Edit))
@@ -442,7 +447,7 @@ func runHybridVerify(
 		}
 		editSeen[item.Path] = true
 		syms := resolveVerifiedSymbols(symByFile[item.Path], item.Symbol, keywords)
-		reason := strings.TrimSpace(item.Reason)
+		reason := clipReason(item.Reason)
 		if reason == "" {
 			reason = "verified"
 		}
@@ -530,11 +535,11 @@ func parseStage1Plan(raw string) (stage1Plan, error) {
 	return out, nil
 }
 
-func parseStage2Result(raw string, srcSet map[string]bool) (stage2Result, error) {
+func parseStage2Result(raw string, srcSet map[string]bool, pool []string) (stage2Result, error) {
 	s := extractJSONObject(raw)
 	var envelope struct {
 		Edit     []json.RawMessage `json:"edit"`
-		ReadOnly []string          `json:"read_only"`
+		ReadOnly []json.RawMessage `json:"read_only"`
 		NewFiles []json.RawMessage `json:"new_files"`
 	}
 	if err := json.Unmarshal([]byte(s), &envelope); err != nil {
@@ -543,24 +548,42 @@ func parseStage2Result(raw string, srcSet map[string]bool) (stage2Result, error)
 	var res stage2Result
 	for _, item := range envelope.Edit {
 		var obj stage2EditItem
-		if json.Unmarshal(item, &obj) == nil && obj.Path != "" {
-			p := sanitizeRepoPath(obj.Path, srcSet)
+		if json.Unmarshal(item, &obj) == nil && (obj.Path != "" || obj.Index > 0) {
+			p := resolveStage2Ref(obj.Path, obj.Index, pool, srcSet)
 			if p != "" {
 				obj.Path = p
+				obj.Reason = clipReason(obj.Reason)
 				res.Edit = append(res.Edit, obj)
+			}
+			continue
+		}
+		var idx int
+		if json.Unmarshal(item, &idx) == nil && idx > 0 {
+			if p := resolveStage2Ref("", idx, pool, srcSet); p != "" {
+				res.Edit = append(res.Edit, stage2EditItem{Path: p})
 			}
 			continue
 		}
 		var str string
 		if json.Unmarshal(item, &str) == nil && str != "" {
-			if p := sanitizeRepoPath(str, srcSet); p != "" {
+			if p := resolveStage2Ref(str, 0, pool, srcSet); p != "" {
 				res.Edit = append(res.Edit, stage2EditItem{Path: p})
 			}
 		}
 	}
-	for _, r := range envelope.ReadOnly {
-		if p := sanitizeRepoPath(r, srcSet); p != "" {
-			res.ReadOnly = append(res.ReadOnly, p)
+	for _, item := range envelope.ReadOnly {
+		var str string
+		if json.Unmarshal(item, &str) == nil && str != "" {
+			if p := resolveStage2Ref(str, 0, pool, srcSet); p != "" {
+				res.ReadOnly = append(res.ReadOnly, p)
+			}
+			continue
+		}
+		var idx int
+		if json.Unmarshal(item, &idx) == nil && idx > 0 {
+			if p := resolveStage2Ref("", idx, pool, srcSet); p != "" {
+				res.ReadOnly = append(res.ReadOnly, p)
+			}
 		}
 	}
 	newSeen := make(map[string]bool)
@@ -622,6 +645,100 @@ func sanitizeRepoPath(p string, srcSet map[string]bool) string {
 		return p
 	}
 	return ""
+}
+
+func resolveStage2Ref(rawPath string, index int, pool []string, srcSet map[string]bool) string {
+	p := strings.TrimSpace(rawPath)
+	if p == "" && index > 0 && index <= len(pool) {
+		p = pool[index-1]
+	}
+	if p == "" {
+		return ""
+	}
+	if isTestFile(p) {
+		if src := pairTestToSource(p, srcSet); src != "" {
+			p = src
+		}
+	}
+	return sanitizeRepoPath(p, srcSet)
+}
+
+func clipReason(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if i := strings.IndexAny(s, ".\n"); i >= 0 {
+		s = strings.TrimSpace(s[:i])
+	}
+	if len(s) > 80 {
+		s = strings.TrimSpace(s[:80])
+	}
+	return s
+}
+
+func injectPairedSources(task string, pool, testFiles []string, srcSet map[string]bool, capN int) []string {
+	var paired []string
+	seen := make(map[string]bool)
+	add := func(src string) {
+		if src == "" || seen[src] || !srcSet[src] {
+			return
+		}
+		seen[src] = true
+		paired = append(paired, src)
+	}
+	for _, t := range testsMentionedInTask(task, testFiles) {
+		add(pairTestToSource(t, srcSet))
+	}
+	for _, f := range pool {
+		if isTestFile(f) {
+			add(pairTestToSource(f, srcSet))
+		}
+	}
+	if len(paired) == 0 {
+		return pool
+	}
+	out := uniqueStrings(append(paired, pool...))
+	if capN > 0 && len(out) > capN {
+		out = out[:capN]
+	}
+	return out
+}
+
+func remapParsedTests(parsed stage2Result, srcSet map[string]bool) stage2Result {
+	remap := func(p string) string {
+		if isTestFile(p) {
+			if src := pairTestToSource(p, srcSet); src != "" {
+				return src
+			}
+			return ""
+		}
+		return p
+	}
+	var edit []stage2EditItem
+	seen := make(map[string]bool)
+	for _, item := range parsed.Edit {
+		p := remap(item.Path)
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		item.Path = p
+		edit = append(edit, item)
+	}
+	parsed.Edit = edit
+	var ro []string
+	roSeen := make(map[string]bool)
+	for _, p := range parsed.ReadOnly {
+		p = remap(p)
+		if p == "" || seen[p] || roSeen[p] {
+			continue
+		}
+		roSeen[p] = true
+		ro = append(ro, p)
+	}
+	parsed.ReadOnly = ro
+	return parsed
 }
 
 func resolveVerifiedSymbols(fileSyms []state.Symbol, verifiedName string, keywords []string) []SymbolAnchor {
@@ -757,7 +874,8 @@ func extractEvidenceSnippet(
 		for idx, ln := range lines {
 			for sym := range calledSyms {
 				if strings.Contains(ln, "def "+sym) || strings.Contains(ln, "function "+sym) ||
-					strings.Contains(ln, "func "+sym) || strings.Contains(ln, "const "+sym) {
+					strings.Contains(ln, "func "+sym) || strings.Contains(ln, "const "+sym) ||
+					(strings.Contains(ln, sym+"(") && (strings.Contains(ln, "public ") || strings.Contains(ln, "private ") || strings.Contains(ln, "protected ") || strings.Contains(ln, "void ") || strings.Contains(ln, "static "))) {
 					addWindow(idx+1, 10)
 				}
 			}
@@ -805,7 +923,33 @@ func extractEvidenceSnippet(
 		}
 		b.WriteString(row)
 	}
-	return strings.TrimRight(b.String(), "\n")
+	evidence := strings.TrimRight(b.String(), "\n")
+	skel := extractCompactSkeleton(strings.Join(lines, "\n"), 12)
+	if skel == "" {
+		return evidence
+	}
+	head := "signatures:\n" + skel
+	if evidence == "" {
+		if len(head) > maxChars {
+			return head[:maxChars]
+		}
+		return head
+	}
+	combined := head + "\n" + evidence
+	if len(combined) <= maxChars {
+		return combined
+	}
+	remain := maxChars - len(head) - 1
+	if remain < 0 {
+		if len(head) > maxChars {
+			return head[:maxChars]
+		}
+		return head
+	}
+	if remain > len(evidence) {
+		remain = len(evidence)
+	}
+	return head + "\n" + evidence[:remain]
 }
 
 func groupByModuleDir(files []string) map[string][]string {
@@ -989,49 +1133,54 @@ func buildStage2Dossiers(
 	allQueryTokens map[string]bool,
 	maxLines, maxChars int,
 ) []string {
-	dossiers := make([]string, 0, len(pool))
+	dossiers := make([]string, len(pool))
+	var wg sync.WaitGroup
 	for idx, f := range pool {
-		st := manifest.StatusFor(f)
-		var edgeParts []string
-		if imp := filterInSet(graph.Imports[f], poolSet, 5); len(imp) > 0 {
-			edgeParts = append(edgeParts, "imports: "+strings.Join(imp, ", "))
-		}
-		if by := filterInSet(graph.ImportedBy[f], poolSet, 5); len(by) > 0 {
-			edgeParts = append(edgeParts, "imported_by: "+strings.Join(by, ", "))
-		}
-		if fb := filterInSet(graph.FEToBE[f], poolSet, 4); len(fb) > 0 {
-			edgeParts = append(edgeParts, "fetches_routes_in: "+strings.Join(fb, ", "))
-		}
-		if bf := filterInSet(graph.BEToFE[f], poolSet, 4); len(bf) > 0 {
-			edgeParts = append(edgeParts, "fetched_by: "+strings.Join(bf, ", "))
-		}
-		if cs := sortedKeys(calledSyms[f], 5); len(cs) > 0 {
-			edgeParts = append(edgeParts, "called_syms_near_hit: "+strings.Join(cs, ", "))
-		}
-		edgeStr := ""
-		if len(edgeParts) > 0 {
-			edgeStr = " | " + strings.Join(edgeParts, " ; ")
-		}
-		snip := extractEvidenceSnippet(repoRoot, f, grepHits[f], calledSyms[f], allQueryTokens, maxLines, maxChars)
-		dossiers = append(dossiers, fmt.Sprintf("=== [%d] %s [%s]%s ===\n%s", idx+1, f, st, edgeStr, snip))
+		wg.Add(1)
+		go func(idx int, f string) {
+			defer wg.Done()
+			st := manifest.StatusFor(f)
+			var edgeParts []string
+			if imp := filterInSet(graph.Imports[f], poolSet, 5); len(imp) > 0 {
+				edgeParts = append(edgeParts, "imports: "+strings.Join(imp, ", "))
+			}
+			if by := filterInSet(graph.ImportedBy[f], poolSet, 5); len(by) > 0 {
+				edgeParts = append(edgeParts, "imported_by: "+strings.Join(by, ", "))
+			}
+			if fb := filterInSet(graph.FEToBE[f], poolSet, 4); len(fb) > 0 {
+				edgeParts = append(edgeParts, "fetches_routes_in: "+strings.Join(fb, ", "))
+			}
+			if bf := filterInSet(graph.BEToFE[f], poolSet, 4); len(bf) > 0 {
+				edgeParts = append(edgeParts, "fetched_by: "+strings.Join(bf, ", "))
+			}
+			if cs := sortedKeys(calledSyms[f], 5); len(cs) > 0 {
+				edgeParts = append(edgeParts, "called_syms_near_hit: "+strings.Join(cs, ", "))
+			}
+			edgeStr := ""
+			if len(edgeParts) > 0 {
+				edgeStr = " | " + strings.Join(edgeParts, " ; ")
+			}
+			snip := extractEvidenceSnippet(repoRoot, f, grepHits[f], calledSyms[f], allQueryTokens, maxLines, maxChars)
+			dossiers[idx] = fmt.Sprintf("=== [%d] %s [%s]%s ===\n%s", idx+1, f, st, edgeStr, snip)
+		}(idx, f)
 	}
+	wg.Wait()
 	return dossiers
 }
 
 func buildStage2Prompt(task, surfaceSummary string, dossiers []string) string {
 	return fmt.Sprintf(
-		"Issue Description:\n%s\n\n%s\n\n"+
-			"You are Stage 2 (Evidence-Grounded Code Verifier) of a precision code localization system.\n"+
-			"Below are the ONLY candidate source files from Stage 1, with their REAL code snippets and in-pool import/HTTP edges.\n\n"+
-			"DECISION RULES (read carefully):\n"+
-			"1. Put a file in edit ONLY if its code snippet shows concrete evidence that THIS file's logic, route handler, query, data types/schema, or UI rendering MUST be modified to fix/implement the issue. Cite the exact symbol/function and a 1-sentence reason.\n"+
-			"2. SHARED-HELPER ROOT-CAUSE PRIORITY: When a bug involves formatting, parsing, data conversion, validation, or shared business logic (e.g. a date formatter like formatFriendlyDate in utils.js, or a salary/unit helper like _salary_unit_label in service.py) and BOTH a UI/route caller (e.g. render.js) and the shared helper file appear in the candidate pool, the shared helper file MUST be placed in edit (fixing the root cause once for all callers and unit tests) — NEVER relegate the shared helper to read_only while patching around it in a caller. Put the caller in read_only unless the caller itself also passes wrong arguments or must change its own rendering/wiring.\n"+
-			"3. CROSS-LAYER & COMPANION PROMOTION: If the issue spans multiple layers or coordinated companion files (HTML templates, CSS stylesheets, shared JS/Python helpers, route/handler wiring, repository/service pairs), promote EVERY companion file that must be co-edited into edit — do NOT leave required companion files in read_only. Trace fetches_routes_in and imports edges carefully.\n"+
-			"4. NEW FILES: If the task requires creating brand-new source files (e.g. a new module, script, or package not present in the pool), list them in new_files with a concise path and reason (edit may be empty when only new files are required).\n"+
-			"5. ACTIVE SURFACE: Never edit a [LOW-ACTIVITY/UNWIRED] shadow directory file when an [ACTIVE-PRIMARY] file implements the live feature.\n"+
-			"6. Drop all unrelated files (do not list them). Be surgical: zero speculative edits, zero missed required layers.\n\n"+
-			"CANDIDATE CODE EVIDENCE:\n%s\n\n"+
-			`Return JSON ONLY: {"edit": [{"path": "...", "symbol": "...", "reason": "..."}], "read_only": ["..."], "new_files": [{"path": "...", "reason": "..."}]}`,
+		"Issue:\n%s\n\n%s\n\n"+
+			"Stage 2 verifier. Candidates below are the only files you may select. Use the [n] index.\n"+
+			"Rules:\n"+
+			"1. edit only files whose snippet shows the logic/handler/query/schema/UI that must change. reason: <=8 words.\n"+
+			"2. SHARED-HELPER ROOT-CAUSE PRIORITY: When a bug involves formatting, parsing, data conversion, validation, or shared business logic and BOTH a caller and the shared helper file appear in the candidate pool, the shared helper file MUST be placed in edit — NEVER relegate the shared helper to read_only while patching around it in a caller.\n"+
+			"3. CROSS-LAYER & COMPANION PROMOTION: promote every companion that must be co-edited (handler/service/repository, template, CSS/JS). Trace imports and fetches_routes_in.\n"+
+			"4. new_files only for paths that do not exist yet.\n"+
+			"5. Never edit [LOW-ACTIVITY/UNWIRED] files when an [ACTIVE-PRIMARY] file implements the live feature.\n"+
+			"6. Tests stay out of edit. Drop unrelated files.\n\n"+
+			"%s\n\n"+
+			`Return JSON ONLY: {"edit":[{"i":1,"reason":"short"}],"read_only":[2],"new_files":[{"path":"...","reason":"short"}]}`,
 		task, surfaceSummary, strings.Join(dossiers, "\n\n"),
 	)
 }
