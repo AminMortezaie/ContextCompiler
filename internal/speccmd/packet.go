@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -212,7 +213,9 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 	}
 
 	allSrcFiles := collectSourceFiles(cf)
-	manifest, flowGraph, coChangeGraph := LoadOrBuildRepoSignals(ctx, repoRoot, filepath.Dir(ctxPath), allSrcFiles)
+	allTestFiles := collectTestFiles(cf)
+	graphFiles := append(append([]string{}, allSrcFiles...), allTestFiles...)
+	manifest, flowGraph, coChangeGraph := LoadOrBuildRepoSignals(ctx, repoRoot, filepath.Dir(ctxPath), graphFiles)
 	allowDocs := taskMentionsDocsOrSkills(opts.Task)
 
 	type rankedFile struct {
@@ -339,7 +342,7 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 		for _, rf := range srcRanked {
 			ccRankedPaths = append(ccRankedPaths, rf.rel)
 		}
-		if vres, ok := runHybridVerify(ctx, repoRoot, opts.Task, verifySrcFiles, ccRankedPaths, manifest, flowGraph, coChangeGraph, symByFile, contract.Keywords, opts); ok {
+		if vres, ok := runHybridVerify(ctx, repoRoot, opts.Task, verifySrcFiles, allTestFiles, ccRankedPaths, manifest, flowGraph, coChangeGraph, symByFile, contract.Keywords, opts); ok {
 			filesToEdit = vres.Edit
 			readOnlyFiles = vres.ReadOnly
 			newFiles = vres.NewFiles
@@ -452,10 +455,135 @@ func isTestFile(rel string) bool {
 		strings.HasSuffix(base, ".test.js") ||
 		strings.HasSuffix(base, ".test.ts") ||
 		strings.HasSuffix(base, ".spec.js") ||
-		strings.HasSuffix(base, ".spec.ts") {
+		strings.HasSuffix(base, ".spec.ts") ||
+		strings.HasSuffix(base, "test.java") ||
+		strings.HasSuffix(base, "tests.java") ||
+		(strings.HasPrefix(base, "test") && strings.HasSuffix(base, ".java")) {
 		return true
 	}
-	return strings.HasPrefix(lower, "tests/") || strings.Contains(lower, "/tests/") || strings.Contains(lower, "/__tests__/")
+	return strings.HasPrefix(lower, "tests/") || strings.Contains(lower, "/tests/") ||
+		strings.Contains(lower, "/__tests__/") ||
+		strings.HasPrefix(lower, "src/test/") || strings.Contains(lower, "/src/test/")
+}
+
+func collectTestFiles(cf *initproj.ContextFile) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, fi := range cf.Files {
+		p := filepath.ToSlash(fi.Path)
+		if p != "" && isTestFile(p) && !isFixturePath(p) && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// pairTestToSource maps a test path onto its production source file when that
+// file exists in srcSet (test_foo.py -> foo.py, foo_test.go -> foo.go,
+// FooTest.java / src/test/java -> Foo.java under src/main/java).
+func pairTestToSource(testRel string, srcSet map[string]bool) string {
+	testRel = filepath.ToSlash(strings.TrimSpace(testRel))
+	if testRel == "" || len(srcSet) == 0 {
+		return ""
+	}
+	base := path.Base(testRel)
+	ext := path.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	lowStem := strings.ToLower(stem)
+	prodStem := ""
+	switch {
+	case strings.HasPrefix(lowStem, "test_"):
+		prodStem = stem[len("test_"):]
+	case strings.HasSuffix(lowStem, "_test"):
+		prodStem = stem[:len(stem)-len("_test")]
+	case strings.HasSuffix(lowStem, ".test"):
+		prodStem = stem[:len(stem)-len(".test")]
+	case strings.HasSuffix(lowStem, ".spec"):
+		prodStem = stem[:len(stem)-len(".spec")]
+	case strings.HasSuffix(stem, "Tests"):
+		prodStem = strings.TrimSuffix(stem, "Tests")
+	case strings.HasSuffix(stem, "Test"):
+		prodStem = strings.TrimSuffix(stem, "Test")
+	case strings.HasPrefix(stem, "Test") && len(stem) > 4 && stem[4] >= 'A' && stem[4] <= 'Z':
+		prodStem = stem[4:]
+	}
+	if prodStem == "" {
+		return ""
+	}
+	prodBase := prodStem + ext
+	var cands []string
+	add := func(p string) {
+		p = filepath.ToSlash(p)
+		if p != "" && srcSet[p] {
+			cands = append(cands, p)
+		}
+	}
+	add(path.Join(path.Dir(testRel), prodBase))
+	rewritten := testRel
+	rewritten = strings.Replace(rewritten, "/src/test/java/", "/src/main/java/", 1)
+	if strings.HasPrefix(rewritten, "src/test/java/") {
+		rewritten = "src/main/java/" + strings.TrimPrefix(rewritten, "src/test/java/")
+	}
+	if rewritten != testRel {
+		add(path.Join(path.Dir(rewritten), prodBase))
+	}
+	if strings.Contains(testRel, "/tests/") || strings.HasPrefix(testRel, "tests/") {
+		add(prodBase)
+		trimmed := strings.Replace(testRel, "/tests/", "/", 1)
+		if strings.HasPrefix(testRel, "tests/") {
+			trimmed = strings.TrimPrefix(testRel, "tests/")
+		}
+		add(path.Join(path.Dir(trimmed), prodBase))
+	}
+	if len(cands) == 1 {
+		return cands[0]
+	}
+	if len(cands) > 1 {
+		sort.Strings(cands)
+		return cands[0]
+	}
+	var matches []string
+	want := strings.ToLower(prodBase)
+	for p := range srcSet {
+		if strings.ToLower(path.Base(p)) == want {
+			matches = append(matches, p)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0]
+	}
+	if len(matches) > 1 {
+		sort.Strings(matches)
+		testTop := testRel
+		if i := strings.IndexByte(testRel, '/'); i > 0 {
+			testTop = testRel[:i]
+		}
+		for _, m := range matches {
+			if strings.HasPrefix(m, testTop+"/") {
+				return m
+			}
+		}
+		return matches[0]
+	}
+	return ""
+}
+
+func testsMentionedInTask(task string, testFiles []string) []string {
+	if task == "" || len(testFiles) == 0 {
+		return nil
+	}
+	lowTask := strings.ToLower(task)
+	var out []string
+	for _, t := range testFiles {
+		base := path.Base(t)
+		stem := strings.TrimSuffix(base, path.Ext(base))
+		if strings.Contains(lowTask, strings.ToLower(base)) || (len(stem) >= 4 && strings.Contains(lowTask, strings.ToLower(stem))) {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 func pickSymbolAnchors(fileSyms []state.Symbol, keywords []string, limit int) []SymbolAnchor {
@@ -925,7 +1053,9 @@ func discoverTests(selectedFiles, selectedTests []string, cf *initproj.ContextFi
 			for stem := range stems {
 				if base == "test_"+stem+".py" || base == stem+"_test.py" ||
 					base == stem+".test.js" || base == stem+".test.ts" ||
-					base == stem+".spec.js" || base == stem+".spec.ts" {
+					base == stem+".spec.js" || base == stem+".spec.ts" ||
+					base == stem+"test.java" || base == stem+"tests.java" ||
+					base == "test"+stem+".java" {
 					add(p)
 				}
 			}
@@ -968,8 +1098,10 @@ func buildVerificationContract(repoRoot string, selectedFiles, primaryWebFiles, 
 
 	var pyTests []string
 	var jsFiles []string
+	var javaTests []string
 	goPkgs := make(map[string]bool)
 	hasPy := false
+	hasJava := false
 
 	for _, t := range matchedTests {
 		switch {
@@ -977,6 +1109,8 @@ func buildVerificationContract(repoRoot string, selectedFiles, primaryWebFiles, 
 			pyTests = append(pyTests, t)
 		case strings.HasSuffix(t, ".go"):
 			goPkgs[goPkgPattern(t)] = true
+		case strings.HasSuffix(t, ".java"):
+			javaTests = append(javaTests, t)
 		}
 	}
 	for _, f := range selectedFiles {
@@ -985,6 +1119,8 @@ func buildVerificationContract(repoRoot string, selectedFiles, primaryWebFiles, 
 			hasPy = true
 		case ".go":
 			goPkgs[goPkgPattern(f)] = true
+		case ".java":
+			hasJava = true
 		}
 	}
 	for _, f := range primaryWebFiles {
@@ -1031,6 +1167,19 @@ func buildVerificationContract(repoRoot string, selectedFiles, primaryWebFiles, 
 		}
 	}
 
+	if hasJava || len(javaTests) > 0 {
+		switch {
+		case fileExists(repoRoot, "mvnw"):
+			add("./mvnw -q test", "run Maven tests")
+		case fileExists(repoRoot, "pom.xml"):
+			add("mvn -q test", "run Maven tests")
+		case fileExists(repoRoot, "gradlew"):
+			add("./gradlew test", "run Gradle tests")
+		case fileExists(repoRoot, "build.gradle") || fileExists(repoRoot, "build.gradle.kts"):
+			add("gradle test", "run Gradle tests")
+		}
+	}
+
 	if len(cmds) == 0 {
 		if target := makefileTestTarget(repoRoot); target != "" {
 			add("make "+target, "run Makefile "+target+" target")
@@ -1040,6 +1189,10 @@ func buildVerificationContract(repoRoot string, selectedFiles, primaryWebFiles, 
 			add("pytest -q", "run Python test suite")
 		} else if hasPackageTestScript(repoRoot) {
 			add("npm test", "run package.json test script")
+		} else if fileExists(repoRoot, "pom.xml") {
+			add("mvn -q test", "run Maven tests")
+		} else if fileExists(repoRoot, "gradlew") {
+			add("./gradlew test", "run Gradle tests")
 		}
 	}
 	return cmds

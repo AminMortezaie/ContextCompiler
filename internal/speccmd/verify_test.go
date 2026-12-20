@@ -72,7 +72,7 @@ func TestMergeRecallPoolMonotonicQuotas(t *testing.T) {
 func TestParseStage2ResultSanitizesPaths(t *testing.T) {
 	srcSet := map[string]bool{"app/roles.py": true, "app/routes.py": true}
 	raw := "```json\n{\"edit\": [{\"path\": \"./app/roles.py\", \"symbol\": \"load_roles()\", \"reason\": \"filters wrong country\"}, {\"path\": \"hallucinated/ghost.py\", \"symbol\": \"x\", \"reason\": \"fake\"}], \"read_only\": [\"app/routes.py\", \"nope.py\"]}\n```"
-	res, err := parseStage2Result(raw, srcSet)
+	res, err := parseStage2Result(raw, srcSet, nil)
 	if err != nil {
 		t.Fatalf("parseStage2Result error: %v", err)
 	}
@@ -186,6 +186,7 @@ func TestStage2PromptEnforcesSharedHelperRootCause(t *testing.T) {
 		"SHARED-HELPER ROOT-CAUSE PRIORITY",
 		"shared helper file MUST be placed in edit",
 		"NEVER relegate the shared helper to read_only",
+		`"edit":[{"i":1,"reason":"short"}]`,
 	} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("Stage 2 prompt missing %q", want)
@@ -356,5 +357,182 @@ func TestSurfaceFlowCacheHitMissAndHeadInvalidation(t *testing.T) {
 	mRo, _ := LoadOrBuildSurfaceAndFlow(ctx, repo, filepath.Join(repo, "nonexistent-dir", "cc"), srcFiles)
 	if len(mRo.Surfaces) == 0 {
 		t.Fatalf("expected valid manifest when cache dir is missing/unwritable")
+	}
+}
+
+func TestParseStage2LeanIndexJSON(t *testing.T) {
+	srcSet := map[string]bool{"app/roles.py": true, "app/routes.py": true, "app/service.py": true}
+	pool := []string{"app/roles.py", "app/routes.py", "app/service.py"}
+	raw := `{"edit":[{"i":1,"reason":"country filter drops roles"},{"i":3,"reason":"service helper"}],"read_only":[2],"new_files":[]}`
+	res, err := parseStage2Result(raw, srcSet, pool)
+	if err != nil {
+		t.Fatalf("parseStage2Result error: %v", err)
+	}
+	if len(res.Edit) != 2 || res.Edit[0].Path != "app/roles.py" || res.Edit[1].Path != "app/service.py" {
+		t.Fatalf("unexpected Edit: %+v", res.Edit)
+	}
+	if res.Edit[0].Reason != "country filter drops roles" {
+		t.Fatalf("expected brief reason, got %q", res.Edit[0].Reason)
+	}
+	if len(res.ReadOnly) != 1 || res.ReadOnly[0] != "app/routes.py" {
+		t.Fatalf("unexpected ReadOnly: %+v", res.ReadOnly)
+	}
+
+	long := `{"edit":[{"path":"app/roles.py","reason":"This is a very long verbose sentence that should be clipped. Extra prose follows."}],"read_only":["app/routes.py"]}`
+	clipped, err := parseStage2Result(long, srcSet, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if clipped.Edit[0].Reason != "This is a very long verbose sentence that should be clipped" {
+		t.Fatalf("expected clipped reason, got %q", clipped.Edit[0].Reason)
+	}
+}
+
+func TestPairTestToSourceAndPoolInjection(t *testing.T) {
+	srcSet := map[string]bool{
+		"app/company_roles.py": true,
+		"pkg/foo.go":           true,
+		"clients/src/main/java/org/apache/kafka/Foo.java": true,
+	}
+	if got := pairTestToSource("tests/test_company_roles.py", srcSet); got != "app/company_roles.py" {
+		t.Fatalf("python pair=%q", got)
+	}
+	if got := pairTestToSource("pkg/foo_test.go", srcSet); got != "pkg/foo.go" {
+		t.Fatalf("go pair=%q", got)
+	}
+	if got := pairTestToSource("clients/src/test/java/org/apache/kafka/FooTest.java", srcSet); got != "clients/src/main/java/org/apache/kafka/Foo.java" {
+		t.Fatalf("java pair=%q", got)
+	}
+	if !isTestFile("clients/src/test/java/org/apache/kafka/FooTest.java") || !isTestFile("pkg/foo_test.go") {
+		t.Fatalf("expected Java/Go tests to be classified as tests")
+	}
+
+	pool := injectPairedSources("Fix FooTest.java failure", []string{"app/company_roles.py"}, []string{"clients/src/test/java/org/apache/kafka/FooTest.java"}, srcSet, 36)
+	if len(pool) == 0 || pool[0] != "clients/src/main/java/org/apache/kafka/Foo.java" {
+		t.Fatalf("expected paired production source at pool head, got %v", pool)
+	}
+
+	srcSetTest := map[string]bool{"app/company_roles.py": true}
+	res, err := parseStage2Result(`{"edit":[{"path":"tests/test_company_roles.py","reason":"failing test"}],"read_only":[]}`, srcSetTest, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Edit) != 1 || res.Edit[0].Path != "app/company_roles.py" {
+		t.Fatalf("expected test path remapped to production source, got %+v", res.Edit)
+	}
+}
+
+func TestExtractEvidenceSnippetKeepsHandlerSignatures(t *testing.T) {
+	root := t.TempDir()
+	var body strings.Builder
+	body.WriteString("from web.services import job_service\n")
+	body.WriteString("@router.get(\"/api/jobs/<slug>\")\n")
+	body.WriteString("def job_detail(slug):\n")
+	body.WriteString("    return job_service.get_job(slug)\n")
+	for i := 0; i < 80; i++ {
+		fmt.Fprintf(&body, "NOISE_LINE_%02d = %d\n", i, i)
+	}
+	body.WriteString("UNIQUE_GREP_HIT = True\n")
+	p := filepath.Join(root, "job_pages.py")
+	if err := os.WriteFile(p, []byte(body.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snip := extractEvidenceSnippet(root, "job_pages.py", []grepHit{{Line: 85, Term: "UNIQUE_GREP_HIT", Text: "UNIQUE_GREP_HIT = True"}}, nil, tokenizeText("job detail"), 12, 400)
+	if !strings.Contains(snip, "signatures:") || !strings.Contains(snip, "def job_detail") || !strings.Contains(snip, "@router.get") {
+		t.Fatalf("expected handler signatures inside snippet budget, got:\n%s", snip)
+	}
+}
+
+func TestBuildStage2DossiersParallelPreservesOrder(t *testing.T) {
+	root := t.TempDir()
+	mustWrite := func(rel, body string) {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pool := []string{"app/routes.py", "app/service.py", "app/repo.py"}
+	mustWrite("app/routes.py", "@router.get(\"/api/jobs\")\ndef list_jobs():\n    return job_service.list_jobs()\n")
+	mustWrite("app/service.py", "def list_jobs():\n    return job_repo.list_jobs()\n")
+	mustWrite("app/repo.py", "def list_jobs():\n    return []\n")
+	poolSet := map[string]bool{"app/routes.py": true, "app/service.py": true, "app/repo.py": true}
+	graph := FlowGraph{
+		Imports: map[string][]string{
+			"app/routes.py":  {"app/service.py"},
+			"app/service.py": {"app/repo.py"},
+		},
+	}
+	dossiers := buildStage2Dossiers(root, pool, poolSet, SurfaceManifest{}, graph, nil, nil, tokenizeText("list jobs"), 36, 1600)
+	if len(dossiers) != 3 {
+		t.Fatalf("expected 3 dossiers, got %d", len(dossiers))
+	}
+	for i, f := range pool {
+		want := fmt.Sprintf("=== [%d] %s ", i+1, f)
+		if !strings.HasPrefix(dossiers[i], want) {
+			t.Fatalf("dossier %d out of order: %q", i, dossiers[i])
+		}
+		if !strings.Contains(dossiers[i], "signatures:") || !strings.Contains(dossiers[i], "def list_jobs") {
+			t.Fatalf("expected service/handler signatures in dossier %s:\n%s", f, dossiers[i])
+		}
+	}
+}
+
+func TestHybridVerifyPairsMentionedTestAndKeepsVerification(t *testing.T) {
+	root := t.TempDir()
+	mustWrite := func(rel, body string) {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite("app/company_roles.py", "def load_board_company_roles(slug, country=None):\n    return []\n")
+	mustWrite("tests/test_company_roles.py", "from app.company_roles import load_board_company_roles\ndef test_ok(): assert load_board_company_roles('x') == []\n")
+	outDir := filepath.Join(root, ".cc")
+	if err := initproj.Run(context.Background(), root, initproj.Options{Out: outDir, NoSummarize: true, NoCBM: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	mock := &seqStubLLM{responses: []string{
+		`{"grep_terms": ["load_board_company_roles"], "target_modules": ["app"]}`,
+		`{"edit":[{"i":1,"reason":"country filter"}],"read_only":[]}`,
+	}}
+	pkt, err := Build(context.Background(), Options{
+		Repo:         root,
+		Task:         "Failing tests/test_company_roles.py: company page shows 0 open roles",
+		Budget:       4000,
+		Verify:       true,
+		VerifyClient: mock,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pkt.FilesToEdit) != 1 || pkt.FilesToEdit[0].Path != "app/company_roles.py" {
+		t.Fatalf("expected production source Edit Target, got %+v", pkt.FilesToEdit)
+	}
+	for _, f := range pkt.FilesToEdit {
+		if isTestFile(f.Path) {
+			t.Fatalf("test file polluted Edit Targets: %s", f.Path)
+		}
+	}
+	foundTest := false
+	for _, tpath := range pkt.Tests {
+		if tpath == "tests/test_company_roles.py" {
+			foundTest = true
+		}
+	}
+	foundVerify := false
+	for _, v := range pkt.Verification {
+		if strings.Contains(v.Command, "tests/test_company_roles.py") {
+			foundVerify = true
+		}
+	}
+	if !foundTest && !foundVerify {
+		t.Fatalf("expected paired test in Tests/Verification, tests=%v verify=%+v", pkt.Tests, pkt.Verification)
 	}
 }

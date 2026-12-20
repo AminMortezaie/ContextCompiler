@@ -11,7 +11,7 @@ import (
 	"github.com/aminmortezaie/contextcompiler/internal/tokens"
 )
 
-var skeletonLineRe = regexp.MustCompile(`^(?:def |async def |class |func |type |interface |export |function |async function |const [A-Za-z0-9_]+\s*=|@\w+\.|package )`)
+var skeletonLineRe = regexp.MustCompile(`^(?:def |async def |class |func |type |interface |export |function |async function |const [A-Za-z0-9_]+\s*=|@\w+\.|package |(?:public|protected|private)\b)`)
 
 // packTieredContext builds a budget-aware surgical context giving ~75% of budget
 // to full enclosing symbol bodies of Edit Targets (lifting any 42-token cap) and
@@ -247,13 +247,15 @@ func filterTestsByEditLang(editPaths, tests []string) []string {
 	if len(editPaths) == 0 || len(tests) == 0 {
 		return nil
 	}
-	hasPy, hasGo, hasWeb := false, false, false
+	hasPy, hasGo, hasWeb, hasJava := false, false, false, false
 	for _, p := range editPaths {
 		switch strings.ToLower(filepath.Ext(p)) {
 		case ".py":
 			hasPy = true
 		case ".go":
 			hasGo = true
+		case ".java":
+			hasJava = true
 		case ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".html", ".htm", ".css":
 			hasWeb = true
 		}
@@ -268,6 +270,10 @@ func filterTestsByEditLang(editPaths, tests []string) []string {
 			}
 		case ".go":
 			if hasGo {
+				out = append(out, t)
+			}
+		case ".java":
+			if hasJava {
 				out = append(out, t)
 			}
 		case ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx":
