@@ -23,27 +23,28 @@ type FlowGraph struct {
 }
 
 var (
-	pyFromImportRe   = regexp.MustCompile(`(?m)^\s*from\s+(\.{0,3}[a-zA-Z0-9_.]*)\s+import\s+(?:\(([^)]*)\)|([^\n#]+))`)
-	pyImportRe       = regexp.MustCompile(`(?m)^\s*import\s+([a-zA-Z0-9_., ]+)`)
-	pyURLPrefixRe    = regexp.MustCompile(`(?:url_prefix|prefix)\s*=\s*["'](/[^"']+)["']`)
-	pyRouteDecRe     = regexp.MustCompile(`@\w+\.(?:route|get|post|put|patch|delete)\s*\(\s*["'](/[^"']*)["']`)
-	pyPathRouteRe    = regexp.MustCompile(`(?:path|add_url_rule)\s*\(\s*["'](/api/[^"']*)["']`)
-	jsImportRe       = regexp.MustCompile(`import\s+([^;\n]+?)\s+from\s+["']([^"'?]+)(?:\?[^"']*)?["']`)
-	jsBareImportRe   = regexp.MustCompile(`import\s+["']([^"'?]+)(?:\?[^"']*)?["']`)
-	apiFetchRe       = regexp.MustCompile("['\"\x60](/api/[^'\"\x60\n]{2,160})['\"\x60]")
-	quotedTemplateRe = regexp.MustCompile(`["']([a-zA-Z0-9_./-]+\.(?:html?|jinja2?|tmpl))["']`)
-	htmlAssetAttrRe  = regexp.MustCompile(`(?i)(?:src|href)\s*=\s*["']([^"'?#\s]+\.(?:js|mjs|css))(?:\?[^"']*)?(?:#[^"']*)?["']`)
-	urlForStaticRe   = regexp.MustCompile(`(?i)url_for\s*\(\s*["']static["']\s*,\s*filename\s*=\s*["']([^"'?#\s]+\.(?:js|mjs|css))(?:\?[^"']*)?["']`)
-	staticPathRe     = regexp.MustCompile(`(?i)/static/([^"'?#\s<>]+\.(?:js|mjs|css))(?:\?[^"'\s<>]*)?`)
-	goImportLineRe   = regexp.MustCompile(`"([^"]+)"`)
-	goRouteRe        = regexp.MustCompile(`(?:HandleFunc|Handle|Get|Post|Put|Patch|Delete)\s*\(\s*"(/api/[^"]*)"`)
-	javaPackageRe    = regexp.MustCompile(`(?m)^\s*package\s+([a-zA-Z_][\w.]*)\s*;`)
-	javaImportRe     = regexp.MustCompile(`(?m)^\s*import\s+(?:static\s+)?([a-zA-Z_][\w.]*(?:\.\*)?)\s*;`)
-	javaRouteRe      = regexp.MustCompile(`@(?:Get|Post|Put|Patch|Delete|Request)Mapping\s*\(\s*(?:value\s*=\s*)?["'](/[^"']*)["']`)
-	tplParamRe       = regexp.MustCompile(`\$\{[^}]+\}`)
-	angleParamRe     = regexp.MustCompile(`<[^>]+>`)
-	colonParamRe     = regexp.MustCompile(`:[a-zA-Z0-9_]+`)
-	multiSlashRe     = regexp.MustCompile(`/+`)
+	pyFromImportRe    = regexp.MustCompile(`(?m)^\s*from\s+(\.{0,3}[a-zA-Z0-9_.]*)\s+import\s+(?:\(([^)]*)\)|([^\n#]+))`)
+	pyImportRe        = regexp.MustCompile(`(?m)^\s*import\s+([a-zA-Z0-9_., ]+)`)
+	pyURLPrefixRe     = regexp.MustCompile(`(?:url_prefix|prefix)\s*=\s*["'](/[^"']+)["']`)
+	pyRouteDecRe      = regexp.MustCompile(`@\w+\.(?:route|get|post|put|patch|delete)\s*\(\s*["'](/[^"']*)["']`)
+	pyPathRouteRe     = regexp.MustCompile(`(?:path|add_url_rule)\s*\(\s*["'](/api/[^"']*)["']`)
+	jsImportRe        = regexp.MustCompile(`import\s+([^;\n]+?)\s+from\s+["']([^"'?]+)(?:\?[^"']*)?["']`)
+	jsBareImportRe    = regexp.MustCompile(`import\s+["']([^"'?]+)(?:\?[^"']*)?["']`)
+	jsDynamicImportRe = regexp.MustCompile(`import\s*\(\s*["']([^"'?#]+)(?:[?#][^"']*)?["']\s*\)`)
+	apiFetchRe        = regexp.MustCompile("['\"\x60](/api/[^'\"\x60\n]{2,160})['\"\x60]")
+	quotedTemplateRe  = regexp.MustCompile(`["']([a-zA-Z0-9_./-]+\.(?:html?|jinja2?|tmpl))["']`)
+	htmlAssetAttrRe   = regexp.MustCompile(`(?i)(?:src|href)\s*=\s*["']([^"'?#\s]+\.(?:js|mjs|css))(?:\?[^"']*)?(?:#[^"']*)?["']`)
+	urlForStaticRe    = regexp.MustCompile(`(?i)url_for\s*\(\s*["']static["']\s*,\s*filename\s*=\s*["']([^"'?#\s]+\.(?:js|mjs|css))(?:\?[^"']*)?["']`)
+	staticPathRe      = regexp.MustCompile(`(?i)/static/([^"'?#\s<>]+\.(?:js|mjs|css))(?:\?[^"'\s<>]*)?`)
+	goImportLineRe    = regexp.MustCompile(`"([^"]+)"`)
+	goRouteRe         = regexp.MustCompile(`(?:HandleFunc|Handle|Get|Post|Put|Patch|Delete)\s*\(\s*"(/api/[^"]*)"`)
+	javaPackageRe     = regexp.MustCompile(`(?m)^\s*package\s+([a-zA-Z_][\w.]*)\s*;`)
+	javaImportRe      = regexp.MustCompile(`(?m)^\s*import\s+(?:static\s+)?([a-zA-Z_][\w.]*(?:\.\*)?)\s*;`)
+	javaRouteRe       = regexp.MustCompile(`@(?:Get|Post|Put|Patch|Delete|Request)Mapping\s*\(\s*(?:value\s*=\s*)?["'](/[^"']*)["']`)
+	tplParamRe        = regexp.MustCompile(`\$\{[^}]+\}`)
+	angleParamRe      = regexp.MustCompile(`<[^>]+>`)
+	colonParamRe      = regexp.MustCompile(`:[a-zA-Z0-9_]+`)
+	multiSlashRe      = regexp.MustCompile(`/+`)
 )
 
 // BuildFlowGraph scans srcFiles under repoRoot (capped at 256KB per file) to build
@@ -423,6 +424,11 @@ func scanJSFlow(rel, content string, srcSet map[string]bool, byBase map[string][
 		}
 	}
 	for _, m := range jsBareImportRe.FindAllStringSubmatch(content, -1) {
+		if tgt := resolveJS(m[1]); tgt != "" {
+			addEdge(rel, tgt)
+		}
+	}
+	for _, m := range jsDynamicImportRe.FindAllStringSubmatch(content, -1) {
 		if tgt := resolveJS(m[1]); tgt != "" {
 			addEdge(rel, tgt)
 		}

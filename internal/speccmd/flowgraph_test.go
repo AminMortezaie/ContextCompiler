@@ -120,6 +120,30 @@ func TestBuildFlowGraphCrossLayerWebAndBackendEdges(t *testing.T) {
 	assertEdge("frontend/components/CompanyCard.tsx", "frontend/styles/salary.css")
 }
 
+func TestBuildFlowGraphDynamicJSImport(t *testing.T) {
+	root := t.TempDir()
+	mustWrite := func(rel, body string) {
+		t.Helper()
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite("app/main.js", "const mod = await import(\"./foo.js?v=2\");\n")
+	mustWrite("app/foo.js", "export const value = 1;\n")
+
+	g := BuildFlowGraph(root, []string{"app/main.js", "app/foo.js"})
+	if !slices.Contains(g.Imports["app/main.js"], "app/foo.js") {
+		t.Fatalf("expected dynamic import edge app/main.js -> app/foo.js, got Imports=%v", g.Imports)
+	}
+	if !slices.Contains(g.ImportedBy["app/foo.js"], "app/main.js") {
+		t.Fatalf("expected ImportedBy[app/foo.js] to contain app/main.js, got %v", g.ImportedBy["app/foo.js"])
+	}
+}
+
 func TestSurfaceFlowCacheVersionInvalidation(t *testing.T) {
 	ctx := context.Background()
 	repo := t.TempDir()

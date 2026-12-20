@@ -380,6 +380,34 @@ func runHybridVerify(
 			}
 		}
 	}
+	seedSet := make(map[string]bool, len(seeds1Hop))
+	for _, f := range seeds1Hop {
+		seedSet[f] = true
+	}
+	hop1Files := topScoredKeys(chDScores, 12)
+	twoHopScores := make(map[string]float64)
+	for _, hop1 := range hop1Files {
+		hopDir := path.Dir(hop1)
+		neighbors := append(append([]string{}, graph.Imports[hop1]...), graph.ImportedBy[hop1]...)
+		for _, tgt := range neighbors {
+			if !srcSet[tgt] || seedSet[tgt] || chDScores[tgt] > 0 || manifest.StatusFor(tgt) == SurfaceLowActivity {
+				continue
+			}
+			skel := readCompactSkeleton(repoRoot, tgt, 18)
+			ov := tokenOverlap(tokenizeText(tgt+" "+skel), allQueryTokens)
+			samePkg := 0.0
+			if path.Dir(tgt) == hopDir {
+				samePkg = 2.5
+			}
+			score := 0.5 * (2.0 + samePkg + 0.8*float64(ov) + 0.5*filenameStemBoost(tgt, taskTokens))
+			if score > twoHopScores[tgt] {
+				twoHopScores[tgt] = score
+			}
+		}
+	}
+	for _, tgt := range topScoredKeys(twoHopScores, 4) {
+		chDScores[tgt] += twoHopScores[tgt]
+	}
 	chD := topScoredKeys(chDScores, 12)
 
 	// Ch-F: Pure-Go git co-change neighbor expansion from top Stage-1 seeds.

@@ -536,3 +536,54 @@ func TestHybridVerifyPairsMentionedTestAndKeepsVerification(t *testing.T) {
 		t.Fatalf("expected paired test in Tests/Verification, tests=%v verify=%+v", pkt.Tests, pkt.Verification)
 	}
 }
+
+func TestHybridVerifyTwoHopChainSurfacesStage1Candidate(t *testing.T) {
+	root := t.TempDir()
+	mustWrite := func(rel, body string) {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite("app/handler.py", "def render_handler():\n    return \"page.html\"\n")
+	mustWrite("app/page.html", "<!doctype html>\n<link rel=\"stylesheet\" href=\"page.css\">\n")
+	mustWrite("app/page.css", ".page { color: blue; }\n")
+
+	outDir := filepath.Join(root, ".cc")
+	if err := initproj.Run(context.Background(), root, initproj.Options{Out: outDir, NoSummarize: true, NoCBM: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	stub := &recordingStubLLM{
+		fn: func(call int, _ llm.Request) (llm.Response, error) {
+			switch call {
+			case 1:
+				return llm.Response{Text: `{"grep_terms": ["render_handler"], "target_modules": ["app"]}`}, nil
+			default:
+				return llm.Response{Text: `{"edit": [{"path": "app/handler.py", "symbol": "render_handler", "reason": "handler renders the page"}], "read_only": ["app/page.css"]}`}, nil
+			}
+		},
+	}
+	pkt, err := Build(context.Background(), Options{
+		Repo:         root,
+		Task:         "Update render_handler page layout",
+		Budget:       4000,
+		Verify:       true,
+		VerifyClient: stub,
+	})
+	if err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+	if len(stub.prompts) != 2 {
+		t.Fatalf("expected 2 LLM calls, got %d", len(stub.prompts))
+	}
+	if !strings.Contains(stub.prompts[1], "app/page.css") {
+		t.Fatalf("expected 2-hop app/page.css in Stage-1 candidate pool, Stage-2 prompt:\n%s", stub.prompts[1])
+	}
+	if len(pkt.FilesToEdit) != 1 || pkt.FilesToEdit[0].Path != "app/handler.py" {
+		t.Fatalf("expected only Stage-2 edit app/handler.py, got %+v", pkt.FilesToEdit)
+	}
+}
