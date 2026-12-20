@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/aminmortezaie/contextcompiler/internal/initproj"
+	"github.com/aminmortezaie/contextcompiler/internal/llm"
+	"github.com/aminmortezaie/contextcompiler/internal/memory"
 	"github.com/aminmortezaie/contextcompiler/internal/state"
 	"github.com/aminmortezaie/contextcompiler/internal/tokens"
 )
@@ -274,5 +276,145 @@ func TestCommandFlagsAndErrors(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(outDir, f)); err != nil {
 			t.Fatalf("missing %s: %v", f, err)
 		}
+	}
+}
+
+type stubLLM struct {
+	name string
+	text string
+	err  error
+}
+
+func (s stubLLM) Generate(_ context.Context, _ llm.Request) (llm.Response, error) {
+	if s.err != nil {
+		return llm.Response{}, s.err
+	}
+	return llm.Response{Text: s.text}, nil
+}
+
+func (s stubLLM) Name() string { return s.name }
+
+func TestInferTaskKindBugfixKeywords(t *testing.T) {
+	cases := map[string]string{
+		"Searching the board for java also matches JavaScript jobs": "bugfix",
+		"Company badges show [object Object] instead of dates":      "bugfix",
+		"JobPosting structured data is missing salary unit":         "bugfix",
+		"Long titles overflow on mobile":                            "bugfix",
+		"Add admin MCP tool to export reports":                      "feature",
+	}
+	for task, want := range cases {
+		if got := inferTaskKind(task); got != want {
+			t.Errorf("inferTaskKind(%q) = %q, want %q", task, got, want)
+		}
+	}
+}
+
+func TestBackendTaskSuppressesIncidentalJSAndHTMLNav(t *testing.T) {
+	files := []FileAnchor{
+		{Path: "app/search/repository.py", Symbols: []SymbolAnchor{{Name: "search", StartLine: 1, EndLine: 20}}},
+		{Path: "app/search/service.py", Symbols: []SymbolAnchor{{Name: "run", StartLine: 1, EndLine: 10}}},
+		{Path: "app/shared/board_search.py", Symbols: []SymbolAnchor{{Name: "parse", StartLine: 1, EndLine: 15}}},
+		{Path: "app/web/routes/board.py", Symbols: []SymbolAnchor{{Name: "api_board", StartLine: 1, EndLine: 30}}},
+		{Path: "app/board/repository.py", Symbols: []SymbolAnchor{{Name: "count", StartLine: 1, EndLine: 10}}},
+		{Path: "static/js/board.js", Symbols: []SymbolAnchor{{Name: "boardQuery", StartLine: 1, EndLine: 10}}},
+	}
+	web := primaryWebScope(files)
+	if len(web) != 0 {
+		t.Fatalf("expected empty primaryWebScope for backend-heavy task, got %v", web)
+	}
+
+	root := t.TempDir()
+	cmds := buildVerificationContract(root, []string{
+		"app/search/repository.py",
+		"static/js/board.js",
+	}, web, []string{"tests/test_search.py"})
+	for _, c := range cmds {
+		if strings.Contains(c.Command, "node --check") {
+			t.Fatalf("unexpected node --check on backend task: %+v", cmds)
+		}
+	}
+
+	cf := &initproj.ContextFile{
+		Edges: []memory.Edge{
+			{FromID: "file:static/about.html", ToID: "file:static/terms.html"},
+			{FromID: "file:static/index.html", ToID: "file:static/js/app.js"},
+		},
+	}
+	links := traceCoupledAssets(root, []string{"static/terms.html"}, cf)
+	if len(links) != 0 {
+		t.Fatalf("expected HTML->HTML nav links to be ignored, got %+v", links)
+	}
+}
+
+func TestLayer2SynthesisAndGracefulFallback(t *testing.T) {
+	root := makeSyntheticRepo(t)
+
+	pkt, err := Build(context.Background(), Options{
+		Repo:   root,
+		Task:   "Fix company role detail load flash in company.js and detail.js",
+		Budget: 2500,
+		UseLLM: true,
+		LLMClient: stubLLM{
+			name: "openai:deepseek-v4.1-flash",
+			text: "```json\n{\"proposal\":\"Defer rendering until detail.js resolves.\",\"tasks\":[\"Update loadRoleDetail in static/js/company.js\",\"Bump ?v= in static/company.html\",\"Run node --check static/js/company.js\"]}\n```",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Build with UseLLM failed: %v", err)
+	}
+	if pkt.SynthesizedBy != "openai:deepseek-v4.1-flash" {
+		t.Fatalf("SynthesizedBy=%q, want openai:deepseek-v4.1-flash", pkt.SynthesizedBy)
+	}
+	if !strings.Contains(pkt.Proposal, "Defer rendering") {
+		t.Fatalf("expected synthesized Proposal, got %q", pkt.Proposal)
+	}
+	if len(pkt.Tasks) != 3 || !strings.Contains(pkt.Tasks[0], "loadRoleDetail") {
+		t.Fatalf("expected synthesized Tasks, got %+v", pkt.Tasks)
+	}
+	rendered, err := Render(pkt, FormatOpenSpec)
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	if !strings.Contains(rendered, "Defer rendering") || !strings.Contains(rendered, "openai:deepseek-v4.1-flash") {
+		t.Fatalf("rendered OpenSpec missing Layer-2 synthesis:\n%s", rendered)
+	}
+
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("GROQ_API_KEY", "")
+	var warnBuf bytes.Buffer
+	pktNoKey, err := Build(context.Background(), Options{
+		Repo:   root,
+		Task:   "Fix company role detail load flash in company.js",
+		Budget: 2000,
+		UseLLM: true,
+		Warn:   &warnBuf,
+	})
+	if err != nil {
+		t.Fatalf("Build with missing key should fall back, got err: %v", err)
+	}
+	if pktNoKey.SynthesizedBy != "" || pktNoKey.Proposal != "" {
+		t.Fatalf("expected Layer-1 fallback without synthesis, got %+v", pktNoKey)
+	}
+	if !strings.Contains(warnBuf.String(), "falling back to Layer-1") {
+		t.Fatalf("expected fallback warning, got %q", warnBuf.String())
+	}
+
+	warnBuf.Reset()
+	pktErr, err := Build(context.Background(), Options{
+		Repo:      root,
+		Task:      "Fix company role detail load flash in company.js",
+		Budget:    2000,
+		UseLLM:    true,
+		LLMClient: stubLLM{name: "stub", err: os.ErrDeadlineExceeded},
+		Warn:      &warnBuf,
+	})
+	if err != nil {
+		t.Fatalf("Build with LLM error should fall back, got err: %v", err)
+	}
+	if pktErr.SynthesizedBy != "" || len(pktErr.Tasks) == 0 {
+		t.Fatalf("expected Layer-1 tasks preserved on LLM error, got %+v", pktErr)
+	}
+	if !strings.Contains(warnBuf.String(), "synthesis failed") {
+		t.Fatalf("expected synthesis failed warning, got %q", warnBuf.String())
 	}
 }

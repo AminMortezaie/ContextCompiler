@@ -29,6 +29,8 @@ func Command(args []string, stdout, stderr io.Writer) int {
 		format   = fs.String("format", FormatOpenSpec, "output format: openspec|speckit|kiro|json")
 		out      = fs.String("out", "", "write rendered spec to this file instead of stdout")
 		outDir   = fs.String("out-dir", "", "write multi-file spec artifacts into this directory")
+		useLLM   = fs.Bool("llm", false, "enrich proposal and tasks with a cheap LLM (Layer 2; default off)")
+		model    = fs.String("model", "", "model override for -llm (defaults to OPENAI_MODEL or gpt-4o-mini)")
 	)
 
 	if err := fs.Parse(args); err != nil {
@@ -75,6 +77,9 @@ func Command(args []string, stdout, stderr io.Writer) int {
 		Task:        question,
 		Budget:      *budget,
 		Format:      fmtName,
+		UseLLM:      *useLLM,
+		Model:       *model,
+		Warn:        stderr,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "cc spec: %v\n", err)
