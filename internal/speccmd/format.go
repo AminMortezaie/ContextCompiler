@@ -102,7 +102,7 @@ func renderOpenSpec(pkt SpecPacket) string {
 	writeProposalSummary(&b, pkt)
 	writeGuardrails(&b, pkt.Guardrails)
 	writeRepoRules(&b, "## Repo Rules", pkt.RepoRules)
-	writeFileAnchors(&b, "## Files & Symbol Anchors", pkt.FilesToEdit, pkt.Tests, pkt.Callers, pkt.Callees)
+	writeFileAnchors(&b, "## Edit Targets", pkt.FilesToEdit, pkt.ReadOnlyFiles, pkt.Tests, pkt.Callers, pkt.Callees)
 	writeCoupledAssets(&b, "## Coupled Asset / Cache-Bust Chain", pkt.CoupledAssets)
 	writeSurgicalContext(&b, "## Surgical Context", pkt.SurgicalContext)
 	writeTasks(&b, "## Tasks", pkt.Tasks)
@@ -124,7 +124,7 @@ func renderOpenSpecProposal(pkt SpecPacket) string {
 func renderOpenSpecDesign(pkt SpecPacket) string {
 	var b strings.Builder
 	b.WriteString("# Design & Context\n\n")
-	writeFileAnchors(&b, "## Files & Symbol Anchors", pkt.FilesToEdit, pkt.Tests, pkt.Callers, pkt.Callees)
+	writeFileAnchors(&b, "## Edit Targets", pkt.FilesToEdit, pkt.ReadOnlyFiles, pkt.Tests, pkt.Callers, pkt.Callees)
 	writeCoupledAssets(&b, "## Coupled Asset / Cache-Bust Chain", pkt.CoupledAssets)
 	writeSurgicalContext(&b, "## Surgical Context", pkt.SurgicalContext)
 	return b.String()
@@ -138,7 +138,7 @@ func renderSpecKit(pkt SpecPacket) string {
 	writeProposalSummary(&b, pkt)
 	writeGuardrails(&b, pkt.Guardrails)
 	writeRepoRules(&b, "## Constitution", pkt.RepoRules)
-	writeFileAnchors(&b, "## Implementation Plan", pkt.FilesToEdit, pkt.Tests, pkt.Callers, pkt.Callees)
+	writeFileAnchors(&b, "## Implementation Plan", pkt.FilesToEdit, pkt.ReadOnlyFiles, pkt.Tests, pkt.Callers, pkt.Callees)
 	writeCoupledAssets(&b, "## Coupled Assets & Cache-Bust Chain", pkt.CoupledAssets)
 	writeSurgicalContext(&b, "## Surgical Context", pkt.SurgicalContext)
 	writeTasks(&b, "## Tasks", pkt.Tasks)
@@ -160,7 +160,7 @@ func renderSpecKitSpec(pkt SpecPacket) string {
 func renderSpecKitPlan(pkt SpecPacket) string {
 	var b strings.Builder
 	b.WriteString("# Implementation Plan\n\n")
-	writeFileAnchors(&b, "## Target Files & Symbol Anchors", pkt.FilesToEdit, pkt.Tests, pkt.Callers, pkt.Callees)
+	writeFileAnchors(&b, "## Edit Targets", pkt.FilesToEdit, pkt.ReadOnlyFiles, pkt.Tests, pkt.Callers, pkt.Callees)
 	writeCoupledAssets(&b, "## Coupled Assets & Cache-Bust Chain", pkt.CoupledAssets)
 	writeSurgicalContext(&b, "## Surgical Context", pkt.SurgicalContext)
 	return b.String()
@@ -177,7 +177,7 @@ func renderKiro(pkt SpecPacket) string {
 	writeProposalSummary(&b, pkt)
 	writeGuardrails(&b, pkt.Guardrails)
 	writeRepoRules(&b, "## Steering Rules", pkt.RepoRules)
-	writeFileAnchors(&b, "## Design", pkt.FilesToEdit, pkt.Tests, pkt.Callers, pkt.Callees)
+	writeFileAnchors(&b, "## Design", pkt.FilesToEdit, pkt.ReadOnlyFiles, pkt.Tests, pkt.Callers, pkt.Callees)
 	writeCoupledAssets(&b, "## Coupled Assets & Cache-Bust Chain", pkt.CoupledAssets)
 	writeSurgicalContext(&b, "## Surgical Context", pkt.SurgicalContext)
 	writeTasks(&b, "## Tasks", pkt.Tasks)
@@ -202,7 +202,7 @@ func renderKiroRequirements(pkt SpecPacket) string {
 func renderKiroDesign(pkt SpecPacket) string {
 	var b strings.Builder
 	b.WriteString("# Design\n\n")
-	writeFileAnchors(&b, "## Target Files & Symbol Anchors", pkt.FilesToEdit, pkt.Tests, pkt.Callers, pkt.Callees)
+	writeFileAnchors(&b, "## Edit Targets", pkt.FilesToEdit, pkt.ReadOnlyFiles, pkt.Tests, pkt.Callers, pkt.Callees)
 	writeCoupledAssets(&b, "## Coupled Assets & Cache-Bust Chain", pkt.CoupledAssets)
 	writeSurgicalContext(&b, "## Surgical Context", pkt.SurgicalContext)
 	return b.String()
@@ -252,7 +252,7 @@ func writeRepoRules(b *strings.Builder, heading string, rules []RuleExcerpt) {
 	}
 }
 
-func writeFileAnchors(b *strings.Builder, heading string, files []FileAnchor, tests, callers, callees []string) {
+func writeFileAnchors(b *strings.Builder, heading string, files, readOnly []FileAnchor, tests, callers, callees []string) {
 	b.WriteString(heading + "\n\n")
 	if len(files) == 0 {
 		b.WriteString("- _(no files selected)_\n\n")
@@ -266,6 +266,17 @@ func writeFileAnchors(b *strings.Builder, heading string, files []FileAnchor, te
 			if len(syms) > 0 {
 				line += " — " + strings.Join(syms, ", ")
 			}
+			if f.Reason != "" {
+				line += " _(" + f.Reason + ")_"
+			}
+			b.WriteString(line + "\n")
+		}
+		b.WriteByte('\n')
+	}
+	if len(readOnly) > 0 {
+		b.WriteString("### Read-Only Context (signatures / neighbors — do not edit unless required)\n\n")
+		for _, f := range readOnly {
+			line := "- `" + f.Path + "`"
 			if f.Reason != "" {
 				line += " _(" + f.Reason + ")_"
 			}
