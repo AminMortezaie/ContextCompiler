@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // FlowGraph stores lightweight deterministic local import and HTTP route/fetch edges.
@@ -36,6 +37,9 @@ var (
 	staticPathRe     = regexp.MustCompile(`(?i)/static/([^"'?#\s<>]+\.(?:js|mjs|css))(?:\?[^"'\s<>]*)?`)
 	goImportLineRe   = regexp.MustCompile(`"([^"]+)"`)
 	goRouteRe        = regexp.MustCompile(`(?:HandleFunc|Handle|Get|Post|Put|Patch|Delete)\s*\(\s*"(/api/[^"]*)"`)
+	javaPackageRe    = regexp.MustCompile(`(?m)^\s*package\s+([a-zA-Z_][\w.]*)\s*;`)
+	javaImportRe     = regexp.MustCompile(`(?m)^\s*import\s+(?:static\s+)?([a-zA-Z_][\w.]*(?:\.\*)?)\s*;`)
+	javaRouteRe      = regexp.MustCompile(`@(?:Get|Post|Put|Patch|Delete|Request)Mapping\s*\(\s*(?:value\s*=\s*)?["'](/[^"']*)["']`)
 	tplParamRe       = regexp.MustCompile(`\$\{[^}]+\}`)
 	angleParamRe     = regexp.MustCompile(`<[^>]+>`)
 	colonParamRe     = regexp.MustCompile(`:[a-zA-Z0-9_]+`)
@@ -122,23 +126,61 @@ func BuildFlowGraph(repoRoot string, srcFiles []string) FlowGraph {
 	}
 
 	const maxReadBytes = 256 * 1024
-	for _, rel := range srcFiles {
+	type fileBlob struct {
+		rel, ext, content string
+	}
+	blobs := make([]fileBlob, len(srcFiles))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+	for i, rel := range srcFiles {
 		rel = filepath.ToSlash(rel)
 		ext := strings.ToLower(path.Ext(rel))
 		switch ext {
-		case ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".html", ".htm", ".jinja", ".jinja2", ".tmpl", ".go":
+		case ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".html", ".htm", ".jinja", ".jinja2", ".tmpl", ".go", ".java":
 		default:
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(rel)))
-		if err != nil || len(data) == 0 {
+		wg.Add(1)
+		go func(i int, rel, ext string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			data, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+			if err != nil || len(data) == 0 {
+				return
+			}
+			if len(data) > maxReadBytes {
+				data = data[:maxReadBytes]
+			}
+			blobs[i] = fileBlob{rel: rel, ext: ext, content: string(data)}
+		}(i, rel, ext)
+	}
+	wg.Wait()
+
+	javaByFQCN := make(map[string]string)
+	javaByPkg := make(map[string][]string)
+	for _, b := range blobs {
+		if b.ext != ".java" || b.rel == "" {
 			continue
 		}
-		if len(data) > maxReadBytes {
-			data = data[:maxReadBytes]
+		pkg := javaPackageOf(b.rel, b.content)
+		cls := strings.TrimSuffix(path.Base(b.rel), ".java")
+		fqcn := cls
+		if pkg != "" {
+			fqcn = pkg + "." + cls
 		}
-		content := string(data)
+		javaByFQCN[fqcn] = b.rel
+		javaByPkg[pkg] = append(javaByPkg[pkg], b.rel)
+	}
+	for pkg := range javaByPkg {
+		sort.Strings(javaByPkg[pkg])
+	}
 
+	for _, b := range blobs {
+		if b.rel == "" {
+			continue
+		}
+		rel, ext, content := b.rel, b.ext, b.content
 		switch ext {
 		case ".py":
 			scanPythonFlow(rel, content, srcSet, addEdge, addSym, addRoute)
@@ -164,6 +206,8 @@ func BuildFlowGraph(repoRoot string, srcFiles []string) FlowGraph {
 				addRoute(rel, m[1])
 			}
 			scanTemplateRefs(rel, content, srcSet, byBase, addEdge)
+		case ".java":
+			scanJavaFlow(rel, content, srcSet, javaByFQCN, javaByPkg, addEdge, addSym, addRoute)
 		}
 	}
 
@@ -369,6 +413,78 @@ func scanJSFlow(rel, content string, srcSet map[string]bool, byBase map[string][
 	}
 }
 
+func javaPackageOf(rel, content string) string {
+	if m := javaPackageRe.FindStringSubmatch(content); len(m) == 2 {
+		return m[1]
+	}
+	for _, marker := range []string{"/src/main/java/", "/src/test/java/"} {
+		if i := strings.Index(rel, marker); i >= 0 {
+			dir := path.Dir(rel[i+len(marker):])
+			if dir == "." || dir == "" {
+				return ""
+			}
+			return strings.ReplaceAll(dir, "/", ".")
+		}
+	}
+	if strings.HasPrefix(rel, "src/main/java/") {
+		dir := path.Dir(strings.TrimPrefix(rel, "src/main/java/"))
+		if dir == "." || dir == "" {
+			return ""
+		}
+		return strings.ReplaceAll(dir, "/", ".")
+	}
+	if strings.HasPrefix(rel, "src/test/java/") {
+		dir := path.Dir(strings.TrimPrefix(rel, "src/test/java/"))
+		if dir == "." || dir == "" {
+			return ""
+		}
+		return strings.ReplaceAll(dir, "/", ".")
+	}
+	return ""
+}
+
+func resolveJavaImport(imp string, javaByFQCN map[string]string, javaByPkg map[string][]string) []string {
+	imp = strings.TrimSpace(imp)
+	if imp == "" {
+		return nil
+	}
+	if strings.HasSuffix(imp, ".*") {
+		pkg := strings.TrimSuffix(imp, ".*")
+		files := javaByPkg[pkg]
+		if len(files) > 12 {
+			files = files[:12]
+		}
+		return append([]string(nil), files...)
+	}
+	if tgt := javaByFQCN[imp]; tgt != "" {
+		return []string{tgt}
+	}
+	if i := strings.LastIndexByte(imp, '.'); i > 0 {
+		if tgt := javaByFQCN[imp[:i]]; tgt != "" {
+			return []string{tgt}
+		}
+	}
+	return nil
+}
+
+func scanJavaFlow(rel, content string, srcSet map[string]bool, javaByFQCN map[string]string, javaByPkg map[string][]string, addEdge func(string, string), addSym func(string, string, string), addRoute func(string, string)) {
+	for _, m := range javaImportRe.FindAllStringSubmatch(content, -1) {
+		for _, tgt := range resolveJavaImport(m[1], javaByFQCN, javaByPkg) {
+			addEdge(rel, tgt)
+			cls := strings.TrimSuffix(path.Base(tgt), ".java")
+			addSym(rel, cls, tgt)
+		}
+	}
+	for _, m := range javaRouteRe.FindAllStringSubmatch(content, -1) {
+		addRoute(rel, m[1])
+	}
+	if isTestFile(rel) {
+		if src := pairTestToSource(rel, srcSet); src != "" {
+			addEdge(rel, src)
+		}
+	}
+}
+
 func readGoModulePath(repoRoot string) string {
 	data, err := os.ReadFile(filepath.Join(repoRoot, "go.mod"))
 	if err != nil {
@@ -462,7 +578,7 @@ func isMinifiedOrVendor(p string) bool {
 	if strings.HasSuffix(low, ".min.js") || strings.HasSuffix(low, ".min.css") {
 		return true
 	}
-	for _, seg := range []string{"/vendor/", "/dist/", "/node_modules/"} {
+	for _, seg := range []string{"/vendor/", "/dist/", "/node_modules/", "/target/", "/build/", "/.gradle/", "/.venv/"} {
 		if strings.Contains("/"+low, seg) {
 			return true
 		}
