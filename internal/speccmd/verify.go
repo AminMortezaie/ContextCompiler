@@ -269,6 +269,7 @@ func runHybridVerify(
 	grepScores, grepHits := grepActiveFiles(ctx, repoRoot, grepTerms, allSrcFiles, srcSet, manifest)
 	chB := topScoredKeys(grepScores, 12)
 
+	taskTokens := tokenizeText(task)
 	allQueryTokens := tokenizeText(task)
 	for _, gt := range grepTerms {
 		for tok := range tokenizeText(gt) {
@@ -276,7 +277,7 @@ func runHybridVerify(
 		}
 	}
 
-	// Ch-C: Module router scoring.
+	// Ch-C: Module router scoring (with 5x filename/stem lexical boost).
 	chCScores := make(map[string]float64)
 	for rankM, m := range targetMods {
 		modW := 1.0 / (1.0 + 0.25*float64(rankM))
@@ -287,7 +288,7 @@ func runHybridVerify(
 			if _, ok := grepScores[f]; ok {
 				gBoost = 2.0
 			}
-			chCScores[f] += modW * (1.0 + float64(ov) + gBoost)
+			chCScores[f] += modW * (1.0 + float64(ov) + gBoost + filenameStemBoost(f, taskTokens))
 		}
 	}
 	chC := topScoredKeys(chCScores, 12)
@@ -358,7 +359,7 @@ func runHybridVerify(
 				if path.Dir(tgt) == fDir {
 					samePkg = 2.5
 				}
-				chDScores[tgt] += 2.0 + samePkg + 0.8*float64(ov)
+				chDScores[tgt] += 2.0 + samePkg + 0.8*float64(ov) + 0.5*filenameStemBoost(tgt, taskTokens)
 			}
 		}
 		callers := graph.ImportedBy[f]
@@ -372,7 +373,7 @@ func runHybridVerify(
 				if path.Dir(caller) == fDir {
 					samePkg = 1.5
 				}
-				chDScores[caller] += 1.2 + samePkg + 0.6*float64(ov)
+				chDScores[caller] += 1.2 + samePkg + 0.6*float64(ov) + 0.5*filenameStemBoost(caller, taskTokens)
 			}
 		}
 	}
@@ -391,6 +392,9 @@ func runHybridVerify(
 	}
 	chF := cochange.Expand(coSeeds, activeAllowed, coChangeMaxCandidates)
 
+	// Ch-G: High-signal filename/stem lexical match channel across active source files.
+	chG := rankFilenameStemMatches(allSrcFiles, manifest, taskTokens, 6)
+
 	channels := map[string][]string{
 		"ChA_cc":        chA,
 		"ChB_grep":      chB,
@@ -398,6 +402,7 @@ func runHybridVerify(
 		"ChD_1hop":      chD,
 		"ChE_http_flow": chE,
 		"ChF_cochange":  chF,
+		"ChG_stem":      chG,
 	}
 	pool := mergeRecallPool(channels, maxVerifyPool)
 	if len(pool) == 0 {
@@ -478,6 +483,7 @@ func mergeRecallPool(channels map[string][]string, capN int) []string {
 		name  string
 		quota int
 	}{
+		{"ChG_stem", 4},
 		{"ChB_grep", 7},
 		{"ChD_1hop", 7},
 		{"ChE_http_flow", 6},
@@ -1039,4 +1045,56 @@ func isTimeoutErr(err error) bool {
 	}
 	low := strings.ToLower(err.Error())
 	return strings.Contains(low, "deadline exceeded") || strings.Contains(low, "timed out") || strings.Contains(low, "timeout")
+}
+
+// filenameStemBoost returns a BM25F-style lexical boost when prompt tokens directly
+// match a file's basename stem (and parent directory, e.g. mcp/types.py, jobs/service.py,
+// web/routes/job_pages.py, static/css/job-posting.css).
+func filenameStemBoost(rel string, taskTokens map[string]bool) float64 {
+	if len(taskTokens) == 0 {
+		return 0
+	}
+	base := path.Base(filepath.ToSlash(rel))
+	stem := strings.TrimSuffix(base, path.Ext(base))
+	lowStem := strings.ToLower(stem)
+	if lowStem == "" || lowStem == "__init__" {
+		return 0
+	}
+	stemTokens := tokenizeText(stem)
+	matched := tokenOverlap(stemTokens, taskTokens)
+	if matched == 0 {
+		return 0
+	}
+	boost := 5.0 * float64(matched)
+	if len(stemTokens) > 0 && matched == len(stemTokens) {
+		boost += 5.0
+	}
+	if len(lowStem) >= 3 && taskTokens[lowStem] {
+		boost += 3.0
+	}
+	parentDir := path.Base(path.Dir(filepath.ToSlash(rel)))
+	if parentDir != "" && parentDir != "." && parentDir != "/" {
+		if dirMatched := tokenOverlap(tokenizeText(parentDir), taskTokens); dirMatched > 0 {
+			boost += 4.0 * float64(dirMatched)
+		}
+	}
+	return boost
+}
+
+// rankFilenameStemMatches returns active source files with strong exact/full stem matches
+// to prompt tokens so high-signal files are not crowded out during channel merge.
+func rankFilenameStemMatches(allSrcFiles []string, manifest SurfaceManifest, taskTokens map[string]bool, limit int) []string {
+	if len(taskTokens) == 0 || limit <= 0 {
+		return nil
+	}
+	scores := make(map[string]float64)
+	for _, f := range allSrcFiles {
+		if manifest.StatusFor(f) == SurfaceLowActivity {
+			continue
+		}
+		if b := filenameStemBoost(f, taskTokens); b >= 8.0 {
+			scores[f] = b
+		}
+	}
+	return topScoredKeys(scores, limit)
 }

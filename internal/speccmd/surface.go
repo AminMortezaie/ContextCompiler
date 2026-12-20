@@ -196,7 +196,7 @@ func BuildSurfaceManifest(ctx context.Context, repoRoot string, srcFiles []strin
 }
 
 const (
-	surfaceFlowCacheVersion = 2
+	surfaceFlowCacheVersion = 3
 	surfaceFlowCacheFile    = "surface-flow-cache.json"
 )
 
