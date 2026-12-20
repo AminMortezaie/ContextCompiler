@@ -11,14 +11,14 @@ import (
 
 // FlowGraph stores lightweight deterministic local import and HTTP route/fetch edges.
 type FlowGraph struct {
-	Imports      map[string][]string
-	ImportedBy   map[string][]string
-	SymImports   map[string]map[string]string // file -> symbol -> targetFile
-	FileRoutes   map[string][]string          // backend file -> normalized routes
-	RouteToFiles map[string][]string          // normalized route -> backend files
-	FileFetches  map[string][]string          // frontend file -> normalized fetch URLs
-	FEToBE       map[string][]string          // frontend file -> backend route files
-	BEToFE       map[string][]string          // backend route file -> frontend files
+	Imports      map[string][]string          `json:"imports"`
+	ImportedBy   map[string][]string          `json:"imported_by"`
+	SymImports   map[string]map[string]string `json:"sym_imports"`    // file -> symbol -> targetFile
+	FileRoutes   map[string][]string          `json:"file_routes"`    // backend file -> normalized routes
+	RouteToFiles map[string][]string          `json:"route_to_files"` // normalized route -> backend files
+	FileFetches  map[string][]string          `json:"file_fetches"`   // frontend file -> normalized fetch URLs
+	FEToBE       map[string][]string          `json:"fe_to_be"`       // frontend file -> backend route files
+	BEToFE       map[string][]string          `json:"be_to_fe"`       // backend route file -> frontend files
 }
 
 var (
