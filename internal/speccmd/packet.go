@@ -205,8 +205,7 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 	}
 
 	allSrcFiles := collectSourceFiles(cf)
-	manifest := BuildSurfaceManifest(ctx, repoRoot, allSrcFiles)
-	flowGraph := BuildFlowGraph(repoRoot, allSrcFiles)
+	manifest, flowGraph := LoadOrBuildSurfaceAndFlow(ctx, repoRoot, filepath.Dir(ctxPath), allSrcFiles)
 
 	type rankedFile struct {
 		rel   string

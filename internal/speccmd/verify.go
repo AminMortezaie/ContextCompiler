@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -25,7 +26,12 @@ import (
 // DefaultVerifyModel is the default cheap model for Layer-2 Hybrid M5 verification.
 const DefaultVerifyModel = "opencode-go/deepseek-v4.1-flash"
 
-const maxVerifyPool = 36
+const (
+	maxVerifyPool      = 36
+	verifyCallTimeout  = 180 * time.Second
+	stage2SnippetLines = 36
+	stage2SnippetChars = 1600
+)
 
 var (
 	camelSplitRe   = regexp.MustCompile(`([a-z])([A-Z])`)
@@ -70,7 +76,7 @@ func (c *openCodeClient) Generate(ctx context.Context, req llm.Request) (llm.Res
 	}
 	fullPrompt += req.Prompt
 
-	gctx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	gctx, cancel := context.WithTimeout(ctx, verifyCallTimeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(gctx, c.bin, "run", "--format", "json", "-m", c.model, "--dir", tmpDir)
@@ -381,49 +387,15 @@ func runHybridVerify(
 		poolSet[f] = true
 	}
 
-	var dossiers []string
-	for idx, f := range pool {
-		st := manifest.StatusFor(f)
-		var edgeParts []string
-		if imp := filterInSet(graph.Imports[f], poolSet, 5); len(imp) > 0 {
-			edgeParts = append(edgeParts, "imports: "+strings.Join(imp, ", "))
-		}
-		if by := filterInSet(graph.ImportedBy[f], poolSet, 5); len(by) > 0 {
-			edgeParts = append(edgeParts, "imported_by: "+strings.Join(by, ", "))
-		}
-		if fb := filterInSet(graph.FEToBE[f], poolSet, 4); len(fb) > 0 {
-			edgeParts = append(edgeParts, "fetches_routes_in: "+strings.Join(fb, ", "))
-		}
-		if bf := filterInSet(graph.BEToFE[f], poolSet, 4); len(bf) > 0 {
-			edgeParts = append(edgeParts, "fetched_by: "+strings.Join(bf, ", "))
-		}
-		if cs := sortedKeys(calledSyms[f], 5); len(cs) > 0 {
-			edgeParts = append(edgeParts, "called_syms_near_hit: "+strings.Join(cs, ", "))
-		}
-		edgeStr := ""
-		if len(edgeParts) > 0 {
-			edgeStr = " | " + strings.Join(edgeParts, " ; ")
-		}
-		snip := extractEvidenceSnippet(repoRoot, f, grepHits[f], calledSyms[f], allQueryTokens, 42, 2000)
-		dossiers = append(dossiers, fmt.Sprintf("=== [%d] %s [%s]%s ===\n%s", idx+1, f, st, edgeStr, snip))
-	}
-
-	s2Prompt := fmt.Sprintf(
-		"Issue Description:\n%s\n\n%s\n\n"+
-			"You are Stage 2 (Evidence-Grounded Code Verifier) of a precision code localization system.\n"+
-			"Below are the ONLY candidate source files from Stage 1, with their REAL code snippets and in-pool import/HTTP edges.\n\n"+
-			"DECISION RULES (read carefully):\n"+
-			"1. Put a file in edit ONLY if its code snippet shows concrete evidence that THIS file's logic, route handler, query, data types/schema, or UI rendering MUST be modified to fix/implement the issue. Cite the exact symbol/function and a 1-sentence reason.\n"+
-			"2. ROOT-CAUSE vs CALLER: If File A calls helper fn() defined in File B, check BOTH snippets carefully! If fn() in File B returns the wrong type/format (or is shared across multiple callers), fix the root cause in File B (edit) and put File A in read_only unless File A itself must also change.\n"+
-			"3. CROSS-LAYER COMPLETENESS: If the issue spans multiple layers (e.g. Frontend JS -> Backend HTTP Route -> Service -> Repo/Types), include EVERY layer whose code must change in edit! Trace fetches_routes_in and imports edges carefully.\n"+
-			"4. ACTIVE SURFACE: Never edit a [LOW-ACTIVITY/UNWIRED] shadow directory file when an [ACTIVE-PRIMARY] file implements the live feature.\n"+
-			"5. Drop all unrelated files (do not list them). Be surgical: zero speculative edits, zero missed required layers.\n\n"+
-			"CANDIDATE CODE EVIDENCE:\n%s\n\n"+
-			`Return JSON ONLY: {"edit": [{"path": "...", "symbol": "...", "reason": "..."}], "read_only": ["..."]}`,
-		task, manifest.Summary, strings.Join(dossiers, "\n\n"),
-	)
+	dossiers := buildStage2Dossiers(repoRoot, pool, poolSet, manifest, graph, grepHits, calledSyms, allQueryTokens, stage2SnippetLines, stage2SnippetChars)
+	s2Prompt := buildStage2Prompt(task, manifest.Summary, dossiers)
 
 	s2Resp, err := client.Generate(ctx, llm.Request{Prompt: s2Prompt})
+	if err != nil && isTimeoutErr(err) {
+		warnf(opts.Warn, "cc spec: -verify Stage 2 timed out (%v); retrying once with half-length snippets\n", err)
+		compactDossiers := buildStage2Dossiers(repoRoot, pool, poolSet, manifest, graph, grepHits, calledSyms, allQueryTokens, stage2SnippetLines/2, stage2SnippetChars/2)
+		s2Resp, err = client.Generate(ctx, llm.Request{Prompt: buildStage2Prompt(task, manifest.Summary, compactDossiers)})
+	}
 	if err != nil {
 		warnf(opts.Warn, "cc spec: -verify Stage 2 failed (%v); falling back to Layer-1 deterministic spec\n", err)
 		return nil, nil, false
@@ -939,4 +911,72 @@ func warnf(w io.Writer, format string, args ...any) {
 	if w != nil {
 		fmt.Fprintf(w, format, args...)
 	}
+}
+
+func buildStage2Dossiers(
+	repoRoot string,
+	pool []string,
+	poolSet map[string]bool,
+	manifest SurfaceManifest,
+	graph FlowGraph,
+	grepHits map[string][]grepHit,
+	calledSyms map[string]map[string]bool,
+	allQueryTokens map[string]bool,
+	maxLines, maxChars int,
+) []string {
+	dossiers := make([]string, 0, len(pool))
+	for idx, f := range pool {
+		st := manifest.StatusFor(f)
+		var edgeParts []string
+		if imp := filterInSet(graph.Imports[f], poolSet, 5); len(imp) > 0 {
+			edgeParts = append(edgeParts, "imports: "+strings.Join(imp, ", "))
+		}
+		if by := filterInSet(graph.ImportedBy[f], poolSet, 5); len(by) > 0 {
+			edgeParts = append(edgeParts, "imported_by: "+strings.Join(by, ", "))
+		}
+		if fb := filterInSet(graph.FEToBE[f], poolSet, 4); len(fb) > 0 {
+			edgeParts = append(edgeParts, "fetches_routes_in: "+strings.Join(fb, ", "))
+		}
+		if bf := filterInSet(graph.BEToFE[f], poolSet, 4); len(bf) > 0 {
+			edgeParts = append(edgeParts, "fetched_by: "+strings.Join(bf, ", "))
+		}
+		if cs := sortedKeys(calledSyms[f], 5); len(cs) > 0 {
+			edgeParts = append(edgeParts, "called_syms_near_hit: "+strings.Join(cs, ", "))
+		}
+		edgeStr := ""
+		if len(edgeParts) > 0 {
+			edgeStr = " | " + strings.Join(edgeParts, " ; ")
+		}
+		snip := extractEvidenceSnippet(repoRoot, f, grepHits[f], calledSyms[f], allQueryTokens, maxLines, maxChars)
+		dossiers = append(dossiers, fmt.Sprintf("=== [%d] %s [%s]%s ===\n%s", idx+1, f, st, edgeStr, snip))
+	}
+	return dossiers
+}
+
+func buildStage2Prompt(task, surfaceSummary string, dossiers []string) string {
+	return fmt.Sprintf(
+		"Issue Description:\n%s\n\n%s\n\n"+
+			"You are Stage 2 (Evidence-Grounded Code Verifier) of a precision code localization system.\n"+
+			"Below are the ONLY candidate source files from Stage 1, with their REAL code snippets and in-pool import/HTTP edges.\n\n"+
+			"DECISION RULES (read carefully):\n"+
+			"1. Put a file in edit ONLY if its code snippet shows concrete evidence that THIS file's logic, route handler, query, data types/schema, or UI rendering MUST be modified to fix/implement the issue. Cite the exact symbol/function and a 1-sentence reason.\n"+
+			"2. SHARED-HELPER ROOT-CAUSE PRIORITY: When a bug involves formatting, parsing, data conversion, validation, or shared business logic (e.g. a date formatter like formatFriendlyDate in utils.js, or a salary/unit helper like _salary_unit_label in service.py) and BOTH a UI/route caller (e.g. render.js) and the shared helper file appear in the candidate pool, the shared helper file MUST be placed in edit (fixing the root cause once for all callers and unit tests) — NEVER relegate the shared helper to read_only while patching around it in a caller. Put the caller in read_only unless the caller itself also passes wrong arguments or must change its own rendering/wiring.\n"+
+			"3. CROSS-LAYER COMPLETENESS: If the issue spans multiple layers (e.g. Frontend JS -> Backend HTTP Route -> Service -> Repo/Types), include EVERY layer whose code must change in edit! Trace fetches_routes_in and imports edges carefully.\n"+
+			"4. ACTIVE SURFACE: Never edit a [LOW-ACTIVITY/UNWIRED] shadow directory file when an [ACTIVE-PRIMARY] file implements the live feature.\n"+
+			"5. Drop all unrelated files (do not list them). Be surgical: zero speculative edits, zero missed required layers.\n\n"+
+			"CANDIDATE CODE EVIDENCE:\n%s\n\n"+
+			`Return JSON ONLY: {"edit": [{"path": "...", "symbol": "...", "reason": "..."}], "read_only": ["..."]}`,
+		task, surfaceSummary, strings.Join(dossiers, "\n\n"),
+	)
+}
+
+func isTimeoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "deadline exceeded") || strings.Contains(low, "timed out") || strings.Contains(low, "timeout")
 }
