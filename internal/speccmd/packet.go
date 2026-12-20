@@ -315,15 +315,7 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 	for _, rf := range testRanked {
 		selectedTests = append(selectedTests, rf.rel)
 	}
-	if len(filesToEdit) == 0 && len(selectedTests) > 0 {
-		for _, rel := range selectedTests {
-			filesToEdit = append(filesToEdit, FileAnchor{
-				Path:    rel,
-				Reason:  auditReason["file:"+rel],
-				Symbols: pickSymbolAnchors(symByFile[rel], contract.Keywords, 4),
-			})
-		}
-	}
+	filesToEdit = filterDefaultCodeAnchors(filesToEdit, allowDocs, 0)
 
 	const maxVerifyFallbackEditTargets = 3
 	var newFiles []NewFileTarget
@@ -332,7 +324,7 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 		if !allowDocs {
 			filtered := make([]string, 0, len(allSrcFiles))
 			for _, f := range allSrcFiles {
-				if !isNonCodeDocOrSkill(f) {
+				if !isForbiddenEditTarget(f) {
 					filtered = append(filtered, f)
 				}
 			}
@@ -343,9 +335,13 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 			ccRankedPaths = append(ccRankedPaths, rf.rel)
 		}
 		if vres, ok := runHybridVerify(ctx, repoRoot, opts.Task, verifySrcFiles, allTestFiles, ccRankedPaths, manifest, flowGraph, coChangeGraph, symByFile, contract.Keywords, opts); ok {
-			filesToEdit = vres.Edit
-			readOnlyFiles = vres.ReadOnly
+			filesToEdit, readOnlyFiles = refineVerifiedEdits(repoRoot, opts.Task, vres.Edit, vres.ReadOnly, flowGraph, coChangeGraph, allowDocs)
 			newFiles = vres.NewFiles
+			if len(filesToEdit) == 0 && len(newFiles) == 0 {
+				filesToEdit = consensusFallbackAnchors(opts.Task, ccRankedPaths, verifySrcFiles, manifest, flowGraph, coChangeGraph, allowDocs, maxVerifyFallbackEditTargets, auditReason, symByFile, contract.Keywords)
+			}
+		} else if fb := consensusFallbackAnchors(opts.Task, ccRankedPaths, verifySrcFiles, manifest, flowGraph, coChangeGraph, allowDocs, maxVerifyFallbackEditTargets, auditReason, symByFile, contract.Keywords); len(fb) > 0 {
+			filesToEdit = fb
 		} else {
 			filesToEdit = filterDefaultCodeAnchors(filesToEdit, allowDocs, maxVerifyFallbackEditTargets)
 		}
@@ -447,23 +443,41 @@ func primaryWebScope(files []FileAnchor) []string {
 }
 
 func isTestFile(rel string) bool {
-	lower := strings.ToLower(filepath.ToSlash(rel))
-	base := filepath.Base(lower)
+	slash := filepath.ToSlash(rel)
+	lower := strings.ToLower(slash)
+	origBase := path.Base(slash)
+	base := strings.ToLower(origBase)
+	if strings.HasSuffix(base, ".java") {
+		if strings.Contains(lower, "/src/test/") || strings.HasPrefix(lower, "src/test/") ||
+			strings.Contains(lower, "/tests/") || strings.HasPrefix(lower, "tests/") ||
+			strings.Contains(lower, "/test/") || strings.HasPrefix(lower, "test/") {
+			return true
+		}
+		return isJavaTestFilename(origBase)
+	}
 	if strings.HasPrefix(base, "test_") ||
 		strings.HasSuffix(base, "_test.go") ||
 		strings.HasSuffix(base, "_test.py") ||
 		strings.HasSuffix(base, ".test.js") ||
 		strings.HasSuffix(base, ".test.ts") ||
 		strings.HasSuffix(base, ".spec.js") ||
-		strings.HasSuffix(base, ".spec.ts") ||
-		strings.HasSuffix(base, "test.java") ||
-		strings.HasSuffix(base, "tests.java") ||
-		(strings.HasPrefix(base, "test") && strings.HasSuffix(base, ".java")) {
+		strings.HasSuffix(base, ".spec.ts") {
 		return true
 	}
-	return strings.HasPrefix(lower, "tests/") || strings.Contains(lower, "/tests/") ||
-		strings.Contains(lower, "/__tests__/") ||
-		strings.HasPrefix(lower, "src/test/") || strings.Contains(lower, "/src/test/")
+	return strings.HasPrefix(lower, "tests/") || strings.Contains(lower, "/tests/") || strings.Contains(lower, "/__tests__/")
+}
+
+func isJavaTestFilename(base string) bool {
+	for _, suf := range []string{"Test.java", "Tests.java", "TestCase.java", "IT.java", "ITCase.java", "Spec.java"} {
+		if strings.HasSuffix(base, suf) {
+			return true
+		}
+	}
+	if strings.HasPrefix(base, "Test") && strings.HasSuffix(base, ".java") {
+		rest := strings.TrimSuffix(strings.TrimPrefix(base, "Test"), ".java")
+		return rest != "" && rest[0] >= 'A' && rest[0] <= 'Z'
+	}
+	return false
 }
 
 func collectTestFiles(cf *initproj.ContextFile) []string {
@@ -1369,4 +1383,227 @@ func collectSourceFiles(cf *initproj.ContextFile) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func consensusFallbackAnchors(
+	task string,
+	ccRanked, allSrc []string,
+	manifest SurfaceManifest,
+	graph FlowGraph,
+	cochange CoChangeGraph,
+	allowDocs bool,
+	maxKeep int,
+	auditReason map[string]string,
+	symByFile map[string][]state.Symbol,
+	keywords []string,
+) []FileAnchor {
+	paths := rankConsensusCodeFiles(task, ccRanked, allSrc, manifest, graph, cochange, allowDocs, maxKeep)
+	out := make([]FileAnchor, 0, len(paths))
+	for _, p := range paths {
+		reason := auditReason["file:"+p]
+		if reason == "" {
+			reason = "consensus-fallback"
+		}
+		out = append(out, FileAnchor{
+			Path:    p,
+			Reason:  reason,
+			Symbols: pickSymbolAnchors(symByFile[p], keywords, 4),
+		})
+	}
+	return out
+}
+
+func rankConsensusCodeFiles(
+	task string,
+	ccRanked, allSrc []string,
+	manifest SurfaceManifest,
+	graph FlowGraph,
+	cochange CoChangeGraph,
+	allowDocs bool,
+	maxKeep int,
+) []string {
+	taskTokens := tokenizeText(task)
+	bm25Rank := make(map[string]int, len(ccRanked))
+	for i, f := range ccRanked {
+		bm25Rank[f] = i
+	}
+	stemHits := make(map[string]bool)
+	for _, f := range rankFilenameStemMatches(allSrc, manifest, taskTokens, 12) {
+		stemHits[f] = true
+	}
+	seeds := uniqueStrings(append(sliceHead(ccRanked, 5), rankFilenameStemMatches(allSrc, manifest, taskTokens, 4)...))
+	flowN := make(map[string]bool)
+	coN := make(map[string]bool)
+	for _, s := range seeds {
+		for _, nb := range graph.Imports[s] {
+			flowN[nb] = true
+		}
+		for _, nb := range graph.ImportedBy[s] {
+			flowN[nb] = true
+		}
+		for _, nb := range graph.FEToBE[s] {
+			flowN[nb] = true
+		}
+		for _, nb := range graph.BEToFE[s] {
+			flowN[nb] = true
+		}
+		for _, e := range cochange.Neighbors[s] {
+			coN[e.Path] = true
+		}
+	}
+
+	cands := uniqueStrings(append(append([]string{}, ccRanked...), allSrc...))
+	scores := make(map[string]float64, len(cands))
+	for _, f := range cands {
+		if isTestFile(f) || (!allowDocs && isForbiddenEditTarget(f)) {
+			continue
+		}
+		ch := 0
+		if r, ok := bm25Rank[f]; ok && r < 12 {
+			ch++
+		}
+		if stemHits[f] || filenameStemBoost(f, taskTokens) >= 8 {
+			ch++
+		}
+		if flowN[f] {
+			ch++
+		}
+		if coN[f] {
+			ch++
+		}
+		if manifest.StatusFor(f) != SurfaceLowActivity {
+			ch++
+		}
+		rankScore := 0.0
+		if r, ok := bm25Rank[f]; ok {
+			rankScore = 1.0 / (1.0 + float64(r))
+		}
+		if ch == 0 && rankScore == 0 {
+			continue
+		}
+		scores[f] = float64(ch)*10 + rankScore + 0.05*filenameStemBoost(f, taskTokens)
+	}
+	if maxKeep <= 0 {
+		maxKeep = 3
+	}
+	return topScoredKeys(scores, maxKeep)
+}
+
+func refineVerifiedEdits(
+	repoRoot, task string,
+	edit, readOnly []FileAnchor,
+	graph FlowGraph,
+	cochange CoChangeGraph,
+	allowDocs bool,
+) ([]FileAnchor, []FileAnchor) {
+	taskTokens := tokenizeText(task)
+	var kept []FileAnchor
+	seen := make(map[string]bool)
+	for _, a := range edit {
+		if a.Path == "" || seen[a.Path] || isTestFile(a.Path) || (!allowDocs && isForbiddenEditTarget(a.Path)) {
+			continue
+		}
+		seen[a.Path] = true
+		kept = append(kept, a)
+	}
+
+	var strong, weak []FileAnchor
+	for _, a := range kept {
+		if hasDirectTaskEvidence(repoRoot, a.Path, taskTokens) {
+			strong = append(strong, a)
+			continue
+		}
+		neighbor := false
+		for _, b := range kept {
+			if b.Path != a.Path && isFlowOrCochangeNeighbor(a.Path, b.Path, graph, cochange) {
+				neighbor = true
+				break
+			}
+		}
+		if neighbor {
+			weak = append(weak, a)
+		} else {
+			strong = append(strong, a)
+		}
+	}
+	if len(strong) == 0 {
+		strong = kept
+		weak = nil
+	}
+
+	roSeen := make(map[string]bool)
+	editSeen := make(map[string]bool, len(strong))
+	for _, a := range strong {
+		editSeen[a.Path] = true
+	}
+	var ro []FileAnchor
+	addRO := func(a FileAnchor) {
+		if a.Path == "" || editSeen[a.Path] || roSeen[a.Path] || isTestFile(a.Path) {
+			return
+		}
+		if !allowDocs && isNonCodeDocOrSkill(a.Path) {
+			return
+		}
+		roSeen[a.Path] = true
+		if a.Reason == "" {
+			a.Reason = "verified-read-only"
+		}
+		ro = append(ro, a)
+	}
+	for _, a := range readOnly {
+		addRO(a)
+	}
+	for _, a := range weak {
+		a.Reason = "demoted-weak-neighbor"
+		addRO(a)
+	}
+	if len(ro) > 5 {
+		ro = ro[:5]
+	}
+	return strong, ro
+}
+
+func hasDirectTaskEvidence(repoRoot, rel string, taskTokens map[string]bool) bool {
+	if filenameStemBoost(rel, taskTokens) >= 5 {
+		return true
+	}
+	if tokenOverlap(tokenizeText(rel), taskTokens) >= 1 {
+		return true
+	}
+	skel := readCompactSkeleton(repoRoot, rel, 24)
+	return tokenOverlap(tokenizeText(skel+" "+rel), taskTokens) >= 1
+}
+
+func isFlowOrCochangeNeighbor(a, b string, graph FlowGraph, cochange CoChangeGraph) bool {
+	for _, nb := range graph.Imports[a] {
+		if nb == b {
+			return true
+		}
+	}
+	for _, nb := range graph.ImportedBy[a] {
+		if nb == b {
+			return true
+		}
+	}
+	for _, nb := range graph.FEToBE[a] {
+		if nb == b {
+			return true
+		}
+	}
+	for _, nb := range graph.BEToFE[a] {
+		if nb == b {
+			return true
+		}
+	}
+	for _, e := range cochange.Neighbors[a] {
+		if e.Path == b {
+			return true
+		}
+	}
+	for _, e := range cochange.Neighbors[b] {
+		if e.Path == a {
+			return true
+		}
+	}
+	return false
 }
