@@ -22,37 +22,46 @@ type FlowGraph struct {
 }
 
 var (
-	pyFromImportRe  = regexp.MustCompile(`(?m)^\s*from\s+(\.{0,3}[a-zA-Z0-9_.]*)\s+import\s+([^\n#]+)`)
-	pyImportRe      = regexp.MustCompile(`(?m)^\s*import\s+([a-zA-Z0-9_., ]+)`)
-	pyURLPrefixRe   = regexp.MustCompile(`url_prefix\s*=\s*["'](/[^"']+)["']`)
-	pyRouteDecRe    = regexp.MustCompile(`@\w+\.(?:route|get|post|put|patch|delete)\s*\(\s*["'](/[^"']*)["']`)
-	pyPathRouteRe   = regexp.MustCompile(`(?:path|add_url_rule)\s*\(\s*["'](/api/[^"']*)["']`)
-	jsImportRe      = regexp.MustCompile(`import\s+([^;\n]+?)\s+from\s+["']([^"'?]+)(?:\?[^"']*)?["']`)
-	jsBareImportRe  = regexp.MustCompile(`import\s+["']([^"'?]+)(?:\?[^"']*)?["']`)
-	apiFetchRe      = regexp.MustCompile("['\"\x60](/api/[^'\"\x60\n]{2,160})['\"\x60]")
-	htmlScriptSrcRe = regexp.MustCompile(`src\s*=\s*["']([^"']+\.js)(?:\?[^"']*)?["']`)
-	goImportLineRe  = regexp.MustCompile(`"([^"]+)"`)
-	goRouteRe       = regexp.MustCompile(`(?:HandleFunc|Handle|Get|Post|Put|Patch|Delete)\s*\(\s*"(/api/[^"]*)"`)
-	tplParamRe      = regexp.MustCompile(`\$\{[^}]+\}`)
-	angleParamRe    = regexp.MustCompile(`<[^>]+>`)
-	colonParamRe    = regexp.MustCompile(`:[a-zA-Z0-9_]+`)
-	multiSlashRe    = regexp.MustCompile(`/+`)
+	pyFromImportRe   = regexp.MustCompile(`(?m)^\s*from\s+(\.{0,3}[a-zA-Z0-9_.]*)\s+import\s+(?:\(([^)]*)\)|([^\n#]+))`)
+	pyImportRe       = regexp.MustCompile(`(?m)^\s*import\s+([a-zA-Z0-9_., ]+)`)
+	pyURLPrefixRe    = regexp.MustCompile(`(?:url_prefix|prefix)\s*=\s*["'](/[^"']+)["']`)
+	pyRouteDecRe     = regexp.MustCompile(`@\w+\.(?:route|get|post|put|patch|delete)\s*\(\s*["'](/[^"']*)["']`)
+	pyPathRouteRe    = regexp.MustCompile(`(?:path|add_url_rule)\s*\(\s*["'](/api/[^"']*)["']`)
+	jsImportRe       = regexp.MustCompile(`import\s+([^;\n]+?)\s+from\s+["']([^"'?]+)(?:\?[^"']*)?["']`)
+	jsBareImportRe   = regexp.MustCompile(`import\s+["']([^"'?]+)(?:\?[^"']*)?["']`)
+	apiFetchRe       = regexp.MustCompile("['\"\x60](/api/[^'\"\x60\n]{2,160})['\"\x60]")
+	quotedTemplateRe = regexp.MustCompile(`["']([a-zA-Z0-9_./-]+\.(?:html?|jinja2?|tmpl))["']`)
+	htmlAssetAttrRe  = regexp.MustCompile(`(?i)(?:src|href)\s*=\s*["']([^"'?#\s]+\.(?:js|mjs|css))(?:\?[^"']*)?(?:#[^"']*)?["']`)
+	urlForStaticRe   = regexp.MustCompile(`(?i)url_for\s*\(\s*["']static["']\s*,\s*filename\s*=\s*["']([^"'?#\s]+\.(?:js|mjs|css))(?:\?[^"']*)?["']`)
+	staticPathRe     = regexp.MustCompile(`(?i)/static/([^"'?#\s<>]+\.(?:js|mjs|css))(?:\?[^"'\s<>]*)?`)
+	goImportLineRe   = regexp.MustCompile(`"([^"]+)"`)
+	goRouteRe        = regexp.MustCompile(`(?:HandleFunc|Handle|Get|Post|Put|Patch|Delete)\s*\(\s*"(/api/[^"]*)"`)
+	tplParamRe       = regexp.MustCompile(`\$\{[^}]+\}`)
+	angleParamRe     = regexp.MustCompile(`<[^>]+>`)
+	colonParamRe     = regexp.MustCompile(`:[a-zA-Z0-9_]+`)
+	multiSlashRe     = regexp.MustCompile(`/+`)
 )
 
 // BuildFlowGraph scans srcFiles under repoRoot (capped at 256KB per file) to build
 // deterministic import and frontend-fetch <-> backend-route edges.
 func BuildFlowGraph(repoRoot string, srcFiles []string) FlowGraph {
 	srcSet := make(map[string]bool, len(srcFiles))
+	byBase := make(map[string][]string, len(srcFiles))
 	dirGoFile := make(map[string]string)
 	for _, f := range srcFiles {
 		f = filepath.ToSlash(f)
 		srcSet[f] = true
+		base := strings.ToLower(path.Base(f))
+		byBase[base] = append(byBase[base], f)
 		if strings.HasSuffix(f, ".go") && !isTestFile(f) {
 			d := path.Dir(f)
 			if cur, ok := dirGoFile[d]; !ok || f < cur {
 				dirGoFile[d] = f
 			}
 		}
+	}
+	for base := range byBase {
+		sort.Strings(byBase[base])
 	}
 
 	goModule := readGoModulePath(repoRoot)
@@ -117,7 +126,7 @@ func BuildFlowGraph(repoRoot string, srcFiles []string) FlowGraph {
 		rel = filepath.ToSlash(rel)
 		ext := strings.ToLower(path.Ext(rel))
 		switch ext {
-		case ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".html", ".htm", ".go":
+		case ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".html", ".htm", ".jinja", ".jinja2", ".tmpl", ".go":
 		default:
 			continue
 		}
@@ -133,25 +142,12 @@ func BuildFlowGraph(repoRoot string, srcFiles []string) FlowGraph {
 		switch ext {
 		case ".py":
 			scanPythonFlow(rel, content, srcSet, addEdge, addSym, addRoute)
+			scanTemplateRefs(rel, content, srcSet, byBase, addEdge)
 		case ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx":
-			scanJSFlow(rel, content, srcSet, addEdge, addSym, addFetch)
-		case ".html", ".htm":
-			for _, m := range htmlScriptSrcRe.FindAllStringSubmatch(content, -1) {
-				srcAttr := strings.TrimLeft(m[1], "/")
-				cands := []string{
-					path.Clean(path.Join(path.Dir(rel), srcAttr)),
-					srcAttr,
-				}
-				if idx := strings.IndexByte(rel, '/'); idx > 0 {
-					cands = append(cands, rel[:idx]+"/"+srcAttr)
-				}
-				for _, c := range cands {
-					if srcSet[c] {
-						addEdge(rel, c)
-						break
-					}
-				}
-			}
+			scanJSFlow(rel, content, srcSet, byBase, addEdge, addSym, addFetch)
+			scanTemplateRefs(rel, content, srcSet, byBase, addEdge)
+		case ".html", ".htm", ".jinja", ".jinja2", ".tmpl":
+			scanHTMLAssets(rel, content, srcSet, byBase, addEdge)
 		case ".go":
 			if goModule != "" {
 				for _, m := range goImportLineRe.FindAllStringSubmatch(content, -1) {
@@ -167,6 +163,7 @@ func BuildFlowGraph(repoRoot string, srcFiles []string) FlowGraph {
 			for _, m := range goRouteRe.FindAllStringSubmatch(content, -1) {
 				addRoute(rel, m[1])
 			}
+			scanTemplateRefs(rel, content, srcSet, byBase, addEdge)
 		}
 	}
 
@@ -235,16 +232,38 @@ func scanPythonFlow(rel, content string, srcSet map[string]bool, addEdge func(st
 		if srcSet[base+"/__init__.py"] {
 			return base + "/__init__.py"
 		}
+		if idx := strings.IndexByte(rel, '/'); idx > 0 {
+			prefixed := rel[:idx] + "/" + base
+			if srcSet[prefixed+".py"] {
+				return prefixed + ".py"
+			}
+			if srcSet[prefixed+"/__init__.py"] {
+				return prefixed + "/__init__.py"
+			}
+		}
 		return ""
 	}
 
 	for _, m := range pyFromImportRe.FindAllStringSubmatch(content, -1) {
 		mod, names := m[1], m[2]
+		if names == "" {
+			names = m[3]
+		} else {
+			// Strip inline comments inside parenthesized multi-line imports.
+			var cleaned []string
+			for _, ln := range strings.Split(names, "\n") {
+				if i := strings.IndexByte(ln, '#'); i >= 0 {
+					ln = ln[:i]
+				}
+				cleaned = append(cleaned, ln)
+			}
+			names = strings.Join(cleaned, " ")
+		}
 		tgt := resolvePy(mod)
 		if tgt != "" {
 			addEdge(rel, tgt)
 		}
-		names = strings.Trim(names, "() \t")
+		names = strings.Trim(names, "() \t\r\n")
 		for _, part := range strings.Split(names, ",") {
 			part = strings.TrimSpace(part)
 			if part == "" {
@@ -302,23 +321,25 @@ func scanPythonFlow(rel, content string, srcSet map[string]bool, addEdge func(st
 	}
 }
 
-func scanJSFlow(rel, content string, srcSet map[string]bool, addEdge func(string, string), addSym func(string, string, string), addFetch func(string, string)) {
+func scanJSFlow(rel, content string, srcSet map[string]bool, byBase map[string][]string, addEdge func(string, string), addSym func(string, string, string), addFetch func(string, string)) {
 	baseDir := path.Dir(rel)
 	resolveJS := func(spec string) string {
-		if !strings.HasPrefix(spec, ".") && !strings.HasPrefix(spec, "/") {
-			return ""
-		}
-		cand := strings.TrimLeft(spec, "/")
-		if strings.HasPrefix(spec, ".") {
-			cand = path.Clean(path.Join(baseDir, spec))
-		}
-		if srcSet[cand] {
-			return cand
-		}
-		for _, ext := range []string{".js", ".ts", ".tsx", ".jsx", "/index.js", "/index.ts", "/index.tsx"} {
-			if srcSet[cand+ext] {
-				return cand + ext
+		if strings.HasPrefix(spec, ".") || strings.HasPrefix(spec, "/") {
+			cand := strings.TrimLeft(spec, "/")
+			if strings.HasPrefix(spec, ".") {
+				cand = path.Clean(path.Join(baseDir, spec))
 			}
+			if srcSet[cand] {
+				return cand
+			}
+			for _, ext := range []string{".js", ".ts", ".tsx", ".jsx", "/index.js", "/index.ts", "/index.tsx"} {
+				if srcSet[cand+ext] {
+					return cand + ext
+				}
+			}
+		}
+		if strings.HasSuffix(strings.ToLower(spec), ".css") {
+			return resolveRepoAsset(rel, strings.TrimPrefix(spec, "@/"), srcSet, byBase)
 		}
 		return ""
 	}
@@ -416,4 +437,115 @@ func flattenSetMap(m map[string]map[string]bool) map[string][]string {
 		out[k] = list
 	}
 	return out
+}
+
+func scanTemplateRefs(rel, content string, srcSet map[string]bool, byBase map[string][]string, addEdge func(string, string)) {
+	for _, m := range quotedTemplateRe.FindAllStringSubmatch(content, -1) {
+		if tgt := resolveRepoAsset(rel, m[1], srcSet, byBase); tgt != "" {
+			addEdge(rel, tgt)
+		}
+	}
+}
+
+func scanHTMLAssets(rel, content string, srcSet map[string]bool, byBase map[string][]string, addEdge func(string, string)) {
+	for _, re := range []*regexp.Regexp{htmlAssetAttrRe, urlForStaticRe, staticPathRe} {
+		for _, m := range re.FindAllStringSubmatch(content, -1) {
+			if tgt := resolveRepoAsset(rel, m[1], srcSet, byBase); tgt != "" {
+				addEdge(rel, tgt)
+			}
+		}
+	}
+}
+
+func isMinifiedOrVendor(p string) bool {
+	low := strings.ToLower(p)
+	if strings.HasSuffix(low, ".min.js") || strings.HasSuffix(low, ".min.css") {
+		return true
+	}
+	for _, seg := range []string{"/vendor/", "/dist/", "/node_modules/"} {
+		if strings.Contains("/"+low, seg) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveRepoAsset(fromRel, rawRef string, srcSet map[string]bool, byBase map[string][]string) string {
+	ref := strings.TrimSpace(rawRef)
+	if ref == "" || strings.HasPrefix(ref, "http://") || strings.HasPrefix(ref, "https://") || strings.HasPrefix(ref, "//") || strings.HasPrefix(ref, "data:") {
+		return ""
+	}
+	if i := strings.IndexAny(ref, "?#"); i >= 0 {
+		ref = ref[:i]
+	}
+	ref = strings.TrimLeft(path.Clean(ref), "/")
+	if ref == "" || ref == "." || strings.HasPrefix(ref, "..") {
+		return ""
+	}
+
+	// Prefer non-minified source if a .min.js / .min.css asset is referenced.
+	tryRefs := []string{ref}
+	lowRef := strings.ToLower(ref)
+	if strings.HasSuffix(lowRef, ".min.js") {
+		tryRefs = []string{ref[:len(ref)-len(".min.js")] + ".js", ref}
+	} else if strings.HasSuffix(lowRef, ".min.css") {
+		tryRefs = []string{ref[:len(ref)-len(".min.css")] + ".css", ref}
+	}
+
+	fromTop := ""
+	if idx := strings.IndexByte(fromRel, '/'); idx > 0 {
+		fromTop = fromRel[:idx] + "/"
+	}
+
+	for _, r := range tryRefs {
+		// 1. Direct relative or repo-root match.
+		for _, direct := range []string{
+			path.Clean(path.Join(path.Dir(fromRel), r)),
+			r,
+			fromTop + r,
+			fromTop + "templates/" + r,
+			fromTop + "static/" + r,
+		} {
+			if srcSet[direct] && !isMinifiedOrVendor(direct) {
+				return direct
+			}
+		}
+
+		// 2. Basename index suffix match (O(k) over same-basename files).
+		cands := byBase[strings.ToLower(path.Base(r))]
+		if len(cands) == 0 {
+			continue
+		}
+		best := ""
+		bestScore := -1
+		for _, c := range cands {
+			if c == fromRel {
+				continue
+			}
+			score := 0
+			if c == r || strings.HasSuffix(c, "/"+r) {
+				score += 10
+			} else if strings.HasSuffix(c, "/templates/"+r) || strings.HasSuffix(c, "/static/"+r) {
+				score += 9
+			} else if !strings.Contains(r, "/") {
+				score += 3
+			} else {
+				continue
+			}
+			if fromTop != "" && strings.HasPrefix(c, fromTop) {
+				score += 4
+			}
+			if isMinifiedOrVendor(c) {
+				score -= 8
+			}
+			if score > bestScore {
+				bestScore = score
+				best = c
+			}
+		}
+		if best != "" && bestScore > 0 {
+			return best
+		}
+	}
+	return ""
 }
