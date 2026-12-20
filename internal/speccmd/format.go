@@ -99,6 +99,7 @@ func renderOpenSpec(pkt SpecPacket) string {
 	b.WriteString("# Proposal / Goal\n\n")
 	fmt.Fprintf(&b, "- **Kind:** %s\n", pkt.Kind)
 	fmt.Fprintf(&b, "- **Task:** %s\n\n", pkt.Task)
+	writeProposalSummary(&b, pkt)
 	writeGuardrails(&b, pkt.Guardrails)
 	writeRepoRules(&b, "## Repo Rules", pkt.RepoRules)
 	writeFileAnchors(&b, "## Files & Symbol Anchors", pkt.FilesToEdit, pkt.Tests, pkt.Callers, pkt.Callees)
@@ -114,6 +115,7 @@ func renderOpenSpecProposal(pkt SpecPacket) string {
 	b.WriteString("# Proposal / Goal\n\n")
 	fmt.Fprintf(&b, "- **Kind:** %s\n", pkt.Kind)
 	fmt.Fprintf(&b, "- **Task:** %s\n\n", pkt.Task)
+	writeProposalSummary(&b, pkt)
 	writeGuardrails(&b, pkt.Guardrails)
 	writeRepoRules(&b, "## Repo Rules", pkt.RepoRules)
 	return b.String()
@@ -133,6 +135,7 @@ func renderSpecKit(pkt SpecPacket) string {
 	b.WriteString("# Specification\n\n")
 	fmt.Fprintf(&b, "- **Kind:** %s\n", pkt.Kind)
 	fmt.Fprintf(&b, "- **Goal:** %s\n\n", pkt.Task)
+	writeProposalSummary(&b, pkt)
 	writeGuardrails(&b, pkt.Guardrails)
 	writeRepoRules(&b, "## Constitution", pkt.RepoRules)
 	writeFileAnchors(&b, "## Implementation Plan", pkt.FilesToEdit, pkt.Tests, pkt.Callers, pkt.Callees)
@@ -148,6 +151,7 @@ func renderSpecKitSpec(pkt SpecPacket) string {
 	b.WriteString("# Specification\n\n")
 	fmt.Fprintf(&b, "- **Kind:** %s\n", pkt.Kind)
 	fmt.Fprintf(&b, "- **Goal:** %s\n\n", pkt.Task)
+	writeProposalSummary(&b, pkt)
 	writeGuardrails(&b, pkt.Guardrails)
 	writeRepoRules(&b, "## Constitution", pkt.RepoRules)
 	return b.String()
@@ -170,6 +174,7 @@ func renderKiro(pkt SpecPacket) string {
 		b.WriteString("# Requirements\n\n")
 	}
 	fmt.Fprintf(&b, "- **Task:** %s\n\n", pkt.Task)
+	writeProposalSummary(&b, pkt)
 	writeGuardrails(&b, pkt.Guardrails)
 	writeRepoRules(&b, "## Steering Rules", pkt.RepoRules)
 	writeFileAnchors(&b, "## Design", pkt.FilesToEdit, pkt.Tests, pkt.Callers, pkt.Callees)
@@ -188,6 +193,7 @@ func renderKiroRequirements(pkt SpecPacket) string {
 		b.WriteString("# Requirements\n\n")
 	}
 	fmt.Fprintf(&b, "- **Task:** %s\n\n", pkt.Task)
+	writeProposalSummary(&b, pkt)
 	writeGuardrails(&b, pkt.Guardrails)
 	writeRepoRules(&b, "## Steering Rules", pkt.RepoRules)
 	return b.String()
@@ -211,6 +217,18 @@ func renderTasksDoc(title string, pkt SpecPacket) string {
 	b.WriteByte('\n')
 	writeVerification(&b, "## Verification", pkt.Verification)
 	return b.String()
+}
+
+func writeProposalSummary(b *strings.Builder, pkt SpecPacket) {
+	if pkt.Proposal == "" && pkt.SynthesizedBy == "" {
+		return
+	}
+	if pkt.SynthesizedBy != "" {
+		fmt.Fprintf(b, "- **Synthesized by:** %s\n\n", pkt.SynthesizedBy)
+	}
+	if pkt.Proposal != "" {
+		fmt.Fprintf(b, "%s\n\n", pkt.Proposal)
+	}
 }
 
 func writeGuardrails(b *strings.Builder, guardrails []string) {

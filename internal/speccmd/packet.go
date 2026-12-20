@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/aminmortezaie/contextcompiler/internal/compiler"
 	"github.com/aminmortezaie/contextcompiler/internal/initproj"
+	"github.com/aminmortezaie/contextcompiler/internal/llm"
 	"github.com/aminmortezaie/contextcompiler/internal/memory"
 	"github.com/aminmortezaie/contextcompiler/internal/state"
 	"github.com/aminmortezaie/contextcompiler/internal/tokens"
@@ -24,11 +26,15 @@ const DefaultBudget = 4000
 
 // Options configures a deterministic spec compilation pass.
 type Options struct {
-	Repo        string // repo root (default ".")
-	ContextPath string // explicit .cc/context.json path (optional)
-	Task        string // required task description
-	Budget      int    // token budget (default DefaultBudget)
-	Format      string // openspec | speckit | kiro | json (default openspec)
+	Repo        string     // repo root (default ".")
+	ContextPath string     // explicit .cc/context.json path (optional)
+	Task        string     // required task description
+	Budget      int        // token budget (default DefaultBudget)
+	Format      string     // openspec | speckit | kiro | json (default openspec)
+	UseLLM      bool       // optional Layer-2 cheap-model prose synthesis (default false)
+	Model       string     // optional model override when UseLLM is true
+	LLMClient   llm.Client // optional injected LLM client (for tests)
+	Warn        io.Writer  // optional warning writer for Layer-2 fallbacks
 }
 
 // SymbolAnchor identifies one relevant code symbol in a file.
@@ -69,6 +75,8 @@ type VerifyCommand struct {
 type SpecPacket struct {
 	Task            string               `json:"task"`
 	Kind            string               `json:"kind"` // feature | bugfix
+	Proposal        string               `json:"proposal,omitempty"`
+	SynthesizedBy   string               `json:"synthesized_by,omitempty"`
 	RepoRoot        string               `json:"repo_root"`
 	FilesToEdit     []FileAnchor         `json:"files_to_edit"`
 	Tests           []string             `json:"tests,omitempty"`
@@ -255,10 +263,11 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 		}
 	}
 
-	coupled := traceCoupledAssets(repoRoot, scopedFiles, cf)
+	webScope := primaryWebScope(filesToEdit)
+	coupled := traceCoupledAssets(repoRoot, webScope, cf)
 	callers, callees := collectSymbolNeighbors(filesToEdit, symEdges)
 	allTests := discoverTests(scopedFiles, selectedTests, cf, symEdges)
-	verify := buildVerificationContract(repoRoot, scopedFiles, allTests)
+	verify := buildVerificationContract(repoRoot, scopedFiles, webScope, allTests)
 	kind := inferTaskKind(opts.Task)
 	guardrails := buildGuardrails(coupled)
 	tasks := buildDeterministicTasks(filesToEdit, coupled, verify)
@@ -280,6 +289,9 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 		SelectedIDs:     compRes.SelectedIDs,
 	}
 
+	if opts.UseLLM {
+		synthesizeLayer2(ctx, &pkt, opts)
+	}
 	enforceBudget(&pkt, budget)
 	pkt.Budget = compiler.BudgetUsage{
 		TokenBudget: budget,
@@ -290,12 +302,44 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 
 func inferTaskKind(task string) string {
 	lower := strings.ToLower(task)
-	for _, kw := range []string{"fix", "bug", "broken", "flash", "jump", "crash", "error", "regression", "stop ", "prevent", "wrong", "fail"} {
+	for _, kw := range []string{
+		"fix", "bug", "broken", "flash", "jump", "crash", "error", "regression",
+		"stop ", "prevent", "wrong", "fail", "instead of", "missing",
+		"also matches", "not cached", "overflow", "stuck", "duplicate", "incorrect",
+	} {
 		if strings.Contains(lower, kw) {
 			return "bugfix"
 		}
 	}
 	return "feature"
+}
+
+// primaryWebScope returns web-asset files that are genuinely primary to the task
+// (in the top 4 ranked files, or when web assets are at least half of FilesToEdit).
+// This prevents a low-ranked incidental .js/.html file on a backend task from
+// emitting spurious node --check or ?v= cache-bust checklists.
+func primaryWebScope(files []FileAnchor) []string {
+	if len(files) == 0 {
+		return nil
+	}
+	webCount := 0
+	for _, f := range files {
+		if isWebAsset(f.Path) {
+			webCount++
+		}
+	}
+	majorityWeb := webCount*2 >= len(files)
+	limit := 4
+	if majorityWeb || len(files) < limit {
+		limit = len(files)
+	}
+	var out []string
+	for i := 0; i < limit; i++ {
+		if isWebAsset(files[i].Path) {
+			out = append(out, files[i].Path)
+		}
+	}
+	return out
 }
 
 func isTestFile(rel string) bool {
@@ -447,6 +491,11 @@ func truncateToTokens(s string, maxTokens int) string {
 	return strings.TrimSpace(b.String()) + "\n..."
 }
 
+func isHTMLAsset(rel string) bool {
+	ext := strings.ToLower(filepath.Ext(rel))
+	return ext == ".html" || ext == ".htm"
+}
+
 func isWebAsset(rel string) bool {
 	switch strings.ToLower(filepath.Ext(rel)) {
 	case ".html", ".htm", ".css", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx":
@@ -483,6 +532,9 @@ func traceCoupledAssets(repoRoot string, selectedFiles []string, cf *initproj.Co
 		from := filepath.ToSlash(strings.TrimPrefix(e.FromID, "file:"))
 		to := filepath.ToSlash(strings.TrimPrefix(e.ToID, "file:"))
 		if !isWebAsset(from) || !isWebAsset(to) || isFixturePath(from) || isFixturePath(to) {
+			continue
+		}
+		if isHTMLAsset(from) && isHTMLAsset(to) {
 			continue
 		}
 		adj[from] = append(adj[from], edgePair{from, to})
@@ -802,7 +854,7 @@ func discoverTests(selectedFiles, selectedTests []string, cf *initproj.ContextFi
 	return out
 }
 
-func buildVerificationContract(repoRoot string, selectedFiles, matchedTests []string) []VerifyCommand {
+func buildVerificationContract(repoRoot string, selectedFiles, primaryWebFiles, matchedTests []string) []VerifyCommand {
 	var cmds []VerifyCommand
 	seen := make(map[string]bool)
 	add := func(cmd, reason string) {
@@ -830,10 +882,14 @@ func buildVerificationContract(repoRoot string, selectedFiles, matchedTests []st
 		switch strings.ToLower(filepath.Ext(f)) {
 		case ".py":
 			hasPy = true
-		case ".js", ".mjs", ".cjs":
-			jsFiles = append(jsFiles, f)
 		case ".go":
 			goPkgs[goPkgPattern(f)] = true
+		}
+	}
+	for _, f := range primaryWebFiles {
+		switch strings.ToLower(filepath.Ext(f)) {
+		case ".js", ".mjs", ".cjs":
+			jsFiles = append(jsFiles, f)
 		}
 	}
 
@@ -857,7 +913,7 @@ func buildVerificationContract(repoRoot string, selectedFiles, matchedTests []st
 		}
 		add(strings.Join(parts, " && "), "syntax-check modified JavaScript files")
 	}
-	if hasPackageTestScript(repoRoot) && (len(jsFiles) > 0 || hasExt(selectedFiles, ".ts", ".tsx", ".jsx")) {
+	if hasPackageTestScript(repoRoot) && (len(jsFiles) > 0 || hasExt(primaryWebFiles, ".ts", ".tsx", ".jsx")) {
 		add("npm test", "run package.json test script")
 	}
 
@@ -967,11 +1023,21 @@ func buildDeterministicTasks(files []FileAnchor, coupled []AssetLink, verify []V
 	var tasks []string
 	if len(files) > 0 {
 		var targets []string
-		for i, f := range files {
-			if i >= 4 {
+		for _, f := range files {
+			if len(targets) >= 6 {
 				break
 			}
-			targets = append(targets, f.Path)
+			if len(f.Symbols) > 0 {
+				targets = append(targets, f.Path)
+			}
+		}
+		if len(targets) == 0 {
+			for i, f := range files {
+				if i >= 6 {
+					break
+				}
+				targets = append(targets, f.Path)
+			}
 		}
 		tasks = append(tasks, "Inspect and implement the required change in: "+strings.Join(targets, ", "))
 	} else {
