@@ -13,7 +13,9 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/aminmortezaie/contextcompiler/internal/compiler"
 	"github.com/aminmortezaie/contextcompiler/internal/initproj"
+	"github.com/aminmortezaie/contextcompiler/internal/memory"
 	"github.com/aminmortezaie/contextcompiler/internal/state"
 )
 
@@ -465,6 +467,127 @@ func candidateFiles(cf *initproj.ContextFile, explicit []string) []string {
 	return out
 }
 
+const maxTaskSeeds = 6
+
+// taskScopedCandidates uses the Layer-1 compiler ranking to pick focused seeds
+// plus their one-hop graph neighbors, bounded by maxFiles.
+func taskScopedCandidates(cf *initproj.ContextFile, sf *initproj.SymbolsFile, task string, maxFiles int) []string {
+	if maxFiles < 1 {
+		maxFiles = 20
+	}
+	all := candidateFiles(cf, nil)
+	if len(all) == 0 {
+		return nil
+	}
+	fileSet := make(map[string]bool, len(all))
+	for _, f := range all {
+		fileSet[f] = true
+	}
+	opts := compiler.Options{
+		TokenBudget: 4000,
+		Graph:       memory.NewStaticGraph(cf.Entities, cf.Edges),
+		Handle:      memory.InlineHandle,
+		RepoRoot:    cf.Root,
+	}
+	if sf != nil {
+		opts.Symbols = sf.Symbols
+		opts.SymbolEdges = sf.Edges
+	}
+	res := compiler.Compile(cf.Entities, compiler.BuildContextContract(task), opts)
+	seen := map[string]bool{}
+	var seeds []string
+	addSeed := func(id string) {
+		if len(seeds) >= maxTaskSeeds || len(seeds) >= maxFiles {
+			return
+		}
+		if !strings.HasPrefix(id, "file:") {
+			return
+		}
+		p := cleanRepoPath(strings.TrimPrefix(id, "file:"))
+		if p == "" || !fileSet[p] || seen[p] {
+			return
+		}
+		seen[p] = true
+		seeds = append(seeds, p)
+	}
+	for _, id := range res.RetrievedIDs {
+		addSeed(id)
+	}
+	for _, id := range res.SelectedIDs {
+		addSeed(id)
+	}
+	if len(seeds) == 0 {
+		sorted := sortedStrings(all)
+		if len(sorted) > maxFiles {
+			sorted = sorted[:maxFiles]
+		}
+		return sorted
+	}
+
+	type link struct {
+		to string
+		w  int
+	}
+	adj := map[string][]link{}
+	addLink := func(from, to, rel string) {
+		from, to = cleanRepoPath(from), cleanRepoPath(to)
+		if !fileSet[from] || !fileSet[to] || from == to {
+			return
+		}
+		w := relationWeight(rel)
+		adj[from] = append(adj[from], link{to: to, w: w})
+		adj[to] = append(adj[to], link{to: from, w: w})
+	}
+	for _, e := range cf.Edges {
+		if from, ok := entityFile(e.FromID, fileSet); ok {
+			if to, ok := entityFile(e.ToID, fileSet); ok {
+				addLink(from, to, e.Rel)
+			}
+		}
+	}
+	if sf != nil {
+		for _, e := range sf.Edges {
+			addLink(e.FromFile, e.ToFile, e.Rel)
+		}
+	}
+	for f := range adj {
+		sort.Slice(adj[f], func(i, j int) bool {
+			if adj[f][i].w != adj[f][j].w {
+				return adj[f][i].w > adj[f][j].w
+			}
+			return adj[f][i].to < adj[f][j].to
+		})
+	}
+
+	var out []string
+	for _, s := range seeds {
+		if !seen[s] {
+			seen[s] = true
+		}
+		out = append(out, s)
+	}
+	for _, s := range seeds {
+		for _, l := range adj[s] {
+			if len(out) >= maxFiles {
+				break
+			}
+			if seen[l.to] {
+				continue
+			}
+			seen[l.to] = true
+			out = append(out, l.to)
+		}
+		if len(out) >= maxFiles {
+			break
+		}
+	}
+	if len(out) == 0 {
+		out = seeds
+	}
+	sort.Strings(out)
+	return out
+}
+
 func cleanRepoPath(p string) string {
 	p = strings.TrimSpace(p)
 	if p == "" {
@@ -893,6 +1016,8 @@ func CommandPlanGraph(args []string, stdout, stderr io.Writer) int {
 	jsonOut := fs.Bool("json", false, "print PlanDAG JSON to stdout")
 	maxParallel := fs.Int("max-parallel", 4, "maximum parallel slices per stage")
 	files := fs.String("files", "", "comma-separated candidate files (repo-relative)")
+	all := fs.Bool("all", false, "partition the entire repository instead of task-scoped candidates")
+	maxFiles := fs.Int("max-files", 20, "maximum task-scoped candidate files")
 	if err := fs.Parse(reorderPlanArgs(args)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -903,10 +1028,15 @@ func CommandPlanGraph(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "cc plan: --max-parallel must be >= 1")
 		return 2
 	}
+	if *maxFiles < 1 {
+		fmt.Fprintln(stderr, "cc plan: --max-files must be >= 1")
+		return 2
+	}
 	taskText := strings.TrimSpace(*task)
 	if taskText == "" {
 		taskText = strings.TrimSpace(strings.Join(fs.Args(), " "))
 	}
+	taskProvided := taskText != ""
 	if taskText == "" {
 		taskText = "Implement the requested change"
 	}
@@ -924,11 +1054,15 @@ func CommandPlanGraph(args []string, stdout, stderr io.Writer) int {
 	if s, serr := initproj.ReadSymbols(filepath.Join(absDir, ".cc", "symbols.json")); serr == nil {
 		sf = s
 	}
+	candidates := splitFileList(*files)
+	if len(candidates) == 0 && !*all && taskProvided {
+		candidates = taskScopedCandidates(cf, sf, taskText, *maxFiles)
+	}
 	plan, err := BuildPlanDAG(cf, sf, PlanOptions{
 		Task:        taskText,
 		Repo:        absDir,
 		BaseSHA:     gitBaseSHA(absDir),
-		Files:       splitFileList(*files),
+		Files:       candidates,
 		MaxParallel: *maxParallel,
 	})
 	if err != nil {
@@ -986,6 +1120,7 @@ func reorderPlanArgs(args []string) []string {
 		"-task": true, "--task": true, "-dir": true, "--dir": true,
 		"-out": true, "--out": true, "-files": true, "--files": true,
 		"-max-parallel": true, "--max-parallel": true,
+		"-max-files": true, "--max-files": true,
 	}
 	flags := make([]string, 0, len(args))
 	positional := make([]string, 0, len(args))

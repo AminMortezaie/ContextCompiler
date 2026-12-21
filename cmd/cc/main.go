@@ -67,7 +67,7 @@ usage:
   cc log [flags]       append one validated v2 field-log row
   cc report [flags]    aggregate a field log (v1 and v2 rows)
   cc plan [flags]      partition .cc/context.json into a disjoint PlanDAG
-  cc run [flags]       execute a plan on the worker ladder
+  cc run [flags]       execute a PlanDAG in isolated worktrees (or legacy plan)
   cc do [flags] <task> init-if-stale, compile, plan, run, report cost/savings
   cc mcp               serve init, compile, spec, plan, log, report over stdio MCP
 

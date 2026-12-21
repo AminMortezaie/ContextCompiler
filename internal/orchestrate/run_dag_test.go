@@ -1,0 +1,345 @@
+package orchestrate
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aminmortezaie/contextcompiler/internal/initproj"
+	"github.com/aminmortezaie/contextcompiler/internal/memory"
+	"github.com/aminmortezaie/contextcompiler/internal/state"
+)
+
+func initTestRepo(t *testing.T) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	mustGit(t, dir, "init", "-q", "-b", "main")
+	mustGit(t, dir, "config", "user.name", "test")
+	mustGit(t, dir, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("base a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "b.txt"), []byte("base b\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, dir, "add", "-A")
+	mustGit(t, dir, "commit", "-q", "-m", "init")
+	return dir, gitHead(dir)
+}
+
+func mustGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func writeScript(t *testing.T, dir, name, body string) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestRunDAGParallelWorktreesAndCleanMerge(t *testing.T) {
+	repo, base := initTestRepo(t)
+	shared := t.TempDir()
+	t.Setenv("RUN_SHARED", shared)
+	script := writeScript(t, t.TempDir(), "worker.sh", `#!/bin/sh
+set -eu
+echo "pwd=$PWD id=$CC_SLICE_ID" >> "$RUN_SHARED/workers.log"
+: > "$RUN_SHARED/ready-$CC_SLICE_ID"
+i=0
+while [ "$(ls "$RUN_SHARED"/ready-* 2>/dev/null | wc -l)" -lt 2 ]; do
+  i=$((i+1))
+  if [ "$i" -gt 300 ]; then echo "barrier timeout" >&2; exit 1; fi
+  sleep 0.01
+done
+f=$(printf '%s' "$CC_SLICE_FILES" | cut -d, -f1)
+printf '%s\n' "$CC_SLICE_ID" > "$CC_WORKTREE/$f"
+`)
+	plan := &PlanDAG{
+		Version: "0.2", Task: "parallel", BaseSHA: base,
+		Slices: []Slice{
+			{ID: "s1", Stage: 0, Files: []string{"a.txt"}, Brief: Brief{TestCmd: "grep -q s1 a.txt"}},
+			{ID: "s2", Stage: 0, Files: []string{"b.txt"}, Brief: Brief{TestCmd: "grep -q s2 b.txt"}},
+		},
+	}
+	report, err := RunDAG(context.Background(), plan, RunDAGOptions{
+		Repo: repo, RunID: "parallel", WorkerCmd: "sh " + script,
+		Timeout: 10 * time.Second, MaxParallel: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Status != "pass" || report.Merged != 2 || report.Vetoed != 0 {
+		t.Fatalf("report=%+v", report)
+	}
+	for _, r := range report.Receipts {
+		if !r.Approved || r.Verdict != "pass" {
+			t.Fatalf("receipt=%+v", r)
+		}
+	}
+	if got := currentBranch(repo); got != "cc-run/parallel" {
+		t.Fatalf("branch=%q", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(repo, "a.txt")); string(got) != "s1\n" {
+		t.Fatalf("a.txt=%q", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(repo, "b.txt")); string(got) != "s2\n" {
+		t.Fatalf("b.txt=%q", got)
+	}
+	if dirtyWorktree(repo) {
+		t.Fatal("repository left dirty")
+	}
+	log, err := os.ReadFile(filepath.Join(shared, "workers.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(log)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("workers=%q", log)
+	}
+	if lines[0] == lines[1] || !strings.Contains(lines[0], ".cc/worktrees/parallel/") || !strings.Contains(lines[1], ".cc/worktrees/parallel/") {
+		t.Fatalf("workers did not run in distinct worktrees: %q", log)
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".cc", "worktrees", "parallel")); !os.IsNotExist(err) {
+		t.Fatalf("worktree dir not cleaned: %v", err)
+	}
+	reportData, err := os.ReadFile(filepath.Join(repo, ".cc", "run-report.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fromDisk RunReport
+	if err := json.Unmarshal(reportData, &fromDisk); err != nil || fromDisk.Merged != 2 {
+		t.Fatalf("report disk=%s err=%v", reportData, err)
+	}
+}
+
+func TestRunDAGAuditorVetoesOutOfScopeEdit(t *testing.T) {
+	repo, base := initTestRepo(t)
+	script := writeScript(t, t.TempDir(), "worker.sh", `#!/bin/sh
+set -eu
+printf 'changed\n' > "$CC_WORKTREE/a.txt"
+printf 'oops\n' > "$CC_WORKTREE/outside.txt"
+`)
+	plan := &PlanDAG{
+		Version: "0.2", Task: "scope", BaseSHA: base,
+		Slices: []Slice{{ID: "s1", Stage: 0, Files: []string{"a.txt"}, Brief: Brief{TestCmd: "true"}}},
+	}
+	report, err := RunDAG(context.Background(), plan, RunDAGOptions{
+		Repo: repo, RunID: "scope", WorkerCmd: "sh " + script, Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Status != "failed" || report.Merged != 0 || report.Vetoed != 1 {
+		t.Fatalf("report=%+v", report)
+	}
+	r := report.Receipts[0]
+	if r.Approved || r.Verdict != "veto" {
+		t.Fatalf("receipt=%+v", r)
+	}
+	scopeOK := false
+	for _, c := range r.Checks {
+		if c.Name == "scope" {
+			scopeOK = !c.OK && strings.Contains(c.Detail, "outside.txt")
+		}
+	}
+	if !scopeOK {
+		t.Fatalf("scope check missing: %+v", r.Checks)
+	}
+	if got, _ := os.ReadFile(filepath.Join(repo, "a.txt")); string(got) != "base a\n" {
+		t.Fatalf("a.txt changed: %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "outside.txt")); !os.IsNotExist(err) {
+		t.Fatalf("out-of-scope file merged: %v", err)
+	}
+	if dirtyWorktree(repo) {
+		t.Fatal("repository left dirty after veto")
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".cc", "worktrees", "scope")); !os.IsNotExist(err) {
+		t.Fatalf("worktree dir not cleaned: %v", err)
+	}
+}
+
+func TestRunDAGAuditorVetoesFailingTest(t *testing.T) {
+	repo, base := initTestRepo(t)
+	script := writeScript(t, t.TempDir(), "worker.sh", `#!/bin/sh
+set -eu
+printf 'wrong\n' > "$CC_WORKTREE/a.txt"
+`)
+	plan := &PlanDAG{
+		Version: "0.2", Task: "tests", BaseSHA: base,
+		Slices: []Slice{{ID: "s1", Stage: 0, Files: []string{"a.txt"}, Brief: Brief{TestCmd: "cat a.txt && false"}}},
+	}
+	report, err := RunDAG(context.Background(), plan, RunDAGOptions{
+		Repo: repo, RunID: "tests", WorkerCmd: "sh " + script, Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Status != "failed" || report.Merged != 0 || report.Vetoed != 1 {
+		t.Fatalf("report=%+v", report)
+	}
+	r := report.Receipts[0]
+	if r.Approved || r.Verdict != "veto" || r.ExitCode == 0 {
+		t.Fatalf("receipt=%+v", r)
+	}
+	if r.Command != "cat a.txt && false" || !strings.Contains(r.OutputTail, "wrong") {
+		t.Fatalf("receipt command/tail=%+v", r)
+	}
+	if got, _ := os.ReadFile(filepath.Join(repo, "a.txt")); string(got) != "base a\n" {
+		t.Fatalf("a.txt changed: %q", got)
+	}
+	if dirtyWorktree(repo) {
+		t.Fatal("repository left dirty after veto")
+	}
+}
+
+func TestRunDAGTimeoutCascadeFallback(t *testing.T) {
+	repo, base := initTestRepo(t)
+	primary := writeScript(t, t.TempDir(), "primary.sh", `#!/bin/sh
+set -eu
+printf 'partial\n' > "$CC_WORKTREE/a.txt"
+sleep 5
+`)
+	fallback := writeScript(t, t.TempDir(), "fallback.sh", `#!/bin/sh
+set -eu
+if [ "$(cat "$CC_WORKTREE/a.txt")" != "base a" ]; then
+  echo "fallback worktree was not fresh" >&2
+  exit 1
+fi
+printf 'fallback\n' > "$CC_WORKTREE/a.txt"
+`)
+	plan := &PlanDAG{
+		Version: "0.2", Task: "cascade", BaseSHA: base,
+		Slices: []Slice{{ID: "s1", Stage: 0, Files: []string{"a.txt"}, Brief: Brief{TestCmd: "grep -q fallback a.txt"}}},
+	}
+	start := time.Now()
+	report, err := RunDAG(context.Background(), plan, RunDAGOptions{
+		Repo: repo, RunID: "cascade", WorkerCmd: "sh " + primary,
+		FallbackCmd: "sh " + fallback, Timeout: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) > 4*time.Second {
+		t.Fatalf("timeout cascade took too long: %s", time.Since(start))
+	}
+	if report.Status != "pass" || report.Merged != 1 || report.Vetoed != 0 {
+		t.Fatalf("report=%+v", report)
+	}
+	r := report.Receipts[0]
+	if !r.Approved || !strings.HasSuffix(r.Branch, "-fallback") {
+		t.Fatalf("receipt=%+v", r)
+	}
+	if got, _ := os.ReadFile(filepath.Join(repo, "a.txt")); string(got) != "fallback\n" {
+		t.Fatalf("a.txt=%q", got)
+	}
+	if dirtyWorktree(repo) {
+		t.Fatal("repository left dirty")
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".cc", "worktrees", "cascade")); !os.IsNotExist(err) {
+		t.Fatalf("worktree dir not cleaned: %v", err)
+	}
+}
+
+func TestCommandPlanTaskScopedStaysCompact(t *testing.T) {
+	dir := t.TempDir()
+	ccDir := filepath.Join(dir, ".cc")
+	if err := os.MkdirAll(ccDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	files := []initproj.FileInfo{
+		{Path: "internal/alpha/retry.go", Lang: "go", Tokens: 100},
+		{Path: "internal/alpha/retry_test.go", Lang: "go", Tokens: 80},
+		{Path: "internal/beta/helper.go", Lang: "go", Tokens: 80},
+	}
+	entities := []state.Entity{
+		{ID: "file:internal/alpha/retry.go", Kind: state.KindDocument, Title: "internal/alpha/retry.go", Text: "add retry backoff logic"},
+		{ID: "file:internal/alpha/retry_test.go", Kind: state.KindDocument, Title: "internal/alpha/retry_test.go", Text: "tests for retry backoff"},
+		{ID: "file:internal/beta/helper.go", Kind: state.KindDocument, Title: "internal/beta/helper.go", Text: "helper used by retry caller"},
+	}
+	for i := 0; i < 43; i++ {
+		p := fmt.Sprintf("pkg/f%02d/file.go", i)
+		files = append(files, initproj.FileInfo{Path: p, Lang: "go", Tokens: 60})
+		entities = append(entities, state.Entity{
+			ID: "file:" + p, Kind: state.KindDocument, Title: p, Text: "miscellaneous unrelated module code",
+		})
+	}
+	cf := &initproj.ContextFile{
+		Root: dir, Files: files, Entities: entities,
+		Edges: []memory.Edge{
+			{ID: "imp:retry:helper", FromID: "file:internal/alpha/retry.go", ToID: "file:internal/beta/helper.go", Rel: "imports"},
+			{ID: "tests:retry", FromID: "file:internal/alpha/retry_test.go", ToID: "file:internal/alpha/retry.go", Rel: "tests"},
+		},
+	}
+	ctxBytes, _ := json.Marshal(cf)
+	if err := os.WriteFile(filepath.Join(ccDir, "context.json"), ctxBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := CommandPlan([]string{"--task", "add retry backoff", "--dir", dir, "--json"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	var scoped PlanDAG
+	if err := json.Unmarshal(stdout.Bytes(), &scoped); err != nil {
+		t.Fatal(err)
+	}
+	scopedFiles := map[string]bool{}
+	for _, s := range scoped.Slices {
+		for _, f := range s.Files {
+			scopedFiles[f] = true
+		}
+	}
+	if len(scopedFiles) == 0 || len(scopedFiles) > 20 {
+		t.Fatalf("scoped files=%d", len(scopedFiles))
+	}
+	if len(scoped.Slices) >= 20 || len(scoped.Slices) == len(files) {
+		t.Fatalf("scoped plan is not compact: %d slices for %d files", len(scoped.Slices), len(files))
+	}
+	if !scopedFiles["internal/alpha/retry.go"] {
+		t.Fatalf("task seed missing from scoped plan: %v", scopedFiles)
+	}
+	if !scopedFiles["internal/beta/helper.go"] {
+		t.Fatalf("1-hop neighbor missing from scoped plan: %v", scopedFiles)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = CommandPlan([]string{"--task", "add retry backoff", "--dir", dir, "--all", "--json"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("all exit=%d stderr=%s", code, stderr.String())
+	}
+	var full PlanDAG
+	if err := json.Unmarshal(stdout.Bytes(), &full); err != nil {
+		t.Fatal(err)
+	}
+	fullFiles := map[string]bool{}
+	for _, s := range full.Slices {
+		for _, f := range s.Files {
+			fullFiles[f] = true
+		}
+	}
+	if len(fullFiles) != len(files) {
+		t.Fatalf("--all covered %d files, want %d", len(fullFiles), len(files))
+	}
+	if len(full.Slices) <= len(scoped.Slices) {
+		t.Fatalf("--all slices=%d scoped=%d", len(full.Slices), len(scoped.Slices))
+	}
+}

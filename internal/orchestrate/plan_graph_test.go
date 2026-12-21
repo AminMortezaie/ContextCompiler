@@ -270,7 +270,7 @@ func TestCommandPlanGraphEndToEnd(t *testing.T) {
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := CommandPlan([]string{"--dir", dir, "--max-parallel", "2", "--json", "add retries"}, &stdout, &stderr)
+	code := CommandPlan([]string{"--dir", dir, "--all", "--max-parallel", "2", "--json", "add retries"}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
 	}
