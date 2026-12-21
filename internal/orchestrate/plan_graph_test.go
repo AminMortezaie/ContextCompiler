@@ -352,6 +352,150 @@ func TestBuildPlanDAGLooselyCoupledCoarseParallelSlices(t *testing.T) {
 	}
 }
 
+func TestBuildPlanDAGIndependentSiblingsWithOutHub(t *testing.T) {
+	cf := syntheticSiblingContext(false)
+	plan, err := BuildPlanDAG(cf, nil, PlanOptions{
+		Task:        "add widget router create list view commands",
+		Repo:        "/siblings",
+		MaxParallel: 4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Slices) != 4 {
+		t.Fatalf("slices=%d, want 3 parallel + 1 out-hub: %+v", len(plan.Slices), plan.Slices)
+	}
+	roles := map[string]int{}
+	byID := map[string]Slice{}
+	dirOwner := map[string]string{}
+	for _, s := range plan.Slices {
+		roles[s.Role]++
+		byID[s.ID] = s
+		for _, f := range s.Files {
+			d := dirOf(f)
+			if s.Role == "parallel" {
+				if prev, ok := dirOwner[d]; ok && prev != s.ID {
+					t.Fatalf("package dir %s split across %s and %s", d, prev, s.ID)
+				}
+				dirOwner[d] = s.ID
+			}
+		}
+	}
+	if roles["parallel"] != 3 || roles["out-hub"] != 1 || roles["single"] != 0 || roles["hub"] != 0 {
+		t.Fatalf("roles=%v, want 3 parallel + 1 out-hub", roles)
+	}
+	var out Slice
+	for _, s := range plan.Slices {
+		if s.Role == "out-hub" {
+			out = s
+		}
+		if s.Role == "parallel" && s.Stage != 0 {
+			t.Fatalf("parallel slice %s stage=%d, want 0", s.ID, s.Stage)
+		}
+	}
+	if out.Stage != 1 || len(out.Deps) != 3 || strings.Join(out.Files, ",") != "pkg/cmd/widget/router.go,pkg/cmd/widget/widget.go" {
+		t.Fatalf("out-hub slice=%+v", out)
+	}
+	for dir, files := range map[string][]string{
+		"pkg/cmd/widget/create": {"create.go", "http.go"},
+		"pkg/cmd/widget/list":   {"list.go", "http.go"},
+		"pkg/cmd/widget/view":   {"view.go", "http.go"},
+	} {
+		owner := byID[dirOwner[dir]]
+		if owner.ID == "" {
+			t.Fatalf("no slice owns sibling package %s", dir)
+		}
+		for _, name := range files {
+			if !containsString(owner.Files, dir+"/"+name) {
+				t.Fatalf("slice %s missing %s/%s: %v", owner.ID, dir, name, owner.Files)
+			}
+		}
+	}
+	if errs := validateAcyclic(plan); len(errs) > 0 {
+		t.Fatalf("cycle: %v", errs)
+	}
+}
+
+func TestBuildPlanDAGIndependentSiblingsWithInHub(t *testing.T) {
+	cf := syntheticSiblingContext(true)
+	plan, err := BuildPlanDAG(cf, nil, PlanOptions{
+		Task:        "add widget router create list view commands",
+		Repo:        "/siblings-in",
+		MaxParallel: 4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	roles := map[string]int{}
+	hubStage := -1
+	parallelStage := -1
+	for _, s := range plan.Slices {
+		roles[s.Role]++
+		if s.Role == "hub" {
+			hubStage = s.Stage
+		}
+		if s.Role == "parallel" {
+			parallelStage = s.Stage
+			hasHub := false
+			for _, d := range s.Deps {
+				if d == "hub" {
+					hasHub = true
+				}
+			}
+			if !hasHub {
+				t.Fatalf("parallel slice %s deps=%v, want hub dependency", s.ID, s.Deps)
+			}
+		}
+	}
+	if roles["hub"] != 1 || roles["parallel"] != 3 || roles["single"] != 0 || roles["out-hub"] != 0 {
+		t.Fatalf("roles=%v, want hub + 3 parallel", roles)
+	}
+	if hubStage != 0 || parallelStage != 1 {
+		t.Fatalf("hubStage=%d parallelStage=%d, want 0 and 1", hubStage, parallelStage)
+	}
+	if errs := validateAcyclic(plan); len(errs) > 0 {
+		t.Fatalf("cycle: %v", errs)
+	}
+}
+
+func syntheticSiblingContext(childrenImportParent bool) *initproj.ContextFile {
+	files := []initproj.FileInfo{
+		{Path: "pkg/cmd/widget/router.go", Lang: "go", Tokens: 100},
+		{Path: "pkg/cmd/widget/widget.go", Lang: "go", Tokens: 100},
+		{Path: "pkg/cmd/widget/shared/shared.go", Lang: "go", Tokens: 50},
+	}
+	for _, pkg := range []string{"create", "list", "view"} {
+		dir := "pkg/cmd/widget/" + pkg
+		files = append(files,
+			initproj.FileInfo{Path: dir + "/" + pkg + ".go", Lang: "go", Tokens: 100},
+			initproj.FileInfo{Path: dir + "/http.go", Lang: "go", Tokens: 80},
+			initproj.FileInfo{Path: dir + "/" + pkg + "_test.go", Lang: "go", Tokens: 70},
+		)
+	}
+	edge := func(from, to, rel string) memory.Edge {
+		return memory.Edge{
+			ID: rel + ":" + from + "->" + to, FromID: "file:" + from, ToID: "module:" + to, Rel: rel,
+		}
+	}
+	fileEdge := func(from, to, rel string) memory.Edge {
+		return memory.Edge{
+			ID: rel + ":" + from + "->" + to, FromID: "file:" + from, ToID: "file:" + to, Rel: rel,
+		}
+	}
+	var edges []memory.Edge
+	for _, pkg := range []string{"create", "list", "view"} {
+		dir := "pkg/cmd/widget/" + pkg
+		if childrenImportParent {
+			edges = append(edges, edge(dir+"/"+pkg+".go", "pkg/cmd/widget", "imports"))
+		} else {
+			edges = append(edges, edge("pkg/cmd/widget/router.go", dir, "imports"))
+		}
+		edges = append(edges, edge(dir+"/"+pkg+".go", "pkg/cmd/widget/shared", "imports"))
+		edges = append(edges, fileEdge(dir+"/"+pkg+"_test.go", dir+"/"+pkg+".go", "imports"))
+	}
+	return &initproj.ContextFile{Root: "/siblings", Files: files, Edges: edges}
+}
+
 func containsString(list []string, want string) bool {
 	for _, s := range list {
 		if s == want {

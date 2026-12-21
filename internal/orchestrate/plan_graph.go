@@ -116,6 +116,8 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 	var candidates []string
 	var relevantScores []packageScore
 	var hints []string
+	siblingPlan := false
+	var sibling siblingSubsystem
 	switch {
 	case len(opts.Files) > 0:
 		candidates = filterCandidatePaths(opts.Files)
@@ -127,13 +129,20 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 	default:
 		relevantScores = localizeTaskPackages(cf, sf, opts.Task)
 		if len(relevantScores) > 0 {
-			maxFiles := opts.MaxFiles
-			if maxFiles < 1 {
-				maxFiles = defaultTaskMaxFiles
+			if sub, ok := detectSiblingSubsystem(cf, sf, relevantScores); ok {
+				siblingPlan = true
+				sibling = sub
+				candidates = append([]string(nil), sub.Files...)
+				hints = packageHintsFromScores(relevantScores, maxSinglePkgHints)
+			} else {
+				maxFiles := opts.MaxFiles
+				if maxFiles < 1 {
+					maxFiles = defaultTaskMaxFiles
+				}
+				candidates = filesFromPackageScores(relevantScores, maxFiles)
+				candidates = expandOneHopCandidates(cf, sf, candidates, maxFiles)
+				hints = packageHintsFromScores(relevantScores, maxSinglePkgHints)
 			}
-			candidates = filesFromPackageScores(relevantScores, maxFiles)
-			candidates = expandOneHopCandidates(cf, sf, candidates, maxFiles)
-			hints = packageHintsFromScores(relevantScores, maxSinglePkgHints)
 		} else {
 			candidates = candidateFiles(cf, nil)
 			hints = topPackageHintsFromFiles(candidates, maxSinglePkgHints)
@@ -226,7 +235,7 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 	}
 
 	rawHubs := findHubs(candidates, adj)
-	if !opts.ForceSplit {
+	if !opts.ForceSplit && !siblingPlan {
 		if len(relevantScores) < 2 || tightlyCoupled(candidates, adj, rawHubs) {
 			return buildSingleSlicePlan(singleGoal, repo, opts, candidates, symbolsByFile, tokens, hints), nil
 		}
@@ -235,7 +244,24 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 	for d := range allCodeByDir {
 		allCodeByDir[d] = sortedStrings(allCodeByDir[d])
 	}
-	inHubs, outHubs := classifyHubs(rawHubs, candidates, adj, dirDeps, opts.ForceSplit)
+	var inHubs, outHubs []string
+	if siblingPlan {
+		if sibling.ParentIncluded {
+			var parentFiles []string
+			for _, f := range candidates {
+				if dirOf(f) == sibling.ParentDir {
+					parentFiles = append(parentFiles, f)
+				}
+			}
+			if sibling.ParentOutHub {
+				outHubs = sortedStrings(parentFiles)
+			} else {
+				inHubs = sortedStrings(parentFiles)
+			}
+		}
+	} else {
+		inHubs, outHubs = classifyHubs(rawHubs, candidates, adj, dirDeps, opts.ForceSplit)
+	}
 	inHubs = expandFilesToPackageDirs(inHubs, allCodeByDir)
 	outHubs = expandFilesToPackageDirs(outHubs, allCodeByDir)
 	outHubs = removeFilesInDirs(outHubs, dirSet(inHubs))

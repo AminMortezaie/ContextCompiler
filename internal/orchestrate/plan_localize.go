@@ -761,6 +761,203 @@ func topPackageHintsFromFiles(files []string, limit int) []string {
 	return out
 }
 
+type siblingSubsystem struct {
+	ParentDir      string
+	SiblingDirs    []string
+	ParentIncluded bool
+	ParentOutHub   bool
+	Files          []string
+}
+
+// detectSiblingSubsystem recognizes a task-localized subsystem made of 2..4
+// independent sibling Go packages under one parent package. The sibling
+// packages must have low or zero direct cross-import coupling; a localized
+// parent package that imports them becomes an out-hub, while a parent imported
+// by the siblings becomes an in-hub.
+func detectSiblingSubsystem(cf *initproj.ContextFile, sf *initproj.SymbolsFile, scores []packageScore) (siblingSubsystem, bool) {
+	if cf == nil || len(scores) < 2 {
+		return siblingSubsystem{}, false
+	}
+	allGoByDir := map[string][]string{}
+	for _, f := range cf.Files {
+		p := cleanRepoPath(f.Path)
+		if !isGoFile(p) {
+			continue
+		}
+		d := dirOf(p)
+		allGoByDir[d] = append(allGoByDir[d], p)
+	}
+	for d := range allGoByDir {
+		allGoByDir[d] = sortedStrings(allGoByDir[d])
+	}
+	scoreDirs := map[string]bool{}
+	scoreOrder := map[string]float64{}
+	for _, s := range scores {
+		if s.Dir == "" {
+			continue
+		}
+		scoreDirs[s.Dir] = true
+		if s.Score > scoreOrder[s.Dir] {
+			scoreOrder[s.Dir] = s.Score
+		}
+	}
+	byParent := map[string][]string{}
+	for d := range scoreDirs {
+		p := dirOf(d)
+		if p == "" || p == "." || p == d {
+			continue
+		}
+		byParent[p] = append(byParent[p], d)
+	}
+	var parents []string
+	for p, children := range byParent {
+		if len(children) < 2 {
+			continue
+		}
+		allUnder := true
+		for d := range scoreDirs {
+			if d == p || dirOf(d) == p {
+				continue
+			}
+			allUnder = false
+			break
+		}
+		if allUnder {
+			parents = append(parents, p)
+		}
+	}
+	sort.Slice(parents, func(i, j int) bool {
+		pi, pj := parents[i], parents[j]
+		var si, sj float64
+		for _, d := range byParent[pi] {
+			si += scoreOrder[d]
+		}
+		for _, d := range byParent[pj] {
+			sj += scoreOrder[d]
+		}
+		if si != sj {
+			return si > sj
+		}
+		return pi < pj
+	})
+
+	dirEdge := map[string]map[string]int{}
+	addDirEdge := func(from, to, rel string) {
+		if from == "" || to == "" || rel == initproj.RelCoChange {
+			return
+		}
+		if dirEdge[from] == nil {
+			dirEdge[from] = map[string]int{}
+		}
+		dirEdge[from][to] += relationWeight(rel)
+	}
+	entityDir := func(id string) string {
+		id = strings.TrimSpace(id)
+		if strings.HasPrefix(id, "module:") {
+			return cleanRepoPath(strings.TrimPrefix(id, "module:"))
+		}
+		if strings.HasPrefix(id, "file:") {
+			id = strings.TrimPrefix(id, "file:")
+		}
+		p := cleanRepoPath(id)
+		if p == "" {
+			return ""
+		}
+		return dirOf(p)
+	}
+	for _, e := range cf.Edges {
+		addDirEdge(entityDir(e.FromID), entityDir(e.ToID), e.Rel)
+	}
+	if sf != nil {
+		for _, e := range sf.Edges {
+			addDirEdge(dirOf(cleanRepoPath(e.FromFile)), dirOf(cleanRepoPath(e.ToFile)), e.Rel)
+		}
+	}
+
+	for _, parent := range parents {
+		children := append([]string(nil), byParent[parent]...)
+		sort.Strings(children)
+		if len(children) < 2 {
+			continue
+		}
+		// Drop package-local shared dependencies imported by multiple siblings;
+		// they are foundation hubs, not independent sibling work slices.
+		inSources := map[string]map[string]bool{}
+		for _, a := range children {
+			for _, b := range children {
+				if a == b || dirEdge[a][b] == 0 {
+					continue
+				}
+				if inSources[b] == nil {
+					inSources[b] = map[string]bool{}
+				}
+				inSources[b][a] = true
+			}
+		}
+		var sibs []string
+		for _, c := range children {
+			if len(inSources[c]) >= 2 {
+				continue
+			}
+			if len(allGoByDir[c]) == 0 {
+				continue
+			}
+			sibs = append(sibs, c)
+		}
+		if len(sibs) < 2 || len(sibs) > maxRelevantPackages {
+			continue
+		}
+		internalW, crossW := 0, 0
+		for _, a := range sibs {
+			internalW += dirEdge[a][a]
+			for _, b := range sibs {
+				if a != b {
+					crossW += dirEdge[a][b]
+				}
+			}
+		}
+		if crossW > 0 {
+			total := crossW + internalW
+			if total == 0 || float64(crossW)/float64(total) > sparseCutRatio {
+				continue
+			}
+		}
+		parentFiles := allGoByDir[parent]
+		parentIncluded := false
+		parentOut := false
+		if scoreDirs[parent] && len(parentFiles) > 0 {
+			parentOutW, parentInW := 0, 0
+			for _, s := range sibs {
+				parentOutW += dirEdge[parent][s]
+				parentInW += dirEdge[s][parent]
+			}
+			if parentOutW > 0 || parentInW > 0 {
+				parentIncluded = true
+				parentOut = parentOutW >= parentInW
+			}
+		}
+		var files []string
+		for _, s := range sibs {
+			files = append(files, allGoByDir[s]...)
+		}
+		if parentIncluded {
+			files = append(files, parentFiles...)
+		}
+		files = sortedStrings(files)
+		if len(files) == 0 {
+			continue
+		}
+		return siblingSubsystem{
+			ParentDir:      parent,
+			SiblingDirs:    append([]string(nil), sibs...),
+			ParentIncluded: parentIncluded,
+			ParentOutHub:   parentOut,
+			Files:          files,
+		}, true
+	}
+	return siblingSubsystem{}, false
+}
+
 func packageScoresForCandidateDirs(cf *initproj.ContextFile, sf *initproj.SymbolsFile, task string, candidates []string) []packageScore {
 	relevant := localizeTaskPackages(cf, sf, task)
 	if len(relevant) == 0 {
