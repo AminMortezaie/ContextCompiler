@@ -274,14 +274,25 @@ func runHybridVerifyWithErrorStrings(
 		modLines = append(modLines, fmt.Sprintf("- %s [%s] (%d files: %s)", m, st, len(flist), strings.Join(baseNames, ", ")))
 	}
 
+	var errCandidateLines []string
+	for _, f := range errMatched {
+		if hint := matchedErrorHint(task, errorStringsByFile[f]); hint != "" {
+			errCandidateLines = append(errCandidateLines, "- "+f+hint)
+		}
+	}
+	errCandidateSection := ""
+	if len(errCandidateLines) > 0 {
+		errCandidateSection = "\n\nError-Matched Candidate Files:\n" + strings.Join(errCandidateLines, "\n")
+	}
+
 	s1Prompt := fmt.Sprintf(
-		"Issue Description:\n%s\n\n%s\n\nRepository Modules:\n%s\n\n"+
+		"Issue Description:\n%s\n\n%s\n\nRepository Modules:\n%s%s\n\n"+
 			"You are Stage 1 (HIGH-RECALL search planner) of a code localization system.\n"+
 			"Propose:\n"+
 			"1. grep_terms: 6-10 concrete literal strings to grep in the codebase: exact UI text/labels, API route fragments (e.g. '/api/...'), JSON keys/fields, domain identifiers, or function concepts.\n"+
 			"2. target_modules: 3-5 module directories from the list above most likely involved across ALL layers (UI/JS, web routes, backend service, repo/types). Prefer [ACTIVE-PRIMARY] modules unless the issue explicitly asks for a secondary app.\n\n"+
 			`Return JSON ONLY: {"grep_terms": [...], "target_modules": [...]}`,
-		task, manifest.Summary, strings.Join(modLines, "\n"),
+		task, manifest.Summary, strings.Join(modLines, "\n"), errCandidateSection,
 	)
 
 	s1Resp, err := client.Generate(ctx, llm.Request{Prompt: s1Prompt})
@@ -484,13 +495,20 @@ func runHybridVerifyWithErrorStrings(
 		poolSet[f] = true
 	}
 
-	dossiers := buildStage2Dossiers(repoRoot, pool, poolSet, manifest, graph, grepHits, calledSyms, allQueryTokens, stage2SnippetLines, stage2SnippetChars)
+	errorHints := make(map[string]string, len(errMatched))
+	for _, f := range errMatched {
+		if hint := matchedErrorHint(task, errorStringsByFile[f]); hint != "" {
+			errorHints[f] = hint
+		}
+	}
+
+	dossiers := buildStage2Dossiers(repoRoot, pool, poolSet, manifest, graph, grepHits, calledSyms, allQueryTokens, stage2SnippetLines, stage2SnippetChars, errorHints)
 	s2Prompt := buildStage2Prompt(task, manifest.Summary, dossiers)
 
 	s2Resp, err := client.Generate(ctx, llm.Request{Prompt: s2Prompt})
 	if err != nil && isRetryableStage2Err(err) {
 		warnf(opts.Warn, "cc spec: -verify Stage 2 timed out/empty (%v); retrying once with half-length snippets\n", err)
-		compactDossiers := buildStage2Dossiers(repoRoot, pool, poolSet, manifest, graph, grepHits, calledSyms, allQueryTokens, stage2SnippetLines/2, stage2SnippetChars/2)
+		compactDossiers := buildStage2Dossiers(repoRoot, pool, poolSet, manifest, graph, grepHits, calledSyms, allQueryTokens, stage2SnippetLines/2, stage2SnippetChars/2, errorHints)
 		s2Resp, err = client.Generate(ctx, llm.Request{Prompt: buildStage2Prompt(task, manifest.Summary, compactDossiers)})
 	}
 	if err != nil {
@@ -1227,6 +1245,33 @@ func warnf(w io.Writer, format string, args ...any) {
 	}
 }
 
+func matchedErrorHint(task string, errorStrings []string) string {
+	var matched []string
+	seen := make(map[string]bool, len(errorStrings))
+	for _, raw := range errorStrings {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || seen[raw] {
+			continue
+		}
+		if errorStringMatchScore(task, []string{raw}) <= 0 {
+			continue
+		}
+		seen[raw] = true
+		runes := []rune(raw)
+		if len(runes) > 60 {
+			raw = strings.TrimSpace(string(runes[:57])) + "..."
+		}
+		matched = append(matched, strconv.Quote(raw))
+		if len(matched) >= 2 {
+			break
+		}
+	}
+	if len(matched) == 0 {
+		return ""
+	}
+	return " [matched errors: " + strings.Join(matched, ", ") + "]"
+}
+
 func buildStage2Dossiers(
 	repoRoot string,
 	pool []string,
@@ -1237,6 +1282,7 @@ func buildStage2Dossiers(
 	calledSyms map[string]map[string]bool,
 	allQueryTokens map[string]bool,
 	maxLines, maxChars int,
+	errorHints ...map[string]string,
 ) []string {
 	dossiers := make([]string, len(pool))
 	var wg sync.WaitGroup
@@ -1245,6 +1291,10 @@ func buildStage2Dossiers(
 		go func(idx int, f string) {
 			defer wg.Done()
 			st := manifest.StatusFor(f)
+			hint := ""
+			if len(errorHints) > 0 {
+				hint = errorHints[0][f]
+			}
 			var edgeParts []string
 			if imp := filterInSet(graph.Imports[f], poolSet, 5); len(imp) > 0 {
 				edgeParts = append(edgeParts, "imports: "+strings.Join(imp, ", "))
@@ -1266,7 +1316,7 @@ func buildStage2Dossiers(
 				edgeStr = " | " + strings.Join(edgeParts, " ; ")
 			}
 			snip := extractEvidenceSnippet(repoRoot, f, grepHits[f], calledSyms[f], allQueryTokens, maxLines, maxChars)
-			dossiers[idx] = fmt.Sprintf("=== [%d] %s [%s]%s ===\n%s", idx+1, f, st, edgeStr, snip)
+			dossiers[idx] = fmt.Sprintf("=== [%d] %s%s [%s]%s ===\n%s", idx+1, f, hint, st, edgeStr, snip)
 		}(idx, f)
 	}
 	wg.Wait()

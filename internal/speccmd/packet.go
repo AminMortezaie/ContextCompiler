@@ -370,9 +370,9 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 			filesToEdit, readOnlyFiles = refineVerifiedEdits(vres.Edit, vres.ReadOnly, allowDocs, allowNonProd)
 			newFiles = vres.NewFiles
 			if len(filesToEdit) == 0 && len(newFiles) == 0 {
-				filesToEdit = consensusFallbackAnchors(opts.Task, ccRankedPaths, verifySrcFiles, manifest, flowGraph, coChangeGraph, allowDocs, allowNonProd, maxVerifyFallbackEditTargets, auditReason, symByFile, contract.Keywords)
+				filesToEdit = consensusFallbackAnchors(opts.Task, ccRankedPaths, verifySrcFiles, manifest, flowGraph, coChangeGraph, allowDocs, allowNonProd, maxVerifyFallbackEditTargets, auditReason, symByFile, contract.Keywords, errorMatches)
 			}
-		} else if fb := consensusFallbackAnchors(opts.Task, ccRankedPaths, verifySrcFiles, manifest, flowGraph, coChangeGraph, allowDocs, allowNonProd, maxVerifyFallbackEditTargets, auditReason, symByFile, contract.Keywords); len(fb) > 0 {
+		} else if fb := consensusFallbackAnchors(opts.Task, ccRankedPaths, verifySrcFiles, manifest, flowGraph, coChangeGraph, allowDocs, allowNonProd, maxVerifyFallbackEditTargets, auditReason, symByFile, contract.Keywords, errorMatches); len(fb) > 0 {
 			filesToEdit = fb
 		} else {
 			filesToEdit = filterDefaultCodeAnchors(filesToEdit, allowDocs, allowNonProd, maxVerifyFallbackEditTargets)
@@ -1433,8 +1433,9 @@ func consensusFallbackAnchors(
 	auditReason map[string]string,
 	symByFile map[string][]state.Symbol,
 	keywords []string,
+	errorMatches ...map[string]float64,
 ) []FileAnchor {
-	paths := rankConsensusCodeFiles(task, ccRanked, allSrc, manifest, graph, cochange, allowDocs, allowNonProd, maxKeep)
+	paths := rankConsensusCodeFiles(task, ccRanked, allSrc, manifest, graph, cochange, allowDocs, allowNonProd, maxKeep, errorMatches...)
 	out := make([]FileAnchor, 0, len(paths))
 	for _, p := range paths {
 		reason := auditReason["file:"+p]
@@ -1458,7 +1459,12 @@ func rankConsensusCodeFiles(
 	cochange CoChangeGraph,
 	allowDocs, allowNonProd bool,
 	maxKeep int,
+	errorMatches ...map[string]float64,
 ) []string {
+	var errorBoost map[string]float64
+	if len(errorMatches) > 0 {
+		errorBoost = errorMatches[0]
+	}
 	taskTokens := tokenizeText(task)
 	bm25Rank := make(map[string]int, len(ccRanked))
 	for i, f := range ccRanked {
@@ -1515,10 +1521,14 @@ func rankConsensusCodeFiles(
 		if r, ok := bm25Rank[f]; ok {
 			rankScore = 1.0 / (1.0 + float64(r))
 		}
-		if ch == 0 && rankScore == 0 {
+		errS := 0.0
+		if errorBoost != nil {
+			errS = errorBoost[f]
+		}
+		if ch == 0 && rankScore == 0 && errS == 0 {
 			continue
 		}
-		scores[f] = float64(ch)*10 + rankScore + 0.05*filenameStemBoost(f, taskTokens)
+		scores[f] = float64(ch)*10 + rankScore + 0.05*filenameStemBoost(f, taskTokens) + errorStringSeedBoost*errS
 	}
 	if maxKeep <= 0 {
 		maxKeep = 3
