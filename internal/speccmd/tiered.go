@@ -308,10 +308,26 @@ func isNonCodeDocOrSkill(rel string) bool {
 	if strings.HasSuffix(p, ".md") || strings.HasSuffix(p, ".mdx") || strings.HasSuffix(p, ".txt") {
 		return true
 	}
-	for _, prefix := range []string{".cursor/", ".claude/", "docs/", "skills/"} {
+	for _, prefix := range []string{".cursor/", ".claude/"} {
 		if strings.HasPrefix(p, prefix) || strings.Contains(p, "/"+prefix) {
 			return true
 		}
+	}
+	for _, prefix := range []string{"docs/", "skills/"} {
+		if strings.HasPrefix(p, prefix) || strings.Contains(p, "/"+prefix) {
+			return !isSourceCodeExt(filepath.Ext(p))
+		}
+	}
+	return false
+}
+
+func isSourceCodeExt(ext string) bool {
+	switch ext {
+	case ".go", ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+		".java", ".rs", ".rb", ".c", ".h", ".cc", ".cpp", ".hpp",
+		".cs", ".php", ".swift", ".kt", ".kts", ".scala", ".sh",
+		".sql", ".html", ".css", ".scss", ".vue", ".svelte":
+		return true
 	}
 	return false
 }
