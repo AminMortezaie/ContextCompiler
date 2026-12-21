@@ -29,7 +29,7 @@ const DefaultVerifyModel = "opencode-go/deepseek-v4.1-flash"
 
 const (
 	maxVerifyPool      = 36
-	verifyCallTimeout  = 180 * time.Second
+	verifyCallTimeout  = 90 * time.Second
 	stage2SnippetLines = 36
 	stage2SnippetChars = 1600
 )
@@ -86,6 +86,9 @@ func (c *openCodeClient) Generate(ctx context.Context, req llm.Request) (llm.Res
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if errors.Is(gctx.Err(), context.DeadlineExceeded) {
+			return llm.Response{}, fmt.Errorf("opencode run timed out after %s: %w (%s)", verifyCallTimeout, context.DeadlineExceeded, strings.TrimSpace(stderr.String()))
+		}
 		return llm.Response{}, fmt.Errorf("opencode run failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
 	}
 
@@ -451,8 +454,8 @@ func runHybridVerify(
 	s2Prompt := buildStage2Prompt(task, manifest.Summary, dossiers)
 
 	s2Resp, err := client.Generate(ctx, llm.Request{Prompt: s2Prompt})
-	if err != nil && isTimeoutErr(err) {
-		warnf(opts.Warn, "cc spec: -verify Stage 2 timed out (%v); retrying once with half-length snippets\n", err)
+	if err != nil && isRetryableStage2Err(err) {
+		warnf(opts.Warn, "cc spec: -verify Stage 2 timed out/empty (%v); retrying once with half-length snippets\n", err)
 		compactDossiers := buildStage2Dossiers(repoRoot, pool, poolSet, manifest, graph, grepHits, calledSyms, allQueryTokens, stage2SnippetLines/2, stage2SnippetChars/2)
 		s2Resp, err = client.Generate(ctx, llm.Request{Prompt: buildStage2Prompt(task, manifest.Summary, compactDossiers)})
 	}
@@ -1264,6 +1267,16 @@ func isTimeoutErr(err error) bool {
 	}
 	low := strings.ToLower(err.Error())
 	return strings.Contains(low, "deadline exceeded") || strings.Contains(low, "timed out") || strings.Contains(low, "timeout")
+}
+
+func isRetryableStage2Err(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isTimeoutErr(err) {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "empty text output")
 }
 
 // filenameStemBoost returns a BM25F-style lexical boost when prompt tokens directly

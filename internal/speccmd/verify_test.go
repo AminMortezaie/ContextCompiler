@@ -257,6 +257,90 @@ func TestHybridVerifyRetriesStage2OnTimeoutWithHalfSnippets(t *testing.T) {
 	}
 }
 
+func TestIsRetryableStage2Err(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "deadline exceeded", err: context.DeadlineExceeded, want: true},
+		{name: "wrapped timeout", err: fmt.Errorf("opencode run failed: %w", context.DeadlineExceeded), want: true},
+		{name: "empty text output", err: errors.New("opencode returned empty text output"), want: true},
+		{name: "unrelated error", err: errors.New("backend unavailable"), want: false},
+		{name: "nil error", err: nil, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isRetryableStage2Err(tc.err); got != tc.want {
+				t.Fatalf("isRetryableStage2Err(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHybridVerifyRetriesStage2OnEmptyOutputWithHalfSnippets(t *testing.T) {
+	root := t.TempDir()
+	mustWrite := func(rel, body string) {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var longHelper strings.Builder
+	longHelper.WriteString("export function formatFriendlyDate(value) {\n")
+	for i := 0; i < 40; i++ {
+		fmt.Fprintf(&longHelper, "export function formatFriendlyDateHelper%02d(v) { return String(v); }\n", i)
+	}
+	longHelper.WriteString("  return String(value);\n}\n")
+	mustWrite("static/js/utils.js", longHelper.String())
+	mustWrite("static/js/render.js", "import { formatFriendlyDate } from './utils.js';\nexport function renderBadge(d) { return formatFriendlyDate(d); }\n")
+
+	outDir := filepath.Join(root, ".cc")
+	if err := initproj.Run(context.Background(), root, initproj.Options{Out: outDir, NoSummarize: true, NoCBM: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	stub := &recordingStubLLM{
+		fn: func(call int, _ llm.Request) (llm.Response, error) {
+			switch call {
+			case 1:
+				return llm.Response{Text: `{"grep_terms": ["formatFriendlyDate"], "target_modules": ["static/js"]}`}, nil
+			case 2:
+				return llm.Response{}, errors.New("opencode returned empty text output")
+			default:
+				return llm.Response{Text: `{"edit": [{"path": "static/js/utils.js", "symbol": "formatFriendlyDate", "reason": "shared date formatter fails on object input"}], "read_only": ["static/js/render.js"]}`}, nil
+			}
+		},
+	}
+	var warn bytes.Buffer
+	pkt, err := Build(context.Background(), Options{
+		Repo:         root,
+		Task:         "Badge date formatter renders [object Object]",
+		Budget:       4000,
+		Verify:       true,
+		VerifyClient: stub,
+		Warn:         &warn,
+	})
+	if err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+	if len(stub.prompts) != 3 {
+		t.Fatalf("expected 3 calls (Stage 1 + Stage 2 empty + Stage 2 retry), got %d", len(stub.prompts))
+	}
+	if len(stub.prompts[2]) >= len(stub.prompts[1]) {
+		t.Fatalf("expected retry prompt (%d chars) to be shorter than initial Stage 2 prompt (%d chars)", len(stub.prompts[2]), len(stub.prompts[1]))
+	}
+	if !strings.Contains(warn.String(), "retrying once with half-length snippets") {
+		t.Fatalf("expected empty-output retry warning, got %q", warn.String())
+	}
+	if len(pkt.FilesToEdit) != 1 || pkt.FilesToEdit[0].Path != "static/js/utils.js" {
+		t.Fatalf("expected static/js/utils.js after retry, got %+v", pkt.FilesToEdit)
+	}
+}
+
 func TestSurfaceFlowCacheHitMissAndHeadInvalidation(t *testing.T) {
 	ctx := context.Background()
 	repo := t.TempDir()
