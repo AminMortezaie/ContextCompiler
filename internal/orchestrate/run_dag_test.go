@@ -564,6 +564,126 @@ exit 0
 	}
 }
 
+func initReverseDepRepo(t *testing.T) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	mustGit(t, dir, "init", "-q", "-b", "main")
+	mustGit(t, dir, "config", "user.name", "test")
+	mustGit(t, dir, "config", "user.email", "test@example.com")
+	write := func(rel, body string) {
+		p := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module example.com/revdep\n\ngo 1.20\n")
+	write("pkg/a/a.go", "package a\n\nfunc Value() int { return 1 }\n")
+	write("pkg/a/a_test.go", "package a\n\nimport \"testing\"\n\nfunc TestNoop(t *testing.T) {}\n")
+	write("pkg/b/b.go", "package b\n\nimport \"example.com/revdep/pkg/a\"\n\nfunc Use() int { return a.Value() }\n")
+	mustGit(t, dir, "add", "-A")
+	mustGit(t, dir, "commit", "-q", "-m", "init")
+	return dir, gitHead(dir)
+}
+
+func TestRunDAGAuditorCatchesDirectReverseImporterCompileFailure(t *testing.T) {
+	repo, base := initReverseDepRepo(t)
+	script := writeScript(t, t.TempDir(), "worker.sh", `#!/bin/sh
+set -eu
+cat > "$CC_WORKTREE/pkg/a/a.go" <<'EOF'
+package a
+
+func Value(x int) int { return x }
+EOF
+`)
+	plan := &PlanDAG{
+		Version: "0.2", Task: "change signature", BaseSHA: base,
+		Slices: []Slice{{
+			ID: "s1", Role: "parallel", Kind: "parallel", Stage: 0,
+			Files: []string{"pkg/a/a.go"},
+			Brief: Brief{TestCmd: "go test -count=1 ./pkg/a"},
+		}},
+	}
+	report, err := RunDAG(context.Background(), plan, RunDAGOptions{
+		Repo: repo, RunID: "revdep", WorkerCmd: "sh " + script, Timeout: 30 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Status != "failed" || report.Merged != 0 || report.Vetoed != 1 {
+		t.Fatalf("report=%+v receipts=%+v", report, report.Receipts)
+	}
+	r := report.Receipts[0]
+	if r.Approved || r.Verdict != "veto" {
+		t.Fatalf("receipt=%+v", r)
+	}
+	if !strings.Contains(r.Command, "go test -run=^$ ./pkg/b") {
+		t.Fatalf("auditor command=%q, want reverse-importer compile check", r.Command)
+	}
+	found := false
+	for _, c := range r.Checks {
+		if c.Name == "revdeps" {
+			if c.OK || !strings.Contains(c.Detail, "pkg/b") && !strings.Contains(c.Detail, "not enough arguments") {
+				t.Fatalf("revdeps check=%+v", c)
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing revdeps check: %+v", r.Checks)
+	}
+	if !strings.Contains(r.OutputTail, "pkg/b") && !strings.Contains(r.OutputTail, "not enough arguments") {
+		t.Fatalf("compiler error missing from output tail: %q", r.OutputTail)
+	}
+	if got, _ := os.ReadFile(filepath.Join(repo, "pkg/a/a.go")); !strings.Contains(string(got), "func Value() int") {
+		t.Fatalf("vetoed slice leaked into repository: %q", got)
+	}
+}
+
+func TestRunDAGSingleSelfRepairsReverseImporterFromAuditorFeedback(t *testing.T) {
+	repo, base := initReverseDepRepo(t)
+	script := writeScript(t, t.TempDir(), "worker.sh", `#!/bin/sh
+set -eu
+if grep -q "reverse-importer" "$CC_SLICE_BRIEF"; then
+  cat > "$CC_WORKTREE/pkg/b/b.go" <<'EOF'
+package b
+
+import "example.com/revdep/pkg/a"
+
+func Use() int { return a.Value(1) }
+EOF
+else
+  cat > "$CC_WORKTREE/pkg/a/a.go" <<'EOF'
+package a
+
+func Value(x int) int { return x }
+EOF
+fi
+`)
+	plan := &PlanDAG{
+		Version: "0.2", Task: "change signature", BaseSHA: base,
+		Slices: []Slice{{
+			ID: "single", Role: "single", Kind: "single", Stage: 0,
+			Files: []string{"pkg/a/a.go"},
+			Brief: Brief{Goal: "change signature"},
+		}},
+	}
+	report, err := RunDAG(context.Background(), plan, RunDAGOptions{
+		Repo: repo, RunID: "revdep-repair", WorkerCmd: "sh " + script, Timeout: 30 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Status != "pass" || report.Merged != 1 || report.Vetoed != 0 {
+		t.Fatalf("report=%+v receipts=%+v", report, report.Receipts)
+	}
+	if got, _ := os.ReadFile(filepath.Join(repo, "pkg/b/b.go")); !strings.Contains(string(got), "a.Value(1)") {
+		t.Fatalf("reverse importer not repaired: %q", got)
+	}
+}
+
 func TestResolveAuditTestCmdGoRepoFallback(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/x\n"), 0o644); err != nil {

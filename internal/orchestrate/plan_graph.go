@@ -129,7 +129,7 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 	default:
 		relevantScores = localizeTaskPackages(cf, sf, opts.Task)
 		if len(relevantScores) > 0 {
-			if sub, ok := detectSiblingSubsystem(cf, sf, relevantScores); ok {
+			if sub, ok := detectSiblingSubsystem(cf, sf, relevantScores, rawTask); ok {
 				siblingPlan = true
 				sibling = sub
 				candidates = append([]string(nil), sub.Files...)
@@ -488,13 +488,13 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 		if tokensTotal == 0 {
 			tokensTotal = 200 * len(s.files)
 		}
+		ownedDirs := dirsOfFiles(s.files)
 		goal := fmt.Sprintf("Implement the task in slice %s: %s", ids[fi], task)
 		if s.hub {
 			goal = fmt.Sprintf("Isolate shared foundation files in hub slice: %s", task)
 		} else if s.outHub {
-			goal = fmt.Sprintf("Integrate top-level entrypoint files in out-hub slice: %s", task)
+			goal = fmt.Sprintf("Wire Stage 0 sibling changes into parent package %s: update only router/command-registration and interface glue in the parent package; do not re-implement Stage 0 sibling package work.", strings.Join(ownedDirs, ", "))
 		}
-		ownedDirs := dirsOfFiles(s.files)
 		constraints := []string{
 			"edit ONLY files under owned package directories: " + strings.Join(ownedDirs, ", "),
 			"do not modify files outside owned package directories",
@@ -503,7 +503,11 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 			constraints = append(constraints, "hub slice is serialized at stage 0 before parallel slices")
 		}
 		if s.outHub {
-			constraints = append(constraints, "out-hub slice runs in the final stage after parallel slices")
+			constraints = append(constraints,
+				"out-hub slice runs in the final stage after Stage 0 sibling slices have merged",
+				"only wire router/command registration/imports in the parent package; never re-implement Stage 0 sibling package work",
+				"reuse the exported APIs of the already-merged sibling packages; do not duplicate their logic",
+			)
 		}
 		testCmd := inferTestCmd(s.files)
 		slices = append(slices, Slice{
@@ -1421,19 +1425,18 @@ func expandFilesToPackageDirs(files []string, byDir map[string][]string) []strin
 	if len(files) == 0 {
 		return nil
 	}
-	seenDir := map[string]bool{}
+	seenFull := map[string]bool{}
 	var out []string
 	for _, f := range files {
 		d := dirOf(f)
-		if seenDir[d] {
+		if full := byDir[d]; len(full) > 0 {
+			if !seenFull[d] {
+				seenFull[d] = true
+				out = append(out, full...)
+			}
 			continue
 		}
-		seenDir[d] = true
-		if full := byDir[d]; len(full) > 0 {
-			out = append(out, full...)
-		} else {
-			out = append(out, f)
-		}
+		out = append(out, f)
 	}
 	return sortedStrings(out)
 }

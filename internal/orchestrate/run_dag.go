@@ -193,6 +193,12 @@ func RunDAG(ctx context.Context, plan *PlanDAG, opts RunDAGOptions) (*RunReport,
 
 	for _, st := range stages {
 		stageStart := time.Now()
+		stageBase := baseSHA
+		if st > 0 {
+			if head := gitHead(repo); head != "" {
+				stageBase = head
+			}
+		}
 		slices := append([]Slice(nil), byStage[st]...)
 		sort.Slice(slices, func(i, j int) bool { return slices[i].ID < slices[j].ID })
 		results := make([]sliceExecResult, len(slices))
@@ -200,7 +206,7 @@ func RunDAG(ctx context.Context, plan *PlanDAG, opts RunDAGOptions) (*RunReport,
 		var wg sync.WaitGroup
 		for i, sl := range slices {
 			if missing := missingDeps(sl, merged); len(missing) > 0 {
-				results[i] = sliceExecResult{receipt: failedReceipt(runID, baseSHA, sl, "deps", "unmerged dependencies: "+strings.Join(missing, ", "))}
+				results[i] = sliceExecResult{receipt: failedReceipt(runID, stageBase, sl, "deps", "unmerged dependencies: "+strings.Join(missing, ", "))}
 				continue
 			}
 			wg.Add(1)
@@ -208,7 +214,7 @@ func RunDAG(ctx context.Context, plan *PlanDAG, opts RunDAGOptions) (*RunReport,
 				defer wg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
-				results[i] = executeSlice(ctx, repo, runID, runDir, baseSHA, sl, timeout, opts, &gitMu)
+				results[i] = executeSlice(ctx, repo, runID, runDir, stageBase, sl, timeout, opts, &gitMu)
 			}(i, sl)
 		}
 		wg.Wait()
@@ -288,13 +294,16 @@ func executeSlice(ctx context.Context, repo, runID, runDir, baseSHA string, sl S
 	branch := "cc/" + runID + "/" + safeSliceID(sl.ID)
 	wtPath := filepath.Join(runDir, safeSliceID(sl.ID))
 	briefPath := filepath.Join(runDir, "briefs", safeSliceID(sl.ID)+".json")
-	briefData, _ := json.MarshalIndent(sl.Brief, "", "  ")
-	briefData = append(briefData, '\n')
-	_ = os.MkdirAll(filepath.Dir(briefPath), 0o755)
-	_ = os.WriteFile(briefPath, briefData, 0o644)
+	if err := writeBriefFile(briefPath, sl.Brief); err != nil {
+		return sliceExecResult{
+			receipt: failedReceipt(runID, baseSHA, sl, "brief", err.Error()),
+			branch:  branch,
+		}
+	}
 
 	attemptCmd := opts.WorkerCmd
 	attemptBranch := branch
+	var lastReceipt AuditReceipt
 	for attempt := 0; attempt < 2; attempt++ {
 		if attempt == 1 {
 			if strings.TrimSpace(opts.FallbackCmd) == "" {
@@ -310,46 +319,79 @@ func executeSlice(ctx context.Context, repo, runID, runDir, baseSHA string, sl S
 				branch:  attemptBranch,
 			}
 		}
-		workerRes := runShell(ctx, attemptCmd, wtPath, timeout, workerEnv(wtPath, briefPath, sl))
-		if workerRes.TimedOut || workerRes.ExitCode != 0 {
-			detail := fmt.Sprintf("worker exit=%d timeout=%v", workerRes.ExitCode, workerRes.TimedOut)
-			if workerRes.Err != nil {
-				detail += ": " + workerRes.Err.Error()
-			} else if tail := outputTail(workerRes.Output, 400); tail != "" {
-				detail += ": " + tail
+		repairAttempted := false
+		for {
+			workerRes := runShell(ctx, attemptCmd, wtPath, timeout, workerEnv(wtPath, briefPath, sl))
+			if workerRes.TimedOut || workerRes.ExitCode != 0 {
+				detail := fmt.Sprintf("worker exit=%d timeout=%v", workerRes.ExitCode, workerRes.TimedOut)
+				if workerRes.Err != nil {
+					detail += ": " + workerRes.Err.Error()
+				} else if tail := outputTail(workerRes.Output, 400); tail != "" {
+					detail += ": " + tail
+				}
+				receipt := failedReceipt(runID, baseSHA, sl, "worker", detail)
+				receipt.Worktree = wtPath
+				receipt.Branch = attemptBranch
+				receipt.Command = attemptCmd
+				receipt.ExitCode = workerRes.ExitCode
+				receipt.DurationMS = workerRes.Duration.Milliseconds()
+				lastReceipt = receipt
+				break
 			}
-			receipt := failedReceipt(runID, baseSHA, sl, "worker", detail)
-			receipt.Worktree = wtPath
-			receipt.Branch = attemptBranch
-			receipt.Command = attemptCmd
-			receipt.ExitCode = workerRes.ExitCode
-			receipt.DurationMS = workerRes.Duration.Milliseconds()
-			if attempt == 0 && strings.TrimSpace(opts.FallbackCmd) != "" {
-				continue
+			receipt := auditSlice(ctx, repo, runID, wtPath, attemptBranch, baseSHA, sl, timeout, opts.AllowNewTests)
+			receipt.Checks = append([]AuditCheck{{Name: "worker", OK: true, Detail: "worker exited 0"}}, receipt.Checks...)
+			if receipt.Approved {
+				head, err := commitWorktree(wtPath, "cc: "+sl.ID+" ("+runID+")")
+				if err != nil {
+					receipt.Approved = false
+					receipt.Verdict = "veto"
+					receipt.Checks = append(receipt.Checks, AuditCheck{Name: "commit", OK: false, Detail: err.Error()})
+				} else {
+					receipt.HeadSHA = head
+				}
 			}
-			return sliceExecResult{receipt: receipt, branch: attemptBranch}
+			lastReceipt = receipt
+			if receipt.Approved {
+				return sliceExecResult{receipt: receipt, branch: attemptBranch}
+			}
+			if !repairAttempted && sl.Role == "single" && hasReverseDepFailure(receipt) {
+				feedback := reverseDepFailureDetail(receipt)
+				if strings.TrimSpace(feedback) != "" {
+					repairAttempted = true
+					repaired := sl
+					repaired.Brief.Goal = sl.Brief.Goal + "\n\nAuditor self-repair feedback (direct reverse-importer compile failure):\n" + feedback + "\nFix the compile breakage in the reverse-importing package(s) while preserving the requested slice change, then re-run the relevant tests."
+					repaired.Brief.Constraints = append(append([]string(nil), sl.Brief.Constraints...), "self-repair: fix direct reverse-importer compile errors in any repository package")
+					if err := writeBriefFile(briefPath, repaired.Brief); err == nil {
+						continue
+					}
+				}
+			}
+			break
 		}
-		receipt := auditSlice(ctx, repo, runID, wtPath, attemptBranch, baseSHA, sl, timeout, opts.AllowNewTests)
-		receipt.Checks = append([]AuditCheck{{Name: "worker", OK: true, Detail: "worker exited 0"}}, receipt.Checks...)
-		if receipt.Approved {
-			head, err := commitWorktree(wtPath, "cc: "+sl.ID+" ("+runID+")")
-			if err != nil {
-				receipt.Approved = false
-				receipt.Verdict = "veto"
-				receipt.Checks = append(receipt.Checks, AuditCheck{Name: "commit", OK: false, Detail: err.Error()})
-			} else {
-				receipt.HeadSHA = head
-			}
-		}
-		if receipt.Approved {
-			return sliceExecResult{receipt: receipt, branch: attemptBranch}
+		if lastReceipt.Approved {
+			return sliceExecResult{receipt: lastReceipt, branch: attemptBranch}
 		}
 		if attempt == 0 && strings.TrimSpace(opts.FallbackCmd) != "" {
 			continue
 		}
-		return sliceExecResult{receipt: receipt, branch: attemptBranch}
+		return sliceExecResult{receipt: lastReceipt, branch: attemptBranch}
+	}
+	if lastReceipt.SliceID != "" {
+		return sliceExecResult{receipt: lastReceipt, branch: attemptBranch}
 	}
 	return sliceExecResult{receipt: failedReceipt(runID, baseSHA, sl, "worker", "all worker attempts failed"), branch: attemptBranch}
+}
+
+func writeBriefFile(path string, brief Brief) error {
+	data, err := json.MarshalIndent(brief, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0o644)
 }
 
 func failedReceipt(runID, baseSHA string, sl Slice, checkName, detail string) AuditReceipt {
@@ -435,6 +477,39 @@ func auditSlice(ctx context.Context, repo, runID, wtPath, branch, baseSHA string
 		receipt.Approved = false
 		receipt.Verdict = "veto"
 	}
+	if revArgs := goDirectReverseImporters(wtPath, changed); len(revArgs) > 0 {
+		revCmd := "go test -run=^$ " + strings.Join(revArgs, " ")
+		if receipt.Command == "" {
+			receipt.Command = revCmd
+		} else {
+			receipt.Command = receipt.Command + " && " + revCmd
+		}
+		revRes := runShell(ctx, revCmd, wtPath, timeout, nil)
+		receipt.DurationMS += revRes.Duration.Milliseconds()
+		revOK := revRes.ExitCode == 0 && !revRes.TimedOut && revRes.Err == nil
+		revDetail := fmt.Sprintf("%s exit=%d duration_ms=%d", revCmd, revRes.ExitCode, revRes.Duration.Milliseconds())
+		if revRes.TimedOut {
+			revDetail += " timed_out=true"
+		}
+		if revRes.Err != nil {
+			revDetail += ": " + revRes.Err.Error()
+		} else if tail := outputTail(revRes.Output, 800); tail != "" {
+			revDetail += ": " + tail
+		}
+		receipt.Checks = append(receipt.Checks, AuditCheck{Name: "revdeps", OK: revOK, Detail: revDetail})
+		if !revOK {
+			receipt.Approved = false
+			receipt.Verdict = "veto"
+			if revRes.ExitCode != 0 {
+				receipt.ExitCode = revRes.ExitCode
+			}
+			if len(revRes.Output) > 0 {
+				sum := sha256.Sum256(revRes.Output)
+				receipt.StdoutHash = hex.EncodeToString(sum[:])
+				receipt.OutputTail = outputTail(revRes.Output, 2000)
+			}
+		}
+	}
 	return receipt
 }
 
@@ -477,6 +552,120 @@ func goTestCmdForChangedFiles(changed []string) string {
 	}
 	sort.Strings(paths)
 	return "go test -count=1 " + strings.Join(paths, " ")
+}
+
+const maxReverseDeps = 10
+
+func hasReverseDepFailure(receipt AuditReceipt) bool {
+	for _, c := range receipt.Checks {
+		if c.Name == "revdeps" && !c.OK {
+			return true
+		}
+	}
+	return false
+}
+
+func reverseDepFailureDetail(receipt AuditReceipt) string {
+	if receipt.OutputTail != "" {
+		return receipt.OutputTail
+	}
+	for _, c := range receipt.Checks {
+		if c.Name == "revdeps" && !c.OK {
+			return c.Detail
+		}
+	}
+	return ""
+}
+
+func readGoModulePath(wtPath string) string {
+	data, err := os.ReadFile(filepath.Join(wtPath, "go.mod"))
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) >= 2 && fields[0] == "module" {
+			return strings.Trim(fields[1], `"'`)
+		}
+	}
+	return ""
+}
+
+// goDirectReverseImporters returns relative package arguments for direct
+// importers of the packages touched by changed Go files, capped for speed.
+func goDirectReverseImporters(wtPath string, changed []string) []string {
+	if _, err := os.Stat(filepath.Join(wtPath, "go.mod")); err != nil {
+		return nil
+	}
+	modulePath := readGoModulePath(wtPath)
+	if modulePath == "" {
+		return nil
+	}
+	modified := map[string]bool{}
+	for _, f := range changed {
+		if !strings.HasSuffix(f, ".go") {
+			continue
+		}
+		d := dirOf(f)
+		imp := modulePath
+		if d != "." && d != "" {
+			imp = modulePath + "/" + strings.TrimPrefix(d, "./")
+		}
+		modified[imp] = true
+	}
+	if len(modified) == 0 {
+		return nil
+	}
+	cmd := exec.Command("go", "list", "-e", "-f", `{{.ImportPath}}	{{join .Imports " "}}	{{join .TestImports " "}}	{{join .XTestImports " "}}`, "./...")
+	cmd.Dir = wtPath
+	out, err := cmd.Output()
+	if err != nil && len(out) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	var rev []string
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		fields := strings.Split(line, "\t")
+		imp := strings.TrimSpace(fields[0])
+		if imp == "" || modified[imp] || seen[imp] {
+			continue
+		}
+		hit := false
+		for _, field := range fields[1:] {
+			for _, dep := range strings.Fields(field) {
+				if modified[dep] {
+					hit = true
+					break
+				}
+			}
+			if hit {
+				break
+			}
+		}
+		if hit {
+			seen[imp] = true
+			rev = append(rev, imp)
+		}
+	}
+	sort.Strings(rev)
+	if len(rev) > maxReverseDeps {
+		rev = rev[:maxReverseDeps]
+	}
+	args := make([]string, 0, len(rev))
+	for _, imp := range rev {
+		switch {
+		case imp == modulePath:
+			args = append(args, ".")
+		case strings.HasPrefix(imp, modulePath+"/"):
+			args = append(args, "./"+strings.TrimPrefix(imp, modulePath+"/"))
+		default:
+			args = append(args, imp)
+		}
+	}
+	return args
 }
 
 func scopeViolations(assignedFiles, changed []string, allowNewTests bool) []string {

@@ -14,7 +14,8 @@ import (
 const (
 	relevanceFloor      = 4.0
 	relevanceTailRatio  = 0.35
-	maxRelevantPackages = 4
+	maxRelevantPackages = 5 // up to 4 parallel sibling packages + parent package/out-hub
+	maxSiblingPackages  = 4 // Law 3 Pareto cap: at most 4 parallel sibling slices
 	maxSinglePkgHints   = 3
 	defaultTaskMaxFiles = 20
 )
@@ -773,8 +774,11 @@ type siblingSubsystem struct {
 // independent sibling Go packages under one parent package. The sibling
 // packages must have low or zero direct cross-import coupling; a localized
 // parent package that imports them becomes an out-hub, while a parent imported
-// by the siblings becomes an in-hub.
-func detectSiblingSubsystem(cf *initproj.ContextFile, sf *initproj.SymbolsFile, scores []packageScore) (siblingSubsystem, bool) {
+// by the siblings becomes an in-hub. When the task explicitly names a new
+// sibling package (for example a new subcommand in a backticked CLI example),
+// a virtual sibling slice is synthesized from the existing sibling file layout
+// up to the N<=4 Pareto cap.
+func detectSiblingSubsystem(cf *initproj.ContextFile, sf *initproj.SymbolsFile, scores []packageScore, task ...string) (siblingSubsystem, bool) {
 	if cf == nil || len(scores) < 2 {
 		return siblingSubsystem{}, false
 	}
@@ -904,7 +908,20 @@ func detectSiblingSubsystem(cf *initproj.ContextFile, sf *initproj.SymbolsFile, 
 			}
 			sibs = append(sibs, c)
 		}
-		if len(sibs) < 2 || len(sibs) > maxRelevantPackages {
+		taskText := ""
+		if len(task) > 0 {
+			taskText = task[0]
+		}
+		existingSibs := append([]string(nil), sibs...)
+		if len(sibs) < maxSiblingPackages {
+			for _, nd := range inferMissingSiblingDirs(taskText, parent, allGoByDir) {
+				if len(sibs) >= maxSiblingPackages {
+					break
+				}
+				sibs = append(sibs, nd)
+			}
+		}
+		if len(sibs) < 2 || len(sibs) > maxSiblingPackages {
 			continue
 		}
 		internalW, crossW := 0, 0
@@ -937,8 +954,16 @@ func detectSiblingSubsystem(cf *initproj.ContextFile, sf *initproj.SymbolsFile, 
 			}
 		}
 		var files []string
+		sibSet := map[string]bool{}
+		for _, s := range existingSibs {
+			sibSet[s] = true
+		}
 		for _, s := range sibs {
-			files = append(files, allGoByDir[s]...)
+			if len(allGoByDir[s]) > 0 {
+				files = append(files, allGoByDir[s]...)
+			} else if !sibSet[s] {
+				files = append(files, inferredSiblingFiles(s, existingSibs, allGoByDir)...)
+			}
 		}
 		if parentIncluded {
 			files = append(files, parentFiles...)
@@ -956,6 +981,125 @@ func detectSiblingSubsystem(cf *initproj.ContextFile, sf *initproj.SymbolsFile, 
 		}, true
 	}
 	return siblingSubsystem{}, false
+}
+
+// inferMissingSiblingDirs finds a missing direct child package named by the
+// task in a backticked command example right after the parent package name,
+// e.g. `gh repo autolink delete <id>` -> pkg/cmd/repo/autolink/delete.
+func inferMissingSiblingDirs(task, parentDir string, allGoByDir map[string][]string) []string {
+	task = strings.TrimSpace(task)
+	if task == "" || parentDir == "" {
+		return nil
+	}
+	parentBase := strings.ToLower(filepath.Base(parentDir))
+	if parentBase == "" || parentBase == "." || parentBase == "/" {
+		return nil
+	}
+	var spans []string
+	for i := 0; i < len(task); i++ {
+		if task[i] != '`' {
+			continue
+		}
+		j := strings.IndexByte(task[i+1:], '`')
+		if j < 0 {
+			break
+		}
+		spans = append(spans, task[i+1:i+1+j])
+		i += j + 1
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, span := range spans {
+		fields := strings.FieldsFunc(span, func(r rune) bool {
+			switch r {
+			case ' ', '\t', '\n', '\r', ',', ';', '|', '&', '(', ')', '[', ']', '{', '}', '<', '>', '\'', '"':
+				return true
+			}
+			return false
+		})
+		for i := 0; i+1 < len(fields); i++ {
+			tok := strings.ToLower(strings.Trim(fields[i], ".:/`"))
+			if tok != parentBase {
+				continue
+			}
+			cand := strings.ToLower(strings.Trim(fields[i+1], ".:/`"))
+			if !isPlausibleSiblingName(cand) || seen[cand] {
+				continue
+			}
+			dir := parentDir + "/" + cand
+			if len(allGoByDir[dir]) > 0 {
+				continue
+			}
+			seen[cand] = true
+			out = append(out, dir)
+			break
+		}
+	}
+	return out
+}
+
+func isPlausibleSiblingName(name string) bool {
+	if len(name) < 2 || len(name) > 24 {
+		return false
+	}
+	if taskStopwords[name] || genericSymbolParts[name] {
+		return false
+	}
+	switch name {
+	case "help", "repo", "command", "subcommand", "flag", "flags", "arg", "args",
+		"option", "options", "reference", "references", "example", "examples",
+		"bin", "gh", "api", "cli", "http", "https", "usage", "exit":
+		return false
+	}
+	for i, r := range name {
+		if r >= 'a' && r <= 'z' {
+			continue
+		}
+		if i > 0 && (r >= '0' && r <= '9' || r == '_' || r == '-') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func inferredSiblingFiles(newDir string, existingSibs []string, allGoByDir map[string][]string) []string {
+	newBase := filepath.Base(newDir)
+	common := map[string]int{}
+	fileSet := map[string]bool{}
+	for _, sib := range existingSibs {
+		sibBase := filepath.Base(sib)
+		for _, f := range allGoByDir[sib] {
+			b := filepath.Base(f)
+			var nb string
+			if strings.Contains(b, sibBase) {
+				nb = strings.ReplaceAll(b, sibBase, newBase)
+			} else {
+				common[b]++
+				continue
+			}
+			if nb != "" {
+				fileSet[newDir+"/"+nb] = true
+			}
+		}
+	}
+	for b, n := range common {
+		if n >= 2 && b != "" {
+			fileSet[newDir+"/"+b] = true
+		}
+	}
+	if len(fileSet) == 0 {
+		fileSet[newDir+"/"+newBase+".go"] = true
+	}
+	out := make([]string, 0, len(fileSet))
+	for f := range fileSet {
+		out = append(out, f)
+	}
+	sort.Strings(out)
+	if len(out) > 8 {
+		out = out[:8]
+	}
+	return out
 }
 
 func packageScoresForCandidateDirs(cf *initproj.ContextFile, sf *initproj.SymbolsFile, task string, candidates []string) []packageScore {

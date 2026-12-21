@@ -459,12 +459,16 @@ func TestBuildPlanDAGIndependentSiblingsWithInHub(t *testing.T) {
 }
 
 func syntheticSiblingContext(childrenImportParent bool) *initproj.ContextFile {
+	return syntheticSiblingContextWith([]string{"create", "list", "view"}, childrenImportParent)
+}
+
+func syntheticSiblingContextWith(children []string, childrenImportParent bool) *initproj.ContextFile {
 	files := []initproj.FileInfo{
 		{Path: "pkg/cmd/widget/router.go", Lang: "go", Tokens: 100},
 		{Path: "pkg/cmd/widget/widget.go", Lang: "go", Tokens: 100},
 		{Path: "pkg/cmd/widget/shared/shared.go", Lang: "go", Tokens: 50},
 	}
-	for _, pkg := range []string{"create", "list", "view"} {
+	for _, pkg := range children {
 		dir := "pkg/cmd/widget/" + pkg
 		files = append(files,
 			initproj.FileInfo{Path: dir + "/" + pkg + ".go", Lang: "go", Tokens: 100},
@@ -483,7 +487,7 @@ func syntheticSiblingContext(childrenImportParent bool) *initproj.ContextFile {
 		}
 	}
 	var edges []memory.Edge
-	for _, pkg := range []string{"create", "list", "view"} {
+	for _, pkg := range children {
 		dir := "pkg/cmd/widget/" + pkg
 		if childrenImportParent {
 			edges = append(edges, edge(dir+"/"+pkg+".go", "pkg/cmd/widget", "imports"))
@@ -503,6 +507,65 @@ func containsString(list []string, want string) bool {
 		}
 	}
 	return false
+}
+
+func TestBuildPlanDAGFourSiblingsParallelStage0AndCrispOutHubBrief(t *testing.T) {
+	cf := syntheticSiblingContextWith([]string{"create", "delete", "list", "view"}, false)
+	plan, err := BuildPlanDAG(cf, nil, PlanOptions{
+		Task:        "add widget router create delete list view commands",
+		Repo:        "/siblings4",
+		MaxParallel: 4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	roles := map[string]int{}
+	parallelStages := map[int]int{}
+	dirOwner := map[string]string{}
+	var out Slice
+	for _, s := range plan.Slices {
+		roles[s.Role]++
+		if s.Role == "parallel" {
+			parallelStages[s.Stage]++
+			for _, f := range s.Files {
+				d := dirOf(f)
+				if prev, ok := dirOwner[d]; ok && prev != s.ID {
+					t.Fatalf("package dir %s split across %s and %s", d, prev, s.ID)
+				}
+				dirOwner[d] = s.ID
+			}
+		}
+		if s.Role == "out-hub" {
+			out = s
+		}
+	}
+	if roles["parallel"] != 4 || roles["out-hub"] != 1 || roles["single"] != 0 {
+		t.Fatalf("roles=%v, want 4 parallel + 1 out-hub", roles)
+	}
+	if parallelStages[0] != 4 || len(parallelStages) != 1 {
+		t.Fatalf("parallel stages=%v, want all 4 parallel slices at stage 0", parallelStages)
+	}
+	if out.Stage != 1 || len(out.Deps) != 4 {
+		t.Fatalf("out-hub stage=%d deps=%v, want stage 1 with 4 deps", out.Stage, out.Deps)
+	}
+	for _, pkg := range []string{"create", "delete", "list", "view"} {
+		if dirOwner["pkg/cmd/widget/"+pkg] == "" {
+			t.Fatalf("sibling package %s missing from parallel Stage 0 slices", pkg)
+		}
+	}
+	if !strings.Contains(strings.ToLower(out.Brief.Goal), "wire") || !strings.Contains(strings.ToLower(out.Brief.Goal), "router") {
+		t.Fatalf("out-hub goal not crisp wiring brief: %q", out.Brief.Goal)
+	}
+	if strings.Contains(out.Brief.Goal, "## Examples") || len(out.Brief.Goal) > 400 {
+		t.Fatalf("out-hub goal leaked full task prose: %q", out.Brief.Goal)
+	}
+	joinedConstraints := strings.Join(out.Brief.Constraints, " | ")
+	if !strings.Contains(joinedConstraints, "never re-implement") {
+		t.Fatalf("out-hub constraints=%v, want non-reimplementation rule", out.Brief.Constraints)
+	}
+	if errs := validateAcyclic(plan); len(errs) > 0 {
+		t.Fatalf("cycle: %v", errs)
+	}
 }
 
 func TestBuildPlanDAGExcludesNoisePaths(t *testing.T) {
