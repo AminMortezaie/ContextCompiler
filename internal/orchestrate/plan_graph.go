@@ -331,7 +331,7 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 		}
 	}
 
-	stages := stageLevels(len(final), finalDeps)
+	stages := stageLevels(len(final), finalDeps, opts.MaxParallel)
 	fileFinal := make(map[string]int, len(candidates))
 	for fi, s := range final {
 		for _, f := range s.files {
@@ -689,16 +689,16 @@ func stronglyConnected(n int, edges [][]int) []int {
 	return comp
 }
 
-func stageLevels(n int, deps []map[int]bool) []int {
-	stage := make([]int, n)
+func stageLevels(n int, deps []map[int]bool, maxParallel int) []int {
+	level := make([]int, n)
 	state := make([]int, n)
 	var visit func(int) int
 	visit = func(i int) int {
 		if state[i] == 2 {
-			return stage[i]
+			return level[i]
 		}
 		if state[i] == 1 {
-			return stage[i]
+			return level[i]
 		}
 		state[i] = 1
 		max := -1
@@ -713,15 +713,46 @@ func stageLevels(n int, deps []map[int]bool) []int {
 			}
 		}
 		if max < 0 {
-			stage[i] = 0
+			level[i] = 0
 		} else {
-			stage[i] = max + 1
+			level[i] = max + 1
 		}
 		state[i] = 2
-		return stage[i]
+		return level[i]
 	}
 	for i := 0; i < n; i++ {
 		visit(i)
+	}
+
+	order := make([]int, n)
+	for i := range order {
+		order[i] = i
+	}
+	sort.Slice(order, func(i, j int) bool {
+		a, b := order[i], order[j]
+		if level[a] != level[b] {
+			return level[a] < level[b]
+		}
+		return a < b
+	})
+	stage := make([]int, n)
+	used := map[int]int{}
+	for _, i := range order {
+		base := 0
+		for d := range deps[i] {
+			if s := stage[d] + 1; s > base {
+				base = s
+			}
+		}
+		if level[i] > base {
+			base = level[i]
+		}
+		st := base
+		for used[st] >= maxParallel {
+			st++
+		}
+		stage[i] = st
+		used[st]++
 	}
 	return stage
 }

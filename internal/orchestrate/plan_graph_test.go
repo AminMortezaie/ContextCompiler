@@ -284,6 +284,13 @@ func TestCommandPlanGraphEndToEnd(t *testing.T) {
 	if plan.MaxParallel != 2 {
 		t.Fatalf("max_parallel=%d", plan.MaxParallel)
 	}
+	perStage := map[int]int{}
+	for _, s := range plan.Slices {
+		perStage[s.Stage]++
+		if perStage[s.Stage] > plan.MaxParallel {
+			t.Fatalf("stage %d has %d slices, max_parallel=%d", s.Stage, perStage[s.Stage], plan.MaxParallel)
+		}
+	}
 	defaultOut := filepath.Join(dir, ".cc", "plan.json")
 	data, err := os.ReadFile(defaultOut)
 	if err != nil {
