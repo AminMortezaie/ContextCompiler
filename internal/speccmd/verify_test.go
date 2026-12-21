@@ -671,3 +671,114 @@ func TestHybridVerifyTwoHopChainSurfacesStage1Candidate(t *testing.T) {
 		t.Fatalf("expected only Stage-2 edit app/handler.py, got %+v", pkt.FilesToEdit)
 	}
 }
+
+func TestStage1PromptIncludesMatchedErrorStrings(t *testing.T) {
+	root := t.TempDir()
+	mustWrite := func(rel, body string) {
+		t.Helper()
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite("app/board_service.py", "def list_boards():\n    return []\n")
+	mustWrite("proxy/client.go", "package proxy\nimport \"fmt\"\nfunc read(n int) error {\n    return fmt.Errorf(\"response body exceeds %d MiB\", n)\n}\n")
+
+	outDir := filepath.Join(root, ".cc")
+	if err := initproj.Run(context.Background(), root, initproj.Options{Out: outDir, NoSummarize: true, NoCBM: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	run := func(task string) []string {
+		stub := &recordingStubLLM{fn: func(call int, _ llm.Request) (llm.Response, error) {
+			if call == 1 {
+				return llm.Response{Text: `{"grep_terms":["boards"],"target_modules":["app","proxy"]}`}, nil
+			}
+			return llm.Response{Text: `{"edit":[{"path":"proxy/client.go","reason":"response limit"}],"read_only":[]}`}, nil
+		}}
+		if _, err := Build(context.Background(), Options{
+			Repo:         root,
+			Task:         task,
+			Budget:       4000,
+			Verify:       true,
+			VerifyClient: stub,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return stub.prompts
+	}
+
+	matchedPrompts := run("large boards fail with response body exceeds 8 MiB")
+	if len(matchedPrompts) < 2 {
+		t.Fatalf("expected Stage 1 + Stage 2 prompts, got %d", len(matchedPrompts))
+	}
+	wantHint := `proxy/client.go [matched errors: "response body exceeds %d MiB"]`
+	if !strings.Contains(matchedPrompts[0], wantHint) {
+		t.Fatalf("Stage-1 prompt missing matched error hint %q:\n%s", wantHint, matchedPrompts[0])
+	}
+	if !strings.Contains(matchedPrompts[1], wantHint) {
+		t.Fatalf("Stage-2 candidate prompt missing matched error hint %q:\n%s", wantHint, matchedPrompts[1])
+	}
+
+	unmatchedPrompts := run("Update boards list layout")
+	if strings.Contains(unmatchedPrompts[0], "matched errors") {
+		t.Fatalf("Stage-1 prompt should omit matched error hint when no error strings match:\n%s", unmatchedPrompts[0])
+	}
+	if strings.Contains(unmatchedPrompts[1], "matched errors") {
+		t.Fatalf("Stage-2 candidate prompt should omit matched error hint when no error strings match:\n%s", unmatchedPrompts[1])
+	}
+}
+
+func TestVerifyFallbackPreservesErrorStringTopRank(t *testing.T) {
+	root := t.TempDir()
+	mustWrite := func(rel, body string) {
+		t.Helper()
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite("app/board_service.py", "def list_boards():\n    return []\n")
+	mustWrite("app/board_routes.py", "from app.board_service import list_boards\ndef boards():\n    return list_boards()\n")
+	mustWrite("proxy/client.go", "package proxy\nimport \"fmt\"\nfunc read(n int) error {\n    return fmt.Errorf(\"response body exceeds %d MiB\", n)\n}\n")
+
+	outDir := filepath.Join(root, ".cc")
+	if err := initproj.Run(context.Background(), root, initproj.Options{Out: outDir, NoSummarize: true, NoCBM: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	task := "board service fails with response body exceeds 8 MiB"
+	base, err := Build(context.Background(), Options{Repo: root, Task: task, Budget: 4000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(base.FilesToEdit) == 0 || base.FilesToEdit[0].Path != "proxy/client.go" {
+		t.Fatalf("expected proxy/client.go as #1 Layer-1 candidate, got %+v", base.FilesToEdit)
+	}
+
+	failStub := &seqStubLLM{err: errors.New("backend unavailable")}
+	var warn bytes.Buffer
+	fallback, err := Build(context.Background(), Options{
+		Repo:         root,
+		Task:         task,
+		Budget:       4000,
+		Verify:       true,
+		VerifyClient: failStub,
+		Warn:         &warn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fallback.FilesToEdit) == 0 || fallback.FilesToEdit[0].Path != "proxy/client.go" {
+		t.Fatalf("expected fallback to preserve error-string #1 proxy/client.go, got %+v", fallback.FilesToEdit)
+	}
+	if !strings.Contains(warn.String(), "falling back to Layer-1") {
+		t.Fatalf("expected fallback warning, got %q", warn.String())
+	}
+}

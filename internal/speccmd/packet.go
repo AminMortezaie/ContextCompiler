@@ -214,6 +214,16 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 
 	allowDocs := taskMentionsDocsOrSkills(opts.Task)
 	allowNonProd := taskMentionsNonProd(opts.Task)
+	errorStringsByFile := collectErrorStrings(cf)
+	errorMatches := make(map[string]float64)
+	for rel, strs := range errorStringsByFile {
+		if isTestFile(rel) || (!allowDocs && isNonCodeDocOrSkill(rel)) || (!allowNonProd && isNonProductionPath(rel)) {
+			continue
+		}
+		if s := errorStringMatchScore(opts.Task, strs); s > 0 {
+			errorMatches[rel] = s
+		}
+	}
 	allSrcFiles := collectSourceFiles(cf, allowNonProd)
 	allTestFiles := collectTestFiles(cf)
 	graphFiles := append(append([]string{}, allSrcFiles...), allTestFiles...)
@@ -226,6 +236,7 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 		order int
 	}
 	var srcRanked, testRanked []rankedFile
+	rankedSeen := make(map[string]bool)
 	for idx, id := range compRes.SelectedIDs {
 		if !strings.HasPrefix(id, "file:") {
 			continue
@@ -241,12 +252,26 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 		if !isTestFile(rel) && manifest.StatusFor(rel) == SurfaceLowActivity {
 			score *= 0.5
 		}
+		if s := errorMatches[rel]; s > 0 {
+			score += errorStringSeedBoost * s
+		}
 		rf := rankedFile{rel: rel, id: id, score: score, order: idx}
+		rankedSeen[rel] = true
 		if isTestFile(rel) {
 			testRanked = append(testRanked, rf)
 		} else {
 			srcRanked = append(srcRanked, rf)
 		}
+	}
+	for rel, s := range errorMatches {
+		if rankedSeen[rel] {
+			continue
+		}
+		id := "file:" + rel
+		if auditReason[id] == "" {
+			auditReason[id] = "error-string-match"
+		}
+		srcRanked = append(srcRanked, rankedFile{rel: rel, id: id, score: errorStringSeedBoost * s})
 	}
 	sortRanked := func(s []rankedFile) {
 		sort.SliceStable(s, func(i, j int) bool {
@@ -341,13 +366,13 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 		for _, rf := range srcRanked {
 			ccRankedPaths = append(ccRankedPaths, rf.rel)
 		}
-		if vres, ok := runHybridVerify(ctx, repoRoot, opts.Task, verifySrcFiles, allTestFiles, ccRankedPaths, manifest, flowGraph, coChangeGraph, symByFile, contract.Keywords, opts); ok {
+		if vres, ok := runHybridVerifyWithErrorStrings(ctx, repoRoot, opts.Task, verifySrcFiles, allTestFiles, ccRankedPaths, manifest, flowGraph, coChangeGraph, symByFile, errorStringsByFile, contract.Keywords, opts); ok {
 			filesToEdit, readOnlyFiles = refineVerifiedEdits(vres.Edit, vres.ReadOnly, allowDocs, allowNonProd)
 			newFiles = vres.NewFiles
 			if len(filesToEdit) == 0 && len(newFiles) == 0 {
-				filesToEdit = consensusFallbackAnchors(opts.Task, ccRankedPaths, verifySrcFiles, manifest, flowGraph, coChangeGraph, allowDocs, allowNonProd, maxVerifyFallbackEditTargets, auditReason, symByFile, contract.Keywords)
+				filesToEdit = consensusFallbackAnchors(opts.Task, ccRankedPaths, verifySrcFiles, manifest, flowGraph, coChangeGraph, allowDocs, allowNonProd, maxVerifyFallbackEditTargets, auditReason, symByFile, contract.Keywords, errorMatches)
 			}
-		} else if fb := consensusFallbackAnchors(opts.Task, ccRankedPaths, verifySrcFiles, manifest, flowGraph, coChangeGraph, allowDocs, allowNonProd, maxVerifyFallbackEditTargets, auditReason, symByFile, contract.Keywords); len(fb) > 0 {
+		} else if fb := consensusFallbackAnchors(opts.Task, ccRankedPaths, verifySrcFiles, manifest, flowGraph, coChangeGraph, allowDocs, allowNonProd, maxVerifyFallbackEditTargets, auditReason, symByFile, contract.Keywords, errorMatches); len(fb) > 0 {
 			filesToEdit = fb
 		} else {
 			filesToEdit = filterDefaultCodeAnchors(filesToEdit, allowDocs, allowNonProd, maxVerifyFallbackEditTargets)
@@ -1408,8 +1433,9 @@ func consensusFallbackAnchors(
 	auditReason map[string]string,
 	symByFile map[string][]state.Symbol,
 	keywords []string,
+	errorMatches ...map[string]float64,
 ) []FileAnchor {
-	paths := rankConsensusCodeFiles(task, ccRanked, allSrc, manifest, graph, cochange, allowDocs, allowNonProd, maxKeep)
+	paths := rankConsensusCodeFiles(task, ccRanked, allSrc, manifest, graph, cochange, allowDocs, allowNonProd, maxKeep, errorMatches...)
 	out := make([]FileAnchor, 0, len(paths))
 	for _, p := range paths {
 		reason := auditReason["file:"+p]
@@ -1433,7 +1459,12 @@ func rankConsensusCodeFiles(
 	cochange CoChangeGraph,
 	allowDocs, allowNonProd bool,
 	maxKeep int,
+	errorMatches ...map[string]float64,
 ) []string {
+	var errorBoost map[string]float64
+	if len(errorMatches) > 0 {
+		errorBoost = errorMatches[0]
+	}
 	taskTokens := tokenizeText(task)
 	bm25Rank := make(map[string]int, len(ccRanked))
 	for i, f := range ccRanked {
@@ -1490,10 +1521,14 @@ func rankConsensusCodeFiles(
 		if r, ok := bm25Rank[f]; ok {
 			rankScore = 1.0 / (1.0 + float64(r))
 		}
-		if ch == 0 && rankScore == 0 {
+		errS := 0.0
+		if errorBoost != nil {
+			errS = errorBoost[f]
+		}
+		if ch == 0 && rankScore == 0 && errS == 0 {
 			continue
 		}
-		scores[f] = float64(ch)*10 + rankScore + 0.05*filenameStemBoost(f, taskTokens)
+		scores[f] = float64(ch)*10 + rankScore + 0.05*filenameStemBoost(f, taskTokens) + errorStringSeedBoost*errS
 	}
 	if maxKeep <= 0 {
 		maxKeep = 3
