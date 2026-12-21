@@ -388,16 +388,21 @@ func auditSlice(ctx context.Context, repo, runID, wtPath, branch, baseSHA string
 		receipt.Verdict = "veto"
 	} else {
 		receipt.DiffFiles = changed
-		violations := scopeViolations(sl.Files, changed, allowNewTests)
-		detail := fmt.Sprintf("%d changed file(s) within assigned scope", len(changed))
-		if len(violations) > 0 {
-			detail = "out-of-scope: " + strings.Join(violations, ", ")
-		}
-		ok := len(violations) == 0
-		receipt.Checks = append(receipt.Checks, AuditCheck{Name: "scope", OK: ok, Detail: detail})
-		if !ok {
-			receipt.Approved = false
-			receipt.Verdict = "veto"
+		if sl.Role == "single" {
+			detail := fmt.Sprintf("%d changed file(s) allowed in single-slice mode", len(changed))
+			receipt.Checks = append(receipt.Checks, AuditCheck{Name: "scope", OK: true, Detail: detail})
+		} else {
+			violations := scopeViolations(sl.Files, changed, allowNewTests)
+			detail := fmt.Sprintf("%d changed file(s) within assigned scope", len(changed))
+			if len(violations) > 0 {
+				detail = "out-of-scope: " + strings.Join(violations, ", ")
+			}
+			ok := len(violations) == 0
+			receipt.Checks = append(receipt.Checks, AuditCheck{Name: "scope", OK: ok, Detail: detail})
+			if !ok {
+				receipt.Approved = false
+				receipt.Verdict = "veto"
+			}
 		}
 	}
 

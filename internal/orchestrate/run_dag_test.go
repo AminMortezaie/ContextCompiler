@@ -175,6 +175,129 @@ printf 'oops\n' > "$CC_WORKTREE/outside.txt"
 	}
 }
 
+func TestRunDAGSingleRoleAllowsOutOfScopeEdit(t *testing.T) {
+	repo, base := initTestRepo(t)
+	script := writeScript(t, t.TempDir(), "worker.sh", `#!/bin/sh
+set -eu
+printf 'changed\n' > "$CC_WORKTREE/a.txt"
+printf 'outside\n' > "$CC_WORKTREE/outside.txt"
+`)
+	plan := &PlanDAG{
+		Version: "0.2", Task: "single scope", BaseSHA: base,
+		Slices: []Slice{{
+			ID: "s1", Role: "single", Kind: "single", Stage: 0,
+			Files: []string{"a.txt"}, Brief: Brief{TestCmd: "true"},
+		}},
+	}
+	report, err := RunDAG(context.Background(), plan, RunDAGOptions{
+		Repo: repo, RunID: "single-scope", WorkerCmd: "sh " + script, Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Status != "pass" || report.Merged != 1 || report.Vetoed != 0 {
+		t.Fatalf("report=%+v", report)
+	}
+	r := report.Receipts[0]
+	if !r.Approved || r.Verdict != "pass" {
+		t.Fatalf("receipt=%+v", r)
+	}
+	scopeOK := false
+	for _, c := range r.Checks {
+		if c.Name == "scope" {
+			scopeOK = c.OK
+		}
+	}
+	if !scopeOK {
+		t.Fatalf("scope check failed in single mode: %+v", r.Checks)
+	}
+	if got, _ := os.ReadFile(filepath.Join(repo, "outside.txt")); string(got) != "outside\n" {
+		t.Fatalf("outside.txt=%q", got)
+	}
+	if dirtyWorktree(repo) {
+		t.Fatal("repository left dirty")
+	}
+}
+
+func TestRunDAGSingleRoleStillVetoesFailingTest(t *testing.T) {
+	repo, base := initTestRepo(t)
+	script := writeScript(t, t.TempDir(), "worker.sh", `#!/bin/sh
+set -eu
+printf 'changed\n' > "$CC_WORKTREE/a.txt"
+printf 'outside\n' > "$CC_WORKTREE/outside.txt"
+`)
+	plan := &PlanDAG{
+		Version: "0.2", Task: "single failing test", BaseSHA: base,
+		Slices: []Slice{{
+			ID: "s1", Role: "single", Kind: "single", Stage: 0,
+			Files: []string{"a.txt"}, Brief: Brief{TestCmd: "false"},
+		}},
+	}
+	report, err := RunDAG(context.Background(), plan, RunDAGOptions{
+		Repo: repo, RunID: "single-test", WorkerCmd: "sh " + script, Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Status != "failed" || report.Merged != 0 || report.Vetoed != 1 {
+		t.Fatalf("report=%+v", report)
+	}
+	r := report.Receipts[0]
+	if r.Approved || r.Verdict != "veto" {
+		t.Fatalf("receipt=%+v", r)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "outside.txt")); !os.IsNotExist(err) {
+		t.Fatalf("out-of-scope file merged despite failing test: %v", err)
+	}
+	if dirtyWorktree(repo) {
+		t.Fatal("repository left dirty")
+	}
+}
+
+func TestRunDAGParallelRoleVetoesOutOfScopeEdit(t *testing.T) {
+	repo, base := initTestRepo(t)
+	script := writeScript(t, t.TempDir(), "worker.sh", `#!/bin/sh
+set -eu
+printf 'changed\n' > "$CC_WORKTREE/a.txt"
+printf 'outside\n' > "$CC_WORKTREE/outside.txt"
+`)
+	plan := &PlanDAG{
+		Version: "0.2", Task: "parallel scope", BaseSHA: base,
+		Slices: []Slice{{
+			ID: "s1", Role: "parallel", Kind: "parallel", Stage: 0,
+			Files: []string{"a.txt"}, Brief: Brief{TestCmd: "true"},
+		}},
+	}
+	report, err := RunDAG(context.Background(), plan, RunDAGOptions{
+		Repo: repo, RunID: "parallel-scope", WorkerCmd: "sh " + script, Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Status != "failed" || report.Merged != 0 || report.Vetoed != 1 {
+		t.Fatalf("report=%+v", report)
+	}
+	r := report.Receipts[0]
+	if r.Approved || r.Verdict != "veto" {
+		t.Fatalf("receipt=%+v", r)
+	}
+	scopeOK := false
+	for _, c := range r.Checks {
+		if c.Name == "scope" {
+			scopeOK = !c.OK && strings.Contains(c.Detail, "outside.txt")
+		}
+	}
+	if !scopeOK {
+		t.Fatalf("scope check missing: %+v", r.Checks)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "outside.txt")); !os.IsNotExist(err) {
+		t.Fatalf("out-of-scope file merged: %v", err)
+	}
+	if dirtyWorktree(repo) {
+		t.Fatal("repository left dirty")
+	}
+}
+
 func TestRunDAGAuditorVetoesFailingTest(t *testing.T) {
 	repo, base := initTestRepo(t)
 	script := writeScript(t, t.TempDir(), "worker.sh", `#!/bin/sh
