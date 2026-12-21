@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -106,83 +107,72 @@ func Scan(root string) (*ScanResult, error) {
 // data are skipped.
 func ScanWithOptions(root string, opts ScanOptions) (*ScanResult, error) {
 	root = filepath.Clean(root)
-	maxBytes := opts.maxFileBytes()
-	defaultIgnores := !opts.NoDefaultIgnores
+	sc := &scanContext{
+		root:           root,
+		maxBytes:       opts.maxFileBytes(),
+		defaultIgnores: !opts.NoDefaultIgnores,
+		loadedRules:    map[string]bool{},
+	}
 
-	var rules ignoreList
 	var files []FileInfo
-
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "cc init: skip %s: %v\n", p, err)
-			if d != nil && d.IsDir() {
-				return filepath.SkipDir
+	if tracked, ok := gitTrackedFiles(root); ok {
+		for _, rel := range tracked {
+			dir := ""
+			if i := strings.LastIndex(rel, "/"); i >= 0 {
+				dir = rel[:i]
 			}
-			return nil
+			sc.loadRules(dir)
+			if sc.skipPathDirs(rel) {
+				continue
+			}
+			if info, keep := sc.consider(filepath.Join(root, filepath.FromSlash(rel)), rel); keep {
+				files = append(files, info)
+			}
 		}
-		if d.Type()&fs.ModeSymlink != 0 {
-			return nil
-		}
-		rel, rerr := filepath.Rel(root, p)
-		if rerr != nil {
-			fmt.Fprintf(os.Stderr, "cc init: skip %s: %v\n", p, rerr)
-			return nil
-		}
-		if rel == "." {
-			rel = ""
-		} else {
-			rel = filepath.ToSlash(rel)
-		}
-		if d.IsDir() {
-			if rel != "" {
-				if alwaysSkipDirs[d.Name()] ||
-					(defaultIgnores && defaultNoiseDirs[d.Name()]) ||
-					rules.ignored(rel, true) {
+	} else {
+		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "cc init: skip %s: %v\n", p, err)
+				if d != nil && d.IsDir() {
 					return filepath.SkipDir
 				}
-			}
-			if data, e := os.ReadFile(filepath.Join(p, ".gitignore")); e == nil {
-				rules.add(rel, data)
-			}
-			return nil
-		}
-		if d.Name() == ".git" {
-			// A .git file (worktree/submodule pointer) is never context.
-			return nil
-		}
-		if rules.ignored(rel, false) {
-			return nil
-		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		if defaultIgnores {
-			name := strings.ToLower(d.Name())
-			if defaultLockfiles[name] || isMinified(name) {
 				return nil
 			}
-			if fi, e := d.Info(); e == nil {
-				size := fi.Size()
-				if maxBytes > 0 && size > maxBytes && cappedExts[extOf(rel)] {
-					return nil
-				}
-				if size > fixtureDataMaxBytes && fixtureDataExts[extOf(rel)] && isFixtureDataPath(rel) {
-					return nil
-				}
+			if d.Type()&fs.ModeSymlink != 0 {
+				return nil
 			}
-		}
-		info, ok, e := readFile(p, rel)
-		if e != nil {
-			fmt.Fprintf(os.Stderr, "cc init: skip %s: %v\n", p, e)
+			rel, rerr := filepath.Rel(root, p)
+			if rerr != nil {
+				fmt.Fprintf(os.Stderr, "cc init: skip %s: %v\n", p, rerr)
+				return nil
+			}
+			if rel == "." {
+				rel = ""
+			} else {
+				rel = filepath.ToSlash(rel)
+			}
+			if d.IsDir() {
+				if sc.skipDir(rel, d.Name()) {
+					return filepath.SkipDir
+				}
+				if rel != "" {
+					if _, e := os.Lstat(filepath.Join(p, ".git")); e == nil {
+						return filepath.SkipDir
+					}
+				}
+				if data, e := os.ReadFile(filepath.Join(p, ".gitignore")); e == nil {
+					sc.rules.add(rel, data)
+				}
+				return nil
+			}
+			if info, keep := sc.consider(p, rel); keep {
+				files = append(files, info)
+			}
 			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
-		if ok {
-			files = append(files, info)
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
 	}
 
 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
@@ -206,6 +196,127 @@ func ScanWithOptions(root string, opts ScanOptions) (*ScanResult, error) {
 	sort.Slice(modules, func(i, j int) bool { return modules[i].Dir < modules[j].Dir })
 
 	return &ScanResult{Root: root, Files: files, Modules: modules}, nil
+}
+
+type scanContext struct {
+	root           string
+	maxBytes       int64
+	defaultIgnores bool
+	rules          ignoreList
+	loadedRules    map[string]bool
+}
+
+func (s *scanContext) skipDir(rel, name string) bool {
+	if rel == "" {
+		return false
+	}
+	return alwaysSkipDirs[name] ||
+		(s.defaultIgnores && defaultNoiseDirs[name]) ||
+		s.rules.ignored(rel, true)
+}
+
+func (s *scanContext) skipPathDirs(rel string) bool {
+	parts := strings.Split(rel, "/")
+	prefix := ""
+	for i := 0; i < len(parts)-1; i++ {
+		if prefix == "" {
+			prefix = parts[i]
+		} else {
+			prefix += "/" + parts[i]
+		}
+		if s.skipDir(prefix, parts[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *scanContext) loadRules(dir string) {
+	s.loadRuleDir("")
+	if dir == "" {
+		return
+	}
+	path := ""
+	for _, part := range strings.Split(dir, "/") {
+		if path == "" {
+			path = part
+		} else {
+			path += "/" + part
+		}
+		s.loadRuleDir(path)
+	}
+}
+
+func (s *scanContext) loadRuleDir(rel string) {
+	if s.loadedRules[rel] {
+		return
+	}
+	s.loadedRules[rel] = true
+	p := s.root
+	if rel != "" {
+		p = filepath.Join(s.root, filepath.FromSlash(rel))
+	}
+	if data, err := os.ReadFile(filepath.Join(p, ".gitignore")); err == nil {
+		s.rules.add(rel, data)
+	}
+}
+
+func (s *scanContext) consider(p, rel string) (FileInfo, bool) {
+	fi, err := os.Lstat(p)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			fmt.Fprintf(os.Stderr, "cc init: skip %s: %v\n", p, err)
+		}
+		return FileInfo{}, false
+	}
+	if fi.Mode()&fs.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return FileInfo{}, false
+	}
+	if strings.EqualFold(filepath.Base(p), ".git") {
+		// A .git file (worktree/submodule pointer) is never context.
+		return FileInfo{}, false
+	}
+	if s.rules.ignored(rel, false) {
+		return FileInfo{}, false
+	}
+	if s.defaultIgnores {
+		name := strings.ToLower(filepath.Base(p))
+		if defaultLockfiles[name] || isMinified(name) {
+			return FileInfo{}, false
+		}
+		size := fi.Size()
+		if s.maxBytes > 0 && size > s.maxBytes && cappedExts[extOf(rel)] {
+			return FileInfo{}, false
+		}
+		if size > fixtureDataMaxBytes && fixtureDataExts[extOf(rel)] && isFixtureDataPath(rel) {
+			return FileInfo{}, false
+		}
+	}
+	info, ok, err := readFile(p, rel)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cc init: skip %s: %v\n", p, err)
+		return FileInfo{}, false
+	}
+	return info, ok
+}
+
+// gitTrackedFiles returns tracked paths relative to root when root is inside a
+// git work tree and git ls-files succeeds with at least one tracked file.
+func gitTrackedFiles(root string) ([]string, bool) {
+	out, err := exec.Command("git", "-C", root, "ls-files", "-z").Output()
+	if err != nil {
+		return nil, false
+	}
+	var files []string
+	for _, p := range strings.Split(string(out), "\x00") {
+		if p != "" {
+			files = append(files, filepath.ToSlash(p))
+		}
+	}
+	if len(files) == 0 {
+		return nil, false
+	}
+	return files, true
 }
 
 func readFile(p, rel string) (FileInfo, bool, error) {

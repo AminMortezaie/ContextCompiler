@@ -2,7 +2,9 @@ package initproj
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -176,5 +178,41 @@ func TestScanFixtureDataBoundary(t *testing.T) {
 	}
 	if hasPath(got, "fixtures/over.json") || hasPath(got, "testdata/over.txt") {
 		t.Fatalf("64001-byte fixture data should be skipped: %v", got)
+	}
+}
+
+func TestScanGitTrackedFilesOnly(t *testing.T) {
+	root := writeScanTree(t, map[string]string{
+		"tracked.go":     "package main\n",
+		"backup/copy.go": "package backup\n",
+		"nested/dup.go":  "package nested\n",
+	})
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"add", "tracked.go"},
+	} {
+		cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(root, "nested", ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got := scanPaths(t, root, ScanOptions{})
+	if !slices.Equal(got, []string{"tracked.go"}) {
+		t.Fatalf("files = %v, want [tracked.go]", got)
+	}
+}
+
+func TestScanNonGitSkipsNestedGitDir(t *testing.T) {
+	root := writeScanTree(t, map[string]string{
+		"main.go":          "package main\n",
+		"nested/dup.go":    "package nested\n",
+		"nested/.git/HEAD": "ref: refs/heads/main\n",
+	})
+	got := scanPaths(t, root, ScanOptions{})
+	if !slices.Equal(got, []string{"main.go"}) {
+		t.Fatalf("files = %v, want [main.go]", got)
 	}
 }
