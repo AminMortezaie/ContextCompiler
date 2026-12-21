@@ -1,10 +1,15 @@
 package orchestrate
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/printer"
+	"go/token"
 	"io"
 	"math"
 	"os"
@@ -19,14 +24,15 @@ import (
 
 // PlanDAG is the deterministic Co-Coder partition for a task.
 type PlanDAG struct {
-	Version     string  `json:"version"`
-	Task        string  `json:"task"`
-	Repo        string  `json:"repo"`
-	BaseSHA     string  `json:"base_sha"`
-	PlanModel   string  `json:"planner_model,omitempty"`
-	MaxParallel int     `json:"max_parallel,omitempty"`
-	Slices      []Slice `json:"slices"`
-	Edges       []Dep   `json:"edges,omitempty"`
+	Version      string  `json:"version"`
+	Task         string  `json:"task"`
+	Repo         string  `json:"repo"`
+	BaseSHA      string  `json:"base_sha"`
+	PlanModel    string  `json:"planner_model,omitempty"`
+	MaxParallel  int     `json:"max_parallel,omitempty"`
+	SharedPrefix string  `json:"shared_prefix,omitempty"`
+	Slices       []Slice `json:"slices"`
+	Edges        []Dep   `json:"edges,omitempty"`
 }
 
 // Dep records that slice From depends on slice To.
@@ -81,14 +87,18 @@ type PlanOptions struct {
 }
 
 const (
-	planVersion      = "0.2"
-	hubThreshold     = 3.0
-	maxFilesPerSlice = 64
-	maxSymbolsSlice  = 12
-	maxInterfaces    = 8
-	lowModularityQ   = 0.25
-	sparseCutRatio   = 0.20
+	planVersion        = "0.2"
+	hubThreshold       = 3.0
+	maxFilesPerSlice   = 64
+	maxSymbolsSlice    = 12
+	maxInterfaces      = 8
+	lowModularityQ     = 0.25
+	sparseCutRatio     = 0.20
+	maxContractLines   = 40
+	maxTestImpactLines = 15
 )
+
+const sharedOfflineRules = "Work strictly offline on the local repository. Do NOT use websearch, webfetch, curl, or fetch external URLs/GitHub PRs. Do NOT run git commit."
 
 // BuildPlanDAG partitions candidate files into disjoint slices, isolates
 // structural hub files at stage 0, and emits a dependency DAG.
@@ -237,7 +247,7 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 	rawHubs := findHubs(candidates, adj)
 	if !opts.ForceSplit && !siblingPlan {
 		if len(relevantScores) < 2 || tightlyCoupled(candidates, adj, rawHubs) {
-			return buildSingleSlicePlan(singleGoal, repo, opts, candidates, symbolsByFile, tokens, hints), nil
+			return buildSingleSlicePlan(singleGoal, repo, opts, cf, sf, candidates, symbolsByFile, tokens, hints), nil
 		}
 	}
 
@@ -549,19 +559,27 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 		return slices[i].ID < slices[j].ID
 	})
 
+	var allSliceFiles []string
+	for _, s := range slices {
+		allSliceFiles = append(allSliceFiles, s.Files...)
+	}
+	sharedDirs := dirsOfFiles(allSliceFiles)
+	sharedPrefix := buildMultiSharedPrefix(task, repo, sharedDirs, cf, sf)
+
 	return &PlanDAG{
-		Version:     planVersion,
-		Task:        task,
-		Repo:        repo,
-		BaseSHA:     opts.BaseSHA,
-		PlanModel:   "deterministic-graph",
-		MaxParallel: opts.MaxParallel,
-		Slices:      slices,
-		Edges:       edges,
+		Version:      planVersion,
+		Task:         task,
+		Repo:         repo,
+		BaseSHA:      opts.BaseSHA,
+		PlanModel:    "deterministic-graph",
+		MaxParallel:  opts.MaxParallel,
+		SharedPrefix: sharedPrefix,
+		Slices:       slices,
+		Edges:        edges,
 	}, nil
 }
 
-func buildSingleSlicePlan(task, repo string, opts PlanOptions, candidates []string, symbolsByFile map[string][]state.Symbol, tokens map[string]int, hints []string) *PlanDAG {
+func buildSingleSlicePlan(task, repo string, opts PlanOptions, cf *initproj.ContextFile, sf *initproj.SymbolsFile, candidates []string, symbolsByFile map[string][]state.Symbol, tokens map[string]int, hints []string) *PlanDAG {
 	files := sortedStrings(candidates)
 	if len(hints) == 0 {
 		hints = topPackageHintsFromFiles(files, maxSinglePkgHints)
@@ -589,15 +607,362 @@ func buildSingleSlicePlan(task, repo string, opts PlanOptions, candidates []stri
 			PackageHints: hints,
 		},
 	}
+	sharedPrefix := buildSingleSharedPrefix(task, hints, files, cf, sf)
 	return &PlanDAG{
-		Version:     planVersion,
-		Task:        task,
-		Repo:        repo,
-		BaseSHA:     opts.BaseSHA,
-		PlanModel:   "deterministic-graph",
-		MaxParallel: opts.MaxParallel,
-		Slices:      []Slice{slice},
-		Edges:       []Dep{},
+		Version:      planVersion,
+		Task:         task,
+		Repo:         repo,
+		BaseSHA:      opts.BaseSHA,
+		PlanModel:    "deterministic-graph",
+		MaxParallel:  opts.MaxParallel,
+		SharedPrefix: sharedPrefix,
+		Slices:       []Slice{slice},
+		Edges:        []Dep{},
+	}
+}
+
+func buildMultiSharedPrefix(task, repo string, dirs []string, cf *initproj.ContextFile, sf *initproj.SymbolsFile) string {
+	var b strings.Builder
+	b.WriteString("## Offline working rules\n")
+	b.WriteString(sharedOfflineRules)
+	b.WriteString("\n\n## Task\n")
+	b.WriteString(task)
+	b.WriteString("\n")
+	contractDirs := expandContractDirs(dirs, cf)
+	if contract := goExportContract(repo, contractDirs, cf); len(contract) > 0 {
+		b.WriteString("\n## Cross-slice contract (AST-derived exported API)\n")
+		b.WriteString(strings.Join(contract, "\n"))
+		b.WriteString("\n")
+	}
+	if tdad := testImpactMap(cf, sf, dirs, maxTestImpactLines); len(tdad) > 0 {
+		b.WriteString("\n## Test-impact map (TDAD)\n")
+		b.WriteString(strings.Join(tdad, "\n"))
+		b.WriteString("\n")
+	}
+	return strings.TrimRight(b.String(), "\n") + "\n"
+}
+
+func buildSingleSharedPrefix(task string, hints, files []string, cf *initproj.ContextFile, sf *initproj.SymbolsFile) string {
+	if len(hints) == 0 {
+		hints = topPackageHintsFromFiles(files, maxSinglePkgHints)
+	}
+	if len(hints) > maxSinglePkgHints {
+		hints = hints[:maxSinglePkgHints]
+	}
+	var b strings.Builder
+	b.WriteString("## Offline working rules\n")
+	b.WriteString(sharedOfflineRules)
+	b.WriteString("\n\n## Task\n")
+	b.WriteString(task)
+	b.WriteString("\n")
+	if len(hints) > 0 {
+		b.WriteString("\nPackage paths: ")
+		b.WriteString(strings.Join(hints, ", "))
+		b.WriteString("\n")
+	}
+	if tdad := testImpactMap(cf, sf, dirsOfFiles(files), maxTestImpactLines); len(tdad) > 0 {
+		b.WriteString("\n## Test-impact map (TDAD)\n")
+		b.WriteString(strings.Join(tdad, "\n"))
+		b.WriteString("\n")
+	}
+	return strings.TrimRight(b.String(), "\n") + "\n"
+}
+
+func expandContractDirs(dirs []string, cf *initproj.ContextFile) []string {
+	goDirs := map[string]bool{}
+	if cf != nil {
+		for _, f := range cf.Files {
+			p := cleanRepoPath(f.Path)
+			if strings.HasSuffix(p, ".go") {
+				goDirs[dirOf(p)] = true
+			}
+		}
+	}
+	all := map[string]bool{}
+	for _, d := range dirs {
+		d = cleanRepoPath(d)
+		if d == "" {
+			continue
+		}
+		all[d] = true
+		parent := dirOf(d)
+		if parent != "." && parent != "" && (len(goDirs) == 0 || goDirs[parent]) {
+			all[parent] = true
+		}
+	}
+	out := make([]string, 0, len(all))
+	for d := range all {
+		out = append(out, d)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func goExportContract(repoRoot string, dirs []string, cf *initproj.ContextFile) []string {
+	if len(dirs) == 0 {
+		return nil
+	}
+	knownFiles := map[string]bool{}
+	if cf != nil {
+		for _, f := range cf.Files {
+			knownFiles[cleanRepoPath(f.Path)] = true
+		}
+	}
+	dirSet := make(map[string]bool, len(dirs))
+	for _, d := range dirs {
+		dirSet[d] = true
+	}
+	byDir := map[string]map[string]bool{}
+	addFile := func(d, p string) {
+		p = cleanRepoPath(p)
+		if !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") || isNoisePath(p) {
+			return
+		}
+		if byDir[d] == nil {
+			byDir[d] = map[string]bool{}
+		}
+		byDir[d][p] = true
+	}
+	for f := range knownFiles {
+		if strings.HasSuffix(f, ".go") && dirSet[dirOf(f)] {
+			addFile(dirOf(f), f)
+		}
+	}
+	if repoRoot != "" {
+		if info, err := os.Stat(repoRoot); err == nil && info.IsDir() {
+			for _, d := range dirs {
+				entries, err := os.ReadDir(filepath.Join(repoRoot, filepath.FromSlash(d)))
+				if err != nil {
+					continue
+				}
+				for _, e := range entries {
+					if e.IsDir() {
+						continue
+					}
+					addFile(d, d+"/"+e.Name())
+				}
+			}
+		}
+	}
+	var out []string
+	for _, d := range dirs {
+		files := make([]string, 0, len(byDir[d]))
+		for f := range byDir[d] {
+			files = append(files, f)
+		}
+		sort.Strings(files)
+		for _, f := range files {
+			full := f
+			if repoRoot != "" {
+				full = filepath.Join(repoRoot, filepath.FromSlash(f))
+			}
+			src, err := os.ReadFile(full)
+			if err != nil {
+				continue
+			}
+			fset := token.NewFileSet()
+			file, err := parser.ParseFile(fset, f, src, 0)
+			if err != nil {
+				continue
+			}
+			for _, decl := range file.Decls {
+				for _, line := range exportedDeclLines(fset, decl) {
+					out = append(out, d+": "+line)
+					if len(out) >= maxContractLines {
+						return out
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+func exportedDeclLines(fset *token.FileSet, decl ast.Decl) []string {
+	switch d := decl.(type) {
+	case *ast.FuncDecl:
+		if d.Name == nil || !ast.IsExported(d.Name.Name) {
+			return nil
+		}
+		clone := *d
+		clone.Doc = nil
+		clone.Body = nil
+		var buf bytes.Buffer
+		if err := printer.Fprint(&buf, fset, &clone); err != nil {
+			return nil
+		}
+		return []string{compactContractLine(buf.String())}
+	case *ast.GenDecl:
+		if d.Tok != token.TYPE {
+			return nil
+		}
+		var out []string
+		for _, spec := range d.Specs {
+			ts, ok := spec.(*ast.TypeSpec)
+			if !ok || ts.Name == nil || !ast.IsExported(ts.Name.Name) {
+				continue
+			}
+			clone := *ts
+			clone.Doc = nil
+			clone.Comment = nil
+			gd := &ast.GenDecl{Tok: token.TYPE, Specs: []ast.Spec{&clone}}
+			var buf bytes.Buffer
+			if err := printer.Fprint(&buf, fset, gd); err != nil {
+				continue
+			}
+			line := compactContractLine(buf.String())
+			if line != "" {
+				out = append(out, line)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func compactContractLine(s string) string {
+	s = oneLine(s)
+	const maxLen = 200
+	if len(s) > maxLen {
+		s = s[:maxLen-3] + "..."
+	}
+	return s
+}
+
+func testImpactMap(cf *initproj.ContextFile, sf *initproj.SymbolsFile, targetDirs []string, maxLines int) []string {
+	if cf == nil || maxLines < 1 {
+		return nil
+	}
+	targetSet := map[string]bool{}
+	for _, d := range targetDirs {
+		d = cleanRepoPath(d)
+		if d != "" {
+			targetSet[d] = true
+		}
+	}
+	if len(targetSet) == 0 {
+		return nil
+	}
+	importerSet := map[string]bool{}
+	tagImporter := func(fromDir, toDir string) {
+		if fromDir == "" || toDir == "" || fromDir == toDir {
+			return
+		}
+		if targetSet[toDir] && !targetSet[fromDir] {
+			importerSet[fromDir] = true
+		}
+	}
+	importRel := func(rel string) bool {
+		rel = strings.ToLower(strings.TrimSpace(rel))
+		return rel == "imports" || rel == "import" || rel == "tests"
+	}
+	for _, e := range cf.Edges {
+		if !importRel(e.Rel) {
+			continue
+		}
+		tagImporter(edgeEntityDir(e.FromID), edgeEntityDir(e.ToID))
+	}
+	if sf != nil {
+		for _, e := range sf.Edges {
+			if !importRel(e.Rel) {
+				continue
+			}
+			tagImporter(dirOf(cleanRepoPath(e.FromFile)), dirOf(cleanRepoPath(e.ToFile)))
+		}
+	}
+	relevant := map[string]bool{}
+	for d := range targetSet {
+		relevant[d] = true
+	}
+	for d := range importerSet {
+		relevant[d] = true
+	}
+	testFilesSet := map[string]bool{}
+	goDirSet := map[string]bool{}
+	for _, f := range cf.Files {
+		p := cleanRepoPath(f.Path)
+		if !strings.HasSuffix(p, ".go") || isNoisePath(p) {
+			continue
+		}
+		d := dirOf(p)
+		goDirSet[d] = true
+		if strings.HasSuffix(p, "_test.go") && relevant[d] {
+			testFilesSet[p] = true
+		}
+	}
+	testFiles := make([]string, 0, len(testFilesSet))
+	for f := range testFilesSet {
+		testFiles = append(testFiles, f)
+	}
+	sort.Strings(testFiles)
+	var pkgDirs []string
+	for d := range relevant {
+		if goDirSet[d] || hasDirOf(testFiles, d) {
+			pkgDirs = append(pkgDirs, d)
+		}
+	}
+	sort.Strings(pkgDirs)
+	var lines []string
+	if len(testFiles) > 0 {
+		lines = append(lines, "test files: "+strings.Join(testFiles, ", "))
+	} else {
+		lines = append(lines, "test files: (none found for localized packages)")
+	}
+	lines = append(lines, "test packages: "+joinGoTestPkgs(pkgDirs))
+	if len(importerSet) > 0 {
+		var imps []string
+		for d := range importerSet {
+			imps = append(imps, d)
+		}
+		sort.Strings(imps)
+		lines = append(lines, "direct importers: "+joinGoTestPkgs(imps))
+	}
+	if len(lines) > maxLines {
+		lines = lines[:maxLines]
+	}
+	return lines
+}
+
+func hasDirOf(files []string, dir string) bool {
+	for _, f := range files {
+		if dirOf(f) == dir {
+			return true
+		}
+	}
+	return false
+}
+
+func joinGoTestPkgs(dirs []string) string {
+	if len(dirs) == 0 {
+		return "(none)"
+	}
+	out := make([]string, 0, len(dirs))
+	for _, d := range dirs {
+		if d == "." {
+			out = append(out, ".")
+		} else {
+			out = append(out, "./"+d)
+		}
+	}
+	return strings.Join(out, " ")
+}
+
+func edgeEntityDir(id string) string {
+	id = strings.TrimSpace(id)
+	switch {
+	case strings.HasPrefix(id, "module:"):
+		return cleanRepoPath(strings.TrimPrefix(id, "module:"))
+	case strings.HasPrefix(id, "file:"):
+		return dirOf(cleanRepoPath(strings.TrimPrefix(id, "file:")))
+	default:
+		p := cleanRepoPath(id)
+		if p == "" {
+			return ""
+		}
+		if strings.HasSuffix(p, ".go") || isCodeFile(p) {
+			return dirOf(p)
+		}
+		return p
 	}
 }
 

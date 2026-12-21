@@ -716,6 +716,156 @@ func TestBuildPlanDAGCompactSingleBrief(t *testing.T) {
 	}
 }
 
+func TestBuildPlanDAGSharedPrefixASTAndTDAD(t *testing.T) {
+	root := t.TempDir()
+	files := []string{
+		"pkg/cmd/widget/widget.go",
+		"pkg/cmd/widget/router.go",
+		"pkg/cmd/widget/create/create.go",
+		"pkg/cmd/widget/create/create_test.go",
+		"pkg/cmd/widget/list/list.go",
+		"pkg/cmd/widget/list/list_test.go",
+		"pkg/other/use.go",
+		"pkg/other/use_test.go",
+	}
+	sources := map[string]string{
+		"pkg/cmd/widget/widget.go": `package widget
+
+type Router struct{ Name string }
+`,
+		"pkg/cmd/widget/router.go": `package widget
+
+type Command interface {
+	Run() error
+}
+
+func NewRouter(name string) *Router { return &Router{Name: name} }
+`,
+		"pkg/cmd/widget/create/create.go": `package create
+
+type CreateOptions struct{ Name string }
+
+func NewCreateCmd() error { return nil }
+`,
+		"pkg/cmd/widget/create/create_test.go": `package create
+
+import "testing"
+
+func TestCreate(t *testing.T) {}
+`,
+		"pkg/cmd/widget/list/list.go": `package list
+
+type ListOptions struct{ Limit int }
+
+func NewListCmd() error { return nil }
+`,
+		"pkg/cmd/widget/list/list_test.go": `package list
+
+import "testing"
+
+func TestList(t *testing.T) {}
+`,
+		"pkg/other/use.go": `package other
+
+import "example.com/widget/create"
+
+func Use() error { return create.NewCreateCmd() }
+`,
+		"pkg/other/use_test.go": `package other
+
+import "testing"
+
+func TestUse(t *testing.T) {}
+`,
+	}
+	var cfFiles []initproj.FileInfo
+	for _, f := range files {
+		full := filepath.Join(root, filepath.FromSlash(f))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(sources[f]), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfFiles = append(cfFiles, initproj.FileInfo{Path: f, Lang: "go", Tokens: 100})
+	}
+	edge := func(from, to, rel string) memory.Edge {
+		return memory.Edge{
+			ID:     rel + ":" + from + "->" + to,
+			FromID: from,
+			ToID:   to,
+			Rel:    rel,
+		}
+	}
+	cf := &initproj.ContextFile{
+		Root:  root,
+		Files: cfFiles,
+		Edges: []memory.Edge{
+			edge("file:pkg/cmd/widget/router.go", "module:pkg/cmd/widget/create", "imports"),
+			edge("file:pkg/cmd/widget/router.go", "module:pkg/cmd/widget/list", "imports"),
+			edge("file:pkg/cmd/widget/create/create_test.go", "file:pkg/cmd/widget/create/create.go", "tests"),
+			edge("file:pkg/cmd/widget/list/list_test.go", "file:pkg/cmd/widget/list/list.go", "tests"),
+			edge("file:pkg/other/use.go", "module:pkg/cmd/widget/create", "imports"),
+			edge("file:pkg/other/use_test.go", "file:pkg/other/use.go", "tests"),
+		},
+	}
+	opts := PlanOptions{
+		Task:        "add widget router create list view commands",
+		Repo:        root,
+		MaxParallel: 4,
+	}
+	plan, err := BuildPlanDAG(cf, nil, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Slices) < 2 {
+		t.Fatalf("slices=%d, want multi-slice plan: %+v", len(plan.Slices), plan.Slices)
+	}
+	prefix := plan.SharedPrefix
+	if strings.TrimSpace(prefix) == "" {
+		t.Fatal("SharedPrefix is empty")
+	}
+	for i := range plan.Slices {
+		if plan.SharedPrefix != prefix {
+			t.Fatalf("slice %s does not share byte-identical prefix", plan.Slices[i].ID)
+		}
+	}
+	for _, want := range []string{
+		"add widget router create list view commands",
+		"Cross-slice contract",
+		"NewRouter",
+		"type Command interface",
+		"NewCreateCmd",
+		"Test-impact map",
+		"create_test.go",
+		"list_test.go",
+		"./pkg/cmd/widget/create",
+		"./pkg/cmd/widget/list",
+		"pkg/other",
+	} {
+		if !strings.Contains(prefix, want) {
+			t.Fatalf("SharedPrefix missing %q:\n%s", want, prefix)
+		}
+	}
+	low := strings.ToLower(prefix)
+	for _, forbidden := range []string{"write a failing", "test-driven", "do tdd", "write tests first", "test first"} {
+		if strings.Contains(low, forbidden) {
+			t.Fatalf("SharedPrefix contains generic TDD prose %q:\n%s", forbidden, prefix)
+		}
+	}
+	contractSection := prefix[strings.Index(prefix, "Cross-slice contract"):]
+	if idx := strings.Index(contractSection, "## Test-impact"); idx >= 0 {
+		contractSection = contractSection[:idx]
+	}
+	if lines := strings.Split(strings.TrimRight(contractSection, "\n"), "\n"); len(lines) > maxContractLines+2 {
+		t.Fatalf("AST contract too long: %d lines", len(lines))
+	}
+	tdadSection := prefix[strings.Index(prefix, "Test-impact map"):]
+	if lines := strings.Split(strings.TrimRight(tdadSection, "\n"), "\n"); len(lines) > maxTestImpactLines+1 {
+		t.Fatalf("TDAD map too long: %d lines", len(lines))
+	}
+}
+
 func validateAcyclic(plan *PlanDAG) []string {
 	deps := map[string][]string{}
 	for _, s := range plan.Slices {

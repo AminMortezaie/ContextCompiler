@@ -50,16 +50,18 @@ type AuditCheck struct {
 
 // RunDAGOptions controls DAG worktree execution.
 type RunDAGOptions struct {
-	Repo          string
-	RunID         string
-	WorktreesDir  string
-	WorkerCmd     string
-	FallbackCmd   string
-	Timeout       time.Duration
-	MaxParallel   int
-	InPlace       bool
-	AllowNewTests bool
-	Stdout        io.Writer
+	Repo             string
+	RunID            string
+	WorktreesDir     string
+	WorkerCmd        string
+	FallbackCmd      string
+	Timeout          time.Duration
+	MaxParallel      int
+	InPlace          bool
+	AllowNewTests    bool
+	SharedPrefix     string
+	sharedPrefixFile string
+	Stdout           io.Writer
 }
 
 // StageReport records one executed DAG stage.
@@ -168,6 +170,17 @@ func RunDAG(ctx context.Context, plan *PlanDAG, opts RunDAGOptions) (*RunReport,
 		return nil, err
 	}
 	defer cleanupWorktrees(repo, runDir, runID)
+
+	sharedPrefix := opts.SharedPrefix
+	if strings.TrimSpace(sharedPrefix) == "" {
+		sharedPrefix = plan.SharedPrefix
+	}
+	if strings.TrimSpace(sharedPrefix) != "" {
+		opts.sharedPrefixFile = filepath.Join(runDir, "shared-prefix.txt")
+		if err := os.WriteFile(opts.sharedPrefixFile, []byte(sharedPrefix), 0o644); err != nil {
+			return nil, err
+		}
+	}
 
 	report := &RunReport{
 		RunID:   runID,
@@ -321,7 +334,7 @@ func executeSlice(ctx context.Context, repo, runID, runDir, baseSHA string, sl S
 		}
 		repairAttempted := false
 		for {
-			workerRes := runShell(ctx, attemptCmd, wtPath, timeout, workerEnv(wtPath, briefPath, sl))
+			workerRes := runShell(ctx, attemptCmd, wtPath, timeout, workerEnv(wtPath, briefPath, sl, opts.sharedPrefixFile))
 			if workerRes.TimedOut || workerRes.ExitCode != 0 {
 				detail := fmt.Sprintf("worker exit=%d timeout=%v", workerRes.ExitCode, workerRes.TimedOut)
 				if workerRes.Err != nil {
@@ -747,12 +760,15 @@ func missingDeps(sl Slice, merged map[string]bool) []string {
 	return missing
 }
 
-func workerEnv(wtPath, briefPath string, sl Slice) []string {
+func workerEnv(wtPath, briefPath string, sl Slice, sharedPrefixFile string) []string {
 	env := os.Environ()
 	env = setEnv(env, "CC_SLICE_ID", sl.ID)
 	env = setEnv(env, "CC_SLICE_BRIEF", briefPath)
 	env = setEnv(env, "CC_WORKTREE", wtPath)
 	env = setEnv(env, "CC_SLICE_FILES", strings.Join(sl.Files, ","))
+	if sharedPrefixFile != "" {
+		env = setEnv(env, "CC_SHARED_PREFIX_FILE", sharedPrefixFile)
+	}
 	return env
 }
 
@@ -1004,6 +1020,7 @@ func CommandRunDAG(args []string, stdout, stderr io.Writer) int {
 		MaxParallel:   *maxParallel,
 		InPlace:       *inPlace,
 		AllowNewTests: *allowNewTests,
+		SharedPrefix:  plan.SharedPrefix,
 		Stdout:        stdout,
 	})
 	if err != nil {
