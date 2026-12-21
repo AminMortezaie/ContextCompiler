@@ -16,6 +16,9 @@ import (
 
 // CommandPlan implements `cc plan`.
 func CommandPlan(args []string, stdout, stderr io.Writer) int {
+	if !hasLegacyPlanFlag(args) {
+		return CommandPlanGraph(args, stdout, stderr)
+	}
 	return commandPlan(args, stdout, stderr, nil)
 }
 

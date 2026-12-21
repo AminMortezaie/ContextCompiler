@@ -1,0 +1,989 @@
+package orchestrate
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/aminmortezaie/contextcompiler/internal/initproj"
+	"github.com/aminmortezaie/contextcompiler/internal/state"
+)
+
+// PlanDAG is the deterministic Co-Coder partition for a task.
+type PlanDAG struct {
+	Version     string  `json:"version"`
+	Task        string  `json:"task"`
+	Repo        string  `json:"repo"`
+	BaseSHA     string  `json:"base_sha"`
+	PlanModel   string  `json:"planner_model,omitempty"`
+	MaxParallel int     `json:"max_parallel,omitempty"`
+	Slices      []Slice `json:"slices"`
+	Edges       []Dep   `json:"edges,omitempty"`
+}
+
+// Dep records that slice From depends on slice To.
+type Dep struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
+// Slice is one conflict-free unit of parallel work.
+type Slice struct {
+	ID        string      `json:"id"`
+	Kind      string      `json:"kind"`
+	Role      string      `json:"role,omitempty"`
+	Stage     int         `json:"stage"`
+	Files     []string    `json:"target_files"`
+	ReadFiles []string    `json:"read_only,omitempty"`
+	Deps      []string    `json:"deps,omitempty"`
+	Symbols   []SymbolRef `json:"symbols,omitempty"`
+	Brief     Brief       `json:"brief"`
+	EstTokens int         `json:"est_tokens"`
+	MaxUSD    float64     `json:"max_usd,omitempty"`
+}
+
+// SymbolRef points at a symbol used by a slice.
+type SymbolRef struct {
+	File string `json:"file"`
+	Name string `json:"name,omitempty"`
+	Kind string `json:"kind,omitempty"`
+	Line int    `json:"line,omitempty"`
+}
+
+// Brief is the compact structured brief for a worker (no raw code hunks).
+type Brief struct {
+	Goal        string      `json:"goal"`
+	Symbols     []SymbolRef `json:"symbols,omitempty"`
+	Interfaces  []string    `json:"interfaces,omitempty"`
+	TestCmd     string      `json:"test_cmd"`
+	Constraints []string    `json:"constraints,omitempty"`
+}
+
+// PlanOptions controls deterministic graph partitioning.
+type PlanOptions struct {
+	Task        string
+	Repo        string
+	BaseSHA     string
+	Files       []string
+	MaxParallel int
+}
+
+const (
+	planVersion      = "0.2"
+	hubThreshold     = 3.0
+	maxFilesPerSlice = 8
+	maxSymbolsSlice  = 12
+	maxInterfaces    = 8
+)
+
+// BuildPlanDAG partitions candidate files into disjoint slices, isolates
+// structural hub files at stage 0, and emits a dependency DAG.
+func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanOptions) (*PlanDAG, error) {
+	if cf == nil {
+		return nil, fmt.Errorf("missing context.json")
+	}
+	if opts.MaxParallel < 1 {
+		opts.MaxParallel = 4
+	}
+	task := oneLine(opts.Task)
+	if task == "" {
+		task = "Implement the requested change"
+	}
+	repo := opts.Repo
+	if repo == "" {
+		repo = cf.Root
+	}
+
+	candidates := candidateFiles(cf, opts.Files)
+	if len(candidates) == 0 {
+		return nil, fmt.Errorf("no candidate files")
+	}
+	fileSet := make(map[string]bool, len(candidates))
+	tokens := make(map[string]int, len(candidates))
+	for _, f := range candidates {
+		fileSet[f] = true
+	}
+	for _, f := range cf.Files {
+		p := cleanRepoPath(f.Path)
+		if fileSet[p] {
+			tokens[p] = f.Tokens
+		}
+	}
+
+	adj := make(map[string]map[string]int, len(candidates))
+	dirDeps := make(map[string]map[string]bool, len(candidates))
+	for _, f := range candidates {
+		adj[f] = map[string]int{}
+		dirDeps[f] = map[string]bool{}
+	}
+	addEdge := func(from, to, rel string) {
+		if !fileSet[from] || !fileSet[to] || from == to {
+			return
+		}
+		w := relationWeight(rel)
+		adj[from][to] += w
+		adj[to][from] += w
+		if rel != initproj.RelCoChange {
+			dirDeps[from][to] = true
+		}
+	}
+	moduleFiles := make(map[string][]string, len(cf.Modules))
+	for _, f := range candidates {
+		id := "module:" + dirOf(f)
+		moduleFiles[id] = append(moduleFiles[id], f)
+	}
+	for _, e := range cf.Edges {
+		from, ok := entityFile(e.FromID, fileSet)
+		if !ok {
+			continue
+		}
+		if to, ok := entityFile(e.ToID, fileSet); ok {
+			addEdge(from, to, e.Rel)
+			continue
+		}
+		for _, to := range moduleFiles[e.ToID] {
+			addEdge(from, to, e.Rel)
+		}
+	}
+	symbolsByFile := map[string][]state.Symbol{}
+	if sf != nil {
+		for _, s := range sf.Symbols {
+			f := cleanRepoPath(s.File)
+			if fileSet[f] {
+				symbolsByFile[f] = append(symbolsByFile[f], s)
+			}
+		}
+		for _, e := range sf.Edges {
+			from, to := cleanRepoPath(e.FromFile), cleanRepoPath(e.ToFile)
+			if fileSet[from] && fileSet[to] {
+				addEdge(from, to, e.Rel)
+			}
+		}
+	}
+	for f := range symbolsByFile {
+		sort.Slice(symbolsByFile[f], func(i, j int) bool {
+			a, b := symbolsByFile[f][i], symbolsByFile[f][j]
+			if a.StartLine != b.StartLine {
+				return a.StartLine < b.StartLine
+			}
+			if a.Name != b.Name {
+				return a.Name < b.Name
+			}
+			return a.EndLine < b.EndLine
+		})
+	}
+
+	hubs := findHubs(candidates, adj)
+	hubSet := make(map[string]bool, len(hubs))
+	for _, h := range hubs {
+		hubSet[h] = true
+	}
+	var nonHubs []string
+	for _, f := range candidates {
+		if !hubSet[f] {
+			nonHubs = append(nonHubs, f)
+		}
+	}
+
+	type group struct {
+		files []string
+		hub   bool
+	}
+	var groups []group
+	hubGroup := -1
+	if len(hubs) > 0 {
+		hubGroup = 0
+		groups = append(groups, group{files: sortedStrings(hubs), hub: true})
+	}
+	for _, files := range partitionCommunities(nonHubs, adj) {
+		groups = append(groups, group{files: files})
+	}
+
+	fileGroup := make(map[string]int, len(candidates))
+	for gi, g := range groups {
+		for _, f := range g.files {
+			fileGroup[f] = gi
+		}
+	}
+	groupDeps := make([][]int, len(groups))
+	addGroupDep := func(from, to int) {
+		if from == to || from < 0 || to < 0 || from >= len(groups) || to >= len(groups) {
+			return
+		}
+		for _, d := range groupDeps[from] {
+			if d == to {
+				return
+			}
+		}
+		groupDeps[from] = append(groupDeps[from], to)
+	}
+	for _, from := range candidates {
+		gf := fileGroup[from]
+		if groups[gf].hub {
+			continue
+		}
+		for to := range dirDeps[from] {
+			gt := fileGroup[to]
+			if gf != gt {
+				addGroupDep(gf, gt)
+			}
+		}
+	}
+	if hubGroup >= 0 {
+		for gi := range groups {
+			if gi != hubGroup {
+				addGroupDep(gi, hubGroup)
+			}
+		}
+	}
+	for gi := range groupDeps {
+		sort.Ints(groupDeps[gi])
+	}
+
+	compOf := stronglyConnected(len(groups), groupDeps)
+	compCount := 0
+	for _, c := range compOf {
+		if c+1 > compCount {
+			compCount = c + 1
+		}
+	}
+	mergedFiles := make([][]string, compCount)
+	mergedHub := make([]bool, compCount)
+	for gi, g := range groups {
+		c := compOf[gi]
+		mergedFiles[c] = append(mergedFiles[c], g.files...)
+		mergedHub[c] = mergedHub[c] || g.hub
+	}
+	for c := range mergedFiles {
+		mergedFiles[c] = sortedStrings(mergedFiles[c])
+	}
+
+	type finalSlice struct {
+		files []string
+		hub   bool
+	}
+	var final []finalSlice
+	compFinal := make([]int, compCount)
+	hubComp := -1
+	var parallelComps []int
+	for c := range mergedFiles {
+		if mergedHub[c] {
+			hubComp = c
+		} else {
+			parallelComps = append(parallelComps, c)
+		}
+	}
+	sort.Slice(parallelComps, func(i, j int) bool {
+		a, b := mergedFiles[parallelComps[i]], mergedFiles[parallelComps[j]]
+		if a[0] != b[0] {
+			return a[0] < b[0]
+		}
+		return strings.Join(a, ",") < strings.Join(b, ",")
+	})
+	if hubComp >= 0 {
+		compFinal[hubComp] = 0
+		final = append(final, finalSlice{files: mergedFiles[hubComp], hub: true})
+	}
+	for _, c := range parallelComps {
+		compFinal[c] = len(final)
+		final = append(final, finalSlice{files: mergedFiles[c]})
+	}
+
+	ids := make([]string, len(final))
+	next := 1
+	for i, s := range final {
+		if s.hub {
+			ids[i] = "hub"
+		} else {
+			ids[i] = fmt.Sprintf("s%d", next)
+			next++
+		}
+	}
+
+	// Final dependency sets from merged components.
+	finalDeps := make([]map[int]bool, len(final))
+	for i := range finalDeps {
+		finalDeps[i] = map[int]bool{}
+	}
+	for gi, deps := range groupDeps {
+		fi := compFinal[compOf[gi]]
+		for _, gt := range deps {
+			ft := compFinal[compOf[gt]]
+			if fi != ft {
+				finalDeps[fi][ft] = true
+			}
+		}
+	}
+	if hubComp >= 0 {
+		hubFinal := compFinal[hubComp]
+		for i := range final {
+			if !final[i].hub {
+				finalDeps[i][hubFinal] = true
+			}
+		}
+	}
+
+	stages := stageLevels(len(final), finalDeps)
+	fileFinal := make(map[string]int, len(candidates))
+	for fi, s := range final {
+		for _, f := range s.files {
+			fileFinal[f] = fi
+		}
+	}
+
+	slices := make([]Slice, 0, len(final))
+	for fi, s := range final {
+		role := "parallel"
+		if s.hub {
+			role = "hub"
+		}
+		deps := make([]string, 0, len(finalDeps[fi]))
+		for d := range finalDeps[fi] {
+			deps = append(deps, ids[d])
+		}
+		sort.Strings(deps)
+
+		syms := symbolsFor(s.files, symbolsByFile)
+		iface := interfacesFor(fi, s.files, dirDeps, fileFinal, ids)
+		tokensTotal := 0
+		for _, f := range s.files {
+			tokensTotal += tokens[f]
+		}
+		if tokensTotal == 0 {
+			tokensTotal = 200 * len(s.files)
+		}
+		goal := fmt.Sprintf("Implement the task in slice %s: %s", ids[fi], task)
+		if s.hub {
+			goal = fmt.Sprintf("Isolate shared foundation files in hub slice: %s", task)
+		}
+		constraints := []string{
+			"edit ONLY assigned files: " + strings.Join(s.files, ", "),
+			"do not modify files outside target_files",
+		}
+		if s.hub {
+			constraints = append(constraints, "hub slice is serialized at stage 0 before parallel slices")
+		}
+		testCmd := inferTestCmd(s.files)
+		if s.hub && testCmd != "" {
+			testCmd = "go test -count=1 ./..."
+		}
+		slices = append(slices, Slice{
+			ID:        ids[fi],
+			Kind:      role,
+			Role:      role,
+			Stage:     stages[fi],
+			Files:     s.files,
+			Deps:      deps,
+			Symbols:   syms,
+			EstTokens: tokensTotal,
+			Brief: Brief{
+				Goal:        goal,
+				Symbols:     syms,
+				Interfaces:  iface,
+				TestCmd:     testCmd,
+				Constraints: constraints,
+			},
+		})
+	}
+
+	edges := make([]Dep, 0)
+	for fi := range final {
+		for d := range finalDeps[fi] {
+			edges = append(edges, Dep{From: ids[fi], To: ids[d]})
+		}
+	}
+	sort.Slice(edges, func(i, j int) bool {
+		if edges[i].From != edges[j].From {
+			return edges[i].From < edges[j].From
+		}
+		return edges[i].To < edges[j].To
+	})
+	sort.Slice(slices, func(i, j int) bool {
+		if slices[i].Stage != slices[j].Stage {
+			return slices[i].Stage < slices[j].Stage
+		}
+		return slices[i].ID < slices[j].ID
+	})
+
+	return &PlanDAG{
+		Version:     planVersion,
+		Task:        task,
+		Repo:        repo,
+		BaseSHA:     opts.BaseSHA,
+		PlanModel:   "deterministic-graph",
+		MaxParallel: opts.MaxParallel,
+		Slices:      slices,
+		Edges:       edges,
+	}, nil
+}
+
+func candidateFiles(cf *initproj.ContextFile, explicit []string) []string {
+	if len(explicit) > 0 {
+		seen := map[string]bool{}
+		var out []string
+		for _, raw := range explicit {
+			p := cleanRepoPath(raw)
+			if p == "" || seen[p] {
+				continue
+			}
+			seen[p] = true
+			out = append(out, p)
+		}
+		sort.Strings(out)
+		return out
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, f := range cf.Files {
+		p := cleanRepoPath(f.Path)
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	if len(out) == 0 {
+		for _, e := range cf.Entities {
+			if strings.HasPrefix(e.ID, "file:") {
+				p := cleanRepoPath(strings.TrimPrefix(e.ID, "file:"))
+				if p != "" && !seen[p] {
+					seen[p] = true
+					out = append(out, p)
+				}
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func cleanRepoPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	p = filepath.ToSlash(filepath.Clean(filepath.FromSlash(p)))
+	p = strings.TrimPrefix(p, "./")
+	if p == "." {
+		return ""
+	}
+	return p
+}
+
+func entityFile(id string, files map[string]bool) (string, bool) {
+	if strings.HasPrefix(id, "file:") {
+		p := cleanRepoPath(strings.TrimPrefix(id, "file:"))
+		if files[p] {
+			return p, true
+		}
+		return "", false
+	}
+	p := cleanRepoPath(id)
+	if p != "" && files[p] {
+		return p, true
+	}
+	return "", false
+}
+
+func relationWeight(rel string) int {
+	switch rel {
+	case "imports", "calls":
+		return 2
+	default:
+		return 1
+	}
+}
+
+func findHubs(files []string, adj map[string]map[string]int) []string {
+	if len(files) == 0 {
+		return nil
+	}
+	deg := make(map[string]float64, len(files))
+	var sum float64
+	for _, f := range files {
+		for _, w := range adj[f] {
+			deg[f] += float64(w)
+		}
+		sum += deg[f]
+	}
+	mean := sum / float64(len(files))
+	var variance float64
+	for _, f := range files {
+		d := deg[f] - mean
+		variance += d * d
+	}
+	threshold := mean + math.Sqrt(variance/float64(len(files)))
+	if threshold < hubThreshold {
+		threshold = hubThreshold
+	}
+	order := append([]string(nil), files...)
+	sort.Slice(order, func(i, j int) bool {
+		if deg[order[i]] != deg[order[j]] {
+			return deg[order[i]] > deg[order[j]]
+		}
+		return order[i] < order[j]
+	})
+	maxHubs := len(files) / 3
+	if maxHubs < 1 {
+		maxHubs = 1
+	}
+	var hubs []string
+	for _, f := range order {
+		if len(hubs) >= maxHubs || deg[f] < threshold {
+			break
+		}
+		hubs = append(hubs, f)
+	}
+	return hubs
+}
+
+// partitionCommunities groups non-hub files into deterministic low-coupling
+// communities: isolated files by package, then connected components split by
+// package directory, capped by maxFilesPerSlice.
+func partitionCommunities(files []string, adj map[string]map[string]int) [][]string {
+	if len(files) == 0 {
+		return nil
+	}
+	set := make(map[string]bool, len(files))
+	for _, f := range files {
+		set[f] = true
+	}
+	nonHubDeg := func(f string) int {
+		d := 0
+		for n := range adj[f] {
+			if set[n] {
+				d++
+			}
+		}
+		return d
+	}
+	var groups [][]string
+	isoByDir := map[string][]string{}
+	for _, f := range files {
+		if nonHubDeg(f) == 0 {
+			d := dirOf(f)
+			isoByDir[d] = append(isoByDir[d], f)
+		}
+	}
+	var dirs []string
+	for d := range isoByDir {
+		dirs = append(dirs, d)
+	}
+	sort.Strings(dirs)
+	for _, d := range dirs {
+		groups = append(groups, sortedStrings(isoByDir[d]))
+	}
+
+	seen := map[string]bool{}
+	for _, start := range files {
+		if seen[start] || nonHubDeg(start) == 0 {
+			continue
+		}
+		stack := []string{start}
+		seen[start] = true
+		var comp []string
+		for len(stack) > 0 {
+			f := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			comp = append(comp, f)
+			var nbrs []string
+			for n := range adj[f] {
+				if set[n] && !seen[n] {
+					nbrs = append(nbrs, n)
+				}
+			}
+			sort.Strings(nbrs)
+			for _, n := range nbrs {
+				seen[n] = true
+				stack = append(stack, n)
+			}
+		}
+		byDir := map[string][]string{}
+		for _, f := range comp {
+			d := dirOf(f)
+			byDir[d] = append(byDir[d], f)
+		}
+		dirs := make([]string, 0, len(byDir))
+		for d := range byDir {
+			dirs = append(dirs, d)
+		}
+		sort.Strings(dirs)
+		for _, d := range dirs {
+			groups = append(groups, sortedStrings(byDir[d]))
+		}
+	}
+
+	var out [][]string
+	for _, g := range groups {
+		for len(g) > maxFilesPerSlice {
+			out = append(out, append([]string(nil), g[:maxFilesPerSlice]...))
+			g = g[maxFilesPerSlice:]
+		}
+		if len(g) > 0 {
+			out = append(out, append([]string(nil), g...))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i][0] != out[j][0] {
+			return out[i][0] < out[j][0]
+		}
+		return strings.Join(out[i], ",") < strings.Join(out[j], ",")
+	})
+	return out
+}
+
+// stronglyConnected labels nodes with deterministic SCC ids (Kosaraju).
+func stronglyConnected(n int, edges [][]int) []int {
+	comp := make([]int, n)
+	for i := range comp {
+		comp[i] = -1
+	}
+	rev := make([][]int, n)
+	for u, list := range edges {
+		for _, v := range list {
+			rev[v] = append(rev[v], u)
+		}
+	}
+	seen := make([]bool, n)
+	var order []int
+	var dfs1 func(int)
+	dfs1 = func(u int) {
+		seen[u] = true
+		for _, v := range edges[u] {
+			if !seen[v] {
+				dfs1(v)
+			}
+		}
+		order = append(order, u)
+	}
+	for i := 0; i < n; i++ {
+		if !seen[i] {
+			dfs1(i)
+		}
+	}
+	id := 0
+	var dfs2 func(int)
+	dfs2 = func(u int) {
+		comp[u] = id
+		for _, v := range rev[u] {
+			if comp[v] < 0 {
+				dfs2(v)
+			}
+		}
+	}
+	for i := n - 1; i >= 0; i-- {
+		u := order[i]
+		if comp[u] < 0 {
+			dfs2(u)
+			id++
+		}
+	}
+	return comp
+}
+
+func stageLevels(n int, deps []map[int]bool) []int {
+	stage := make([]int, n)
+	state := make([]int, n)
+	var visit func(int) int
+	visit = func(i int) int {
+		if state[i] == 2 {
+			return stage[i]
+		}
+		if state[i] == 1 {
+			return stage[i]
+		}
+		state[i] = 1
+		max := -1
+		list := make([]int, 0, len(deps[i]))
+		for d := range deps[i] {
+			list = append(list, d)
+		}
+		sort.Ints(list)
+		for _, d := range list {
+			if s := visit(d); s > max {
+				max = s
+			}
+		}
+		if max < 0 {
+			stage[i] = 0
+		} else {
+			stage[i] = max + 1
+		}
+		state[i] = 2
+		return stage[i]
+	}
+	for i := 0; i < n; i++ {
+		visit(i)
+	}
+	return stage
+}
+
+func symbolsFor(files []string, byFile map[string][]state.Symbol) []SymbolRef {
+	var out []SymbolRef
+	for _, f := range files {
+		for _, s := range byFile[f] {
+			out = append(out, SymbolRef{File: f, Name: s.Name, Kind: s.Kind, Line: s.StartLine})
+			if len(out) >= maxSymbolsSlice {
+				return out
+			}
+		}
+	}
+	return out
+}
+
+func interfacesFor(fi int, files []string, dirDeps map[string]map[string]bool, fileFinal map[string]int, ids []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, from := range files {
+		for to := range dirDeps[from] {
+			tf, ok := fileFinal[to]
+			if !ok || tf == fi {
+				continue
+			}
+			line := fmt.Sprintf("depends on %s: %s", ids[tf], to)
+			if !seen[line] {
+				seen[line] = true
+				out = append(out, line)
+			}
+		}
+	}
+	sort.Strings(out)
+	if len(out) > maxInterfaces {
+		out = out[:maxInterfaces]
+	}
+	return out
+}
+
+func inferTestCmd(files []string) string {
+	dirSeen := map[string]bool{}
+	var dirs []string
+	for _, f := range files {
+		if !strings.HasSuffix(f, ".go") {
+			continue
+		}
+		d := dirOf(f)
+		if !dirSeen[d] {
+			dirSeen[d] = true
+			dirs = append(dirs, d)
+		}
+	}
+	if len(dirs) == 0 {
+		return ""
+	}
+	paths := make([]string, 0, len(dirs))
+	for _, d := range dirs {
+		if d == "." {
+			paths = append(paths, ".")
+		} else {
+			paths = append(paths, "./"+d+"/...")
+		}
+	}
+	return "go test -count=1 " + strings.Join(paths, " ")
+}
+
+func dirOf(p string) string {
+	d := filepath.ToSlash(filepath.Dir(p))
+	if d == "." || d == "" {
+		return "."
+	}
+	return d
+}
+
+func sortedStrings(in []string) []string {
+	out := append([]string(nil), in...)
+	sort.Strings(out)
+	uniq := out[:0]
+	for _, s := range out {
+		if len(uniq) == 0 || uniq[len(uniq)-1] != s {
+			uniq = append(uniq, s)
+		}
+	}
+	return uniq
+}
+
+func oneLine(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func splitFileList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p = cleanRepoPath(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func hasLegacyPlanFlag(args []string) bool {
+	legacy := map[string]bool{
+		"draft": true, "dry-run": true, "task-file": true, "context": true,
+		"pricing": true, "planner-model": true, "worker-model": true,
+		"agent-overhead-tokens": true, "opencode-bin": true,
+		"log": true, "agent": true, "project": true,
+	}
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if !strings.HasPrefix(a, "-") {
+			continue
+		}
+		name := strings.TrimLeft(a, "-")
+		if i := strings.IndexByte(name, '='); i >= 0 {
+			name = name[:i]
+		}
+		if legacy[name] {
+			return true
+		}
+	}
+	return false
+}
+
+// CommandPlanGraph implements the deterministic `cc plan` graph partitioner.
+func CommandPlanGraph(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("cc plan", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	task := fs.String("task", "", "task text (or pass as positional argument)")
+	dir := fs.String("dir", ".", "repository directory")
+	out := fs.String("out", "", "write PlanDAG JSON here (default <dir>/.cc/plan.json)")
+	jsonOut := fs.Bool("json", false, "print PlanDAG JSON to stdout")
+	maxParallel := fs.Int("max-parallel", 4, "maximum parallel slices per stage")
+	files := fs.String("files", "", "comma-separated candidate files (repo-relative)")
+	if err := fs.Parse(reorderPlanArgs(args)); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if *maxParallel < 1 {
+		fmt.Fprintln(stderr, "cc plan: --max-parallel must be >= 1")
+		return 2
+	}
+	taskText := strings.TrimSpace(*task)
+	if taskText == "" {
+		taskText = strings.TrimSpace(strings.Join(fs.Args(), " "))
+	}
+	if taskText == "" {
+		taskText = "Implement the requested change"
+	}
+	absDir, err := filepath.Abs(*dir)
+	if err != nil {
+		fmt.Fprintf(stderr, "cc plan: %v\n", err)
+		return 1
+	}
+	cf, err := initproj.ReadContext(filepath.Join(absDir, ".cc", "context.json"))
+	if err != nil {
+		fmt.Fprintf(stderr, "cc plan: read context (run cc init first): %v\n", err)
+		return 1
+	}
+	var sf *initproj.SymbolsFile
+	if s, serr := initproj.ReadSymbols(filepath.Join(absDir, ".cc", "symbols.json")); serr == nil {
+		sf = s
+	}
+	plan, err := BuildPlanDAG(cf, sf, PlanOptions{
+		Task:        taskText,
+		Repo:        absDir,
+		BaseSHA:     gitBaseSHA(absDir),
+		Files:       splitFileList(*files),
+		MaxParallel: *maxParallel,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "cc plan: %v\n", err)
+		return 1
+	}
+	data, err := json.MarshalIndent(plan, "", "  ")
+	if err != nil {
+		fmt.Fprintf(stderr, "cc plan: %v\n", err)
+		return 1
+	}
+	data = append(data, '\n')
+
+	outPath := *out
+	if outPath == "" {
+		outPath = filepath.Join(absDir, ".cc", "plan.json")
+	}
+	if outPath == "-" {
+		if _, err := stdout.Write(data); err != nil {
+			return 1
+		}
+		return 0
+	}
+	if dirPath := filepath.Dir(outPath); dirPath != "." {
+		if err := os.MkdirAll(dirPath, 0o755); err != nil {
+			fmt.Fprintf(stderr, "cc plan: %v\n", err)
+			return 1
+		}
+	}
+	if err := os.WriteFile(outPath, data, 0o644); err != nil {
+		fmt.Fprintf(stderr, "cc plan: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		if _, err := stdout.Write(data); err != nil {
+			return 1
+		}
+		return 0
+	}
+	stages, hubs := 0, 0
+	for _, s := range plan.Slices {
+		if s.Stage+1 > stages {
+			stages = s.Stage + 1
+		}
+		if s.Role == "hub" {
+			hubs++
+		}
+	}
+	fmt.Fprintf(stdout, "cc plan: %d slices, %d stages, %d hubs -> %s\n", len(plan.Slices), stages, hubs, outPath)
+	return 0
+}
+
+func reorderPlanArgs(args []string) []string {
+	valueFlags := map[string]bool{
+		"-task": true, "--task": true, "-dir": true, "--dir": true,
+		"-out": true, "--out": true, "-files": true, "--files": true,
+		"-max-parallel": true, "--max-parallel": true,
+	}
+	flags := make([]string, 0, len(args))
+	positional := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && a != "-" {
+			flags = append(flags, a)
+			name := a
+			if j := strings.IndexByte(name, '='); j >= 0 {
+				name = name[:j]
+			} else if valueFlags[name] && i+1 < len(args) {
+				flags = append(flags, args[i+1])
+				i++
+			}
+			continue
+		}
+		positional = append(positional, a)
+	}
+	return append(flags, positional...)
+}
+
+func gitBaseSHA(dir string) string {
+	out, err := exec.Command("git", "-C", dir, "rev-parse", "HEAD").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
