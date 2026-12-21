@@ -36,7 +36,8 @@ func TestMain(m *testing.M) {
 
 // runFakeCBM serves index_repository and query_graph over stdio. Modes:
 // "rows" returns cbmRecordedPage, "empty" returns no rows, "fail" logs to
-// stderr while index_repository fails.
+// stderr while index_repository fails, and "queryfail" makes query_graph fail
+// so tests can prove the SQLite fast path bypasses it.
 func runFakeCBM(mode string) {
 	s := mcp.NewServer(&mcp.Implementation{Name: "fake-cbm", Version: "0"}, nil)
 	schema := map[string]any{"type": "object"}
@@ -59,6 +60,11 @@ func runFakeCBM(mode string) {
 		return text(`{"project":"fake"}`), nil
 	})
 	s.AddTool(&mcp.Tool{Name: "query_graph", InputSchema: schema}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if mode == "queryfail" {
+			res := text("query_graph should not be called")
+			res.IsError = true
+			return res, nil
+		}
 		if mode == "empty" {
 			return text(`{"rows":[],"has_more":false}`), nil
 		}
@@ -186,6 +192,35 @@ func TestRunFallsBack(t *testing.T) {
 				t.Fatalf("empty cbm dir left behind: %v", err)
 			}
 		})
+	}
+}
+
+func TestCBMFetchWithCacheReadsFileEdgesFromSQLite(t *testing.T) {
+	dir := t.TempDir()
+	cacheDir := filepath.Join(dir, ".cc", "cbm")
+	createTestCBMDB(t, filepath.Join(cacheDir, "demo.db"), dir)
+	scan := &ScanResult{
+		Root: dir,
+		Files: []FileInfo{
+			{Path: "app.py", Lang: "python"},
+			{Path: "util.py", Lang: "python"},
+			{Path: "test_app.py", Lang: "python"},
+		},
+	}
+
+	bin := useFakeCBM(t, "queryfail")
+	res, err := cbmFetchWithCache(context.Background(), bin, dir, cacheDir, scan)
+	if err != nil {
+		t.Fatalf("cbmFetchWithCache: %v", err)
+	}
+	if len(res.Symbols) != 3 || len(res.SymbolEdges) != 3 {
+		t.Fatalf("symbols=%d symbol edges=%d, want 3 and 3", len(res.Symbols), len(res.SymbolEdges))
+	}
+	got := edgeKeys(res.Edges)
+	for _, want := range []string{"file:app.py->file:util.py", "file:test_app.py->file:app.py"} {
+		if !got[want] {
+			t.Fatalf("missing SQLite file edge %s in %v", want, got)
+		}
 	}
 }
 
