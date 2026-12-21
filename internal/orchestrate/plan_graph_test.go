@@ -113,6 +113,9 @@ func TestBuildPlanDAGHubDisjointAcyclicDeterministic(t *testing.T) {
 		if s.Role == "parallel" && s.Brief.TestCmd == "" {
 			t.Fatalf("slice %s missing test_cmd", s.ID)
 		}
+		if strings.Contains(s.Brief.TestCmd, "...") {
+			t.Fatalf("slice %s test_cmd runs recursive/unrelated packages: %q", s.ID, s.Brief.TestCmd)
+		}
 		foundConstraint := false
 		for _, c := range s.Brief.Constraints {
 			if strings.Contains(c, "edit ONLY assigned files") {
@@ -236,7 +239,7 @@ func TestBuildPlanDAGTightlyCoupledEmitsSingleSlice(t *testing.T) {
 		edge("pkg/a/a3.go", "pkg/b/b3.go", "imports"),
 	}
 	cf := &initproj.ContextFile{Root: "/coupling", Files: files, Edges: edges}
-	plan, err := BuildPlanDAG(cf, nil, PlanOptions{Task: "tight two-package change"})
+	plan, err := BuildPlanDAG(cf, nil, PlanOptions{Task: "tight two-package change\n\nwith exact body"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,6 +255,20 @@ func TestBuildPlanDAGTightlyCoupledEmitsSingleSlice(t *testing.T) {
 	}
 	if len(plan.Edges) != 0 {
 		t.Fatalf("single slice plan has edges: %v", plan.Edges)
+	}
+	if s.Brief.Role != "single" {
+		t.Fatalf("single slice brief role=%q", s.Brief.Role)
+	}
+	if s.Brief.Goal != "tight two-package change\n\nwith exact body" {
+		t.Fatalf("single slice goal=%q, want exact task prompt", s.Brief.Goal)
+	}
+	for _, c := range s.Brief.Constraints {
+		if strings.Contains(c, "edit ONLY") || strings.Contains(c, "do not modify files outside") {
+			t.Fatalf("single slice has restrictive constraint: %q", c)
+		}
+	}
+	if s.Brief.TestCmd != "go test -count=1 ./pkg/a ./pkg/b" {
+		t.Fatalf("single slice test_cmd=%q", s.Brief.TestCmd)
 	}
 }
 

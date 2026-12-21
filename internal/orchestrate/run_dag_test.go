@@ -466,3 +466,116 @@ func TestCommandPlanTaskScopedStaysCompact(t *testing.T) {
 		t.Fatalf("--all slices=%d scoped=%d", len(full.Slices), len(scoped.Slices))
 	}
 }
+
+func initGoTestRepo(t *testing.T) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	mustGit(t, dir, "init", "-q", "-b", "main")
+	mustGit(t, dir, "config", "user.name", "test")
+	mustGit(t, dir, "config", "user.email", "test@example.com")
+	write := func(rel, body string) {
+		p := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module example.com/targeted\n\ngo 1.20\n")
+	write("pkg/a/a.go", "package a\n\nfunc Value() int { return 1 }\n")
+	write("pkg/a/a_test.go", "package a\n\nimport \"testing\"\n\nfunc TestValue(t *testing.T) {\n\tif Value() != 42 {\n\t\tt.Fatal(\"value\")\n\t}\n}\n")
+	write("pkg/b/b_test.go", "package b\n\nimport \"testing\"\n\nfunc TestUnrelatedFailure(t *testing.T) {\n\tt.Fatal(\"unrelated package must not run\")\n}\n")
+	mustGit(t, dir, "add", "-A")
+	mustGit(t, dir, "commit", "-q", "-m", "init")
+	return dir, gitHead(dir)
+}
+
+func TestRunDAGAuditorRunsOnlyTargetedGoPackages(t *testing.T) {
+	repo, base := initGoTestRepo(t)
+	script := writeScript(t, t.TempDir(), "worker.sh", `#!/bin/sh
+set -eu
+cat > "$CC_WORKTREE/pkg/a/a.go" <<'EOF'
+package a
+
+func Value() int { return 42 }
+EOF
+`)
+	plan := &PlanDAG{
+		Version: "0.2", Task: "targeted go audit", BaseSHA: base,
+		Slices: []Slice{{
+			ID: "single", Role: "single", Kind: "single", Stage: 0,
+			Files: []string{"pkg/a/a.go"},
+			Brief: Brief{TestCmd: "go test -count=1 ./..."},
+		}},
+	}
+	report, err := RunDAG(context.Background(), plan, RunDAGOptions{
+		Repo: repo, RunID: "targeted-go", WorkerCmd: "sh " + script, Timeout: 30 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Status != "pass" || report.Merged != 1 || report.Vetoed != 0 {
+		t.Fatalf("report=%+v receipts=%+v", report, report.Receipts)
+	}
+	r := report.Receipts[0]
+	if !r.Approved || r.Verdict != "pass" {
+		t.Fatalf("receipt=%+v", r)
+	}
+	if r.Command != "go test -count=1 ./pkg/a" {
+		t.Fatalf("auditor command=%q, want targeted package only", r.Command)
+	}
+	if strings.Contains(r.Command, "...") || strings.Contains(r.Command, "pkg/b") {
+		t.Fatalf("auditor command ran unrelated packages: %q", r.Command)
+	}
+}
+
+func TestRunDAGAuditorSkipsRecursiveCmdWhenNoGoFilesChanged(t *testing.T) {
+	repo, base := initGoTestRepo(t)
+	script := writeScript(t, t.TempDir(), "worker.sh", `#!/bin/sh
+set -eu
+exit 0
+`)
+	plan := &PlanDAG{
+		Version: "0.2", Task: "no go diff", BaseSHA: base,
+		Slices: []Slice{{
+			ID: "hub", Role: "hub", Kind: "hub", Stage: 0,
+			Files: []string{"pkg/a/a.go"},
+			Brief: Brief{TestCmd: "go test -count=1 ./..."},
+		}},
+	}
+	report, err := RunDAG(context.Background(), plan, RunDAGOptions{
+		Repo: repo, RunID: "no-go-diff", WorkerCmd: "sh " + script, Timeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Status != "pass" || report.Merged != 1 || report.Vetoed != 0 {
+		t.Fatalf("report=%+v receipts=%+v", report, report.Receipts)
+	}
+	r := report.Receipts[0]
+	if r.Command != "" {
+		t.Fatalf("recursive test_cmd should be skipped when no Go files changed: %q", r.Command)
+	}
+	for _, c := range r.Checks {
+		if c.Name == "tests" && (!c.OK || !strings.Contains(c.Detail, "no test_cmd configured")) {
+			t.Fatalf("tests check=%+v", c)
+		}
+	}
+}
+
+func TestResolveAuditTestCmdGoRepoFallback(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveAuditTestCmd(dir, []string{"pkg/a/a.go", "pkg/a/a_test.go", "pkg/b/b.go"}, "go test -count=1 ./..."); got != "go test -count=1 ./pkg/a ./pkg/b" {
+		t.Fatalf("targeted cmd=%q", got)
+	}
+	if got := resolveAuditTestCmd(dir, []string{"README.md"}, "go test -count=1 ./..."); got != "" {
+		t.Fatalf("recursive fallback=%q, want empty", got)
+	}
+	if got := resolveAuditTestCmd(dir, []string{"README.md"}, "go test -count=1 ./pkg/a"); got != "go test -count=1 ./pkg/a" {
+		t.Fatalf("targeted fallback=%q", got)
+	}
+}

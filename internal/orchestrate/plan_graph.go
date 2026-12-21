@@ -62,6 +62,7 @@ type SymbolRef struct {
 
 // Brief is the compact structured brief for a worker (no raw code hunks).
 type Brief struct {
+	Role        string      `json:"role,omitempty"`
 	Goal        string      `json:"goal"`
 	Symbols     []SymbolRef `json:"symbols,omitempty"`
 	Interfaces  []string    `json:"interfaces,omitempty"`
@@ -98,9 +99,14 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 	if opts.MaxParallel < 1 {
 		opts.MaxParallel = 4
 	}
+	rawTask := strings.TrimSpace(opts.Task)
 	task := oneLine(opts.Task)
 	if task == "" {
 		task = "Implement the requested change"
+	}
+	singleGoal := rawTask
+	if singleGoal == "" {
+		singleGoal = task
 	}
 	repo := opts.Repo
 	if repo == "" {
@@ -188,7 +194,7 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 
 	rawHubs := findHubs(candidates, adj)
 	if !opts.ForceSplit && tightlyCoupled(candidates, adj, rawHubs) {
-		return buildSingleSlicePlan(task, repo, opts, candidates, symbolsByFile, tokens), nil
+		return buildSingleSlicePlan(singleGoal, repo, opts, candidates, symbolsByFile, tokens), nil
 	}
 
 	inHubs, outHubs := classifyHubs(rawHubs, candidates, adj, dirDeps, opts.ForceSplit)
@@ -429,9 +435,6 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 			constraints = append(constraints, "out-hub slice runs in the final stage after parallel slices")
 		}
 		testCmd := inferTestCmd(s.files)
-		if s.hub && testCmd != "" {
-			testCmd = "go test -count=1 ./..."
-		}
 		slices = append(slices, Slice{
 			ID:        ids[fi],
 			Kind:      role,
@@ -442,6 +445,7 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 			Symbols:   syms,
 			EstTokens: tokensTotal,
 			Brief: Brief{
+				Role:        role,
 				Goal:        goal,
 				Symbols:     syms,
 				Interfaces:  iface,
@@ -501,14 +505,10 @@ func buildSingleSlicePlan(task, repo string, opts PlanOptions, candidates []stri
 		Symbols:   syms,
 		EstTokens: tokensTotal,
 		Brief: Brief{
-			Goal:    "Implement the cohesive task in a single focused worker: " + task,
+			Role:    "single",
+			Goal:    task,
 			Symbols: syms,
 			TestCmd: inferTestCmd(files),
-			Constraints: []string{
-				"edit ONLY assigned files: " + strings.Join(files, ", "),
-				"do not modify files outside target_files",
-				"candidate subgraph is tightly coupled; keep one cohesive worker",
-			},
 		},
 	}
 	return &PlanDAG{
@@ -1329,9 +1329,10 @@ func inferTestCmd(files []string) string {
 		if d == "." {
 			paths = append(paths, ".")
 		} else {
-			paths = append(paths, "./"+d+"/...")
+			paths = append(paths, "./"+d)
 		}
 	}
+	sort.Strings(paths)
 	return "go test -count=1 " + strings.Join(paths, " ")
 }
 

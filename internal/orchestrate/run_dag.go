@@ -406,7 +406,7 @@ func auditSlice(ctx context.Context, repo, runID, wtPath, branch, baseSHA string
 		}
 	}
 
-	testCmd := strings.TrimSpace(sl.Brief.TestCmd)
+	testCmd := resolveAuditTestCmd(wtPath, changed, sl.Brief.TestCmd)
 	if testCmd == "" {
 		receipt.Checks = append(receipt.Checks, AuditCheck{Name: "tests", OK: true, Detail: "no test_cmd configured"})
 		return receipt
@@ -436,6 +436,47 @@ func auditSlice(ctx context.Context, repo, runID, wtPath, branch, baseSHA string
 		receipt.Verdict = "veto"
 	}
 	return receipt
+}
+
+func resolveAuditTestCmd(wtPath string, changed []string, sliceCmd string) string {
+	sliceCmd = strings.TrimSpace(sliceCmd)
+	if _, err := os.Stat(filepath.Join(wtPath, "go.mod")); err == nil {
+		if cmd := goTestCmdForChangedFiles(changed); cmd != "" {
+			return cmd
+		}
+		if sliceCmd != "" && !strings.Contains(sliceCmd, "...") {
+			return sliceCmd
+		}
+		return ""
+	}
+	return sliceCmd
+}
+
+func goTestCmdForChangedFiles(changed []string) string {
+	dirs := map[string]bool{}
+	for _, f := range changed {
+		if !strings.HasSuffix(f, ".go") {
+			continue
+		}
+		d := dirOf(f)
+		if d == "" {
+			d = "."
+		}
+		dirs[d] = true
+	}
+	if len(dirs) == 0 {
+		return ""
+	}
+	paths := make([]string, 0, len(dirs))
+	for d := range dirs {
+		if d == "." {
+			paths = append(paths, ".")
+		} else {
+			paths = append(paths, "./"+d)
+		}
+	}
+	sort.Strings(paths)
+	return "go test -count=1 " + strings.Join(paths, " ")
 }
 
 func scopeViolations(assignedFiles, changed []string, allowNewTests bool) []string {
