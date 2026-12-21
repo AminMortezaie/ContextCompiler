@@ -3,6 +3,7 @@ package speccmd
 import (
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -332,12 +333,63 @@ func isSourceCodeExt(ext string) bool {
 	return false
 }
 
-// isForbiddenEditTarget reports whether rel must stay out of files_to_edit on a
-// normal code task: docs/blog HTML, skills, lockfiles, and test files.
-func isForbiddenEditTarget(rel string) bool {
-	if isTestFile(rel) || isNonCodeDocOrSkill(rel) {
+var nonProdPathSegments = map[string]bool{
+	"test":            true,
+	"tests":           true,
+	"__tests__":       true,
+	"testdata":        true,
+	"test-data":       true,
+	"fixtures":        true,
+	"__fixtures__":    true,
+	"benchmark":       true,
+	"benchmarks":      true,
+	"microbench":      true,
+	"microbenchmarks": true,
+	"example":         true,
+	"examples":        true,
+	"sample":          true,
+	"samples":         true,
+	"demo":            true,
+	"demos":           true,
+	"playground":      true,
+	"playgrounds":     true,
+}
+
+// isNonProductionPath reports whether rel is a benchmark, example, playground,
+// demo, fixture, or test-resource path that should not pollute default code
+// candidates on normal production tasks.
+func isNonProductionPath(rel string) bool {
+	p := strings.ToLower(filepath.ToSlash(rel))
+	if p == "" {
+		return false
+	}
+	if strings.Contains(p, "src/test/") {
 		return true
 	}
+	for _, seg := range strings.Split(strings.Trim(p, "/"), "/") {
+		if nonProdPathSegments[seg] {
+			return true
+		}
+	}
+	base := path.Base(p)
+	stem := strings.TrimSuffix(base, path.Ext(base))
+	for _, suf := range []string{"benchmark", "benchmarks", "_bench", ".bench", "-bench"} {
+		if strings.HasSuffix(stem, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+var nonProdTaskRe = regexp.MustCompile(`(?i)\b(?:benchmarks?|microbenchmarks?|examples?|samples?|demos?|playgrounds?|fixtures?|testdata|test-data)\b`)
+
+// taskMentionsNonProd reports whether the task explicitly asks about benchmarks,
+// examples, playgrounds, demos, fixtures, or test data.
+func taskMentionsNonProd(task string) bool {
+	return nonProdTaskRe.MatchString(task)
+}
+
+func isForbiddenEditTargetBase(rel string) bool {
 	p := strings.ToLower(filepath.ToSlash(rel))
 	if coChangeNoiseNames[filepath.Base(p)] {
 		return true
@@ -349,18 +401,41 @@ func isForbiddenEditTarget(rel string) bool {
 	return false
 }
 
+// isForbiddenEditTargetForTask reports whether rel must stay out of edit/verify
+// candidates for a task, respecting explicit docs or non-production requests.
+func isForbiddenEditTargetForTask(rel string, allowDocs, allowNonProd bool) bool {
+	if isTestFile(rel) || isForbiddenEditTargetBase(rel) {
+		return true
+	}
+	if !allowDocs && isNonCodeDocOrSkill(rel) {
+		return true
+	}
+	return !allowNonProd && isNonProductionPath(rel)
+}
+
+// isForbiddenEditTarget reports whether rel must stay out of files_to_edit on a
+// normal code task: docs/blog HTML, skills, lockfiles, test files, and
+// non-production benchmark/example/playground/fixture paths.
+func isForbiddenEditTarget(rel string) bool {
+	if isTestFile(rel) || isNonCodeDocOrSkill(rel) || isNonProductionPath(rel) {
+		return true
+	}
+	return isForbiddenEditTargetBase(rel)
+}
+
 // taskMentionsDocsOrSkills reports whether the task explicitly asks about docs,
 // markdown, READMEs, skills, or prompts.
 func taskMentionsDocsOrSkills(task string) bool {
 	return docOrSkillTaskRe.MatchString(task)
 }
 
-// filterDefaultCodeAnchors strips non-code doc/skill paths unless allowDocs is true
-// and caps the returned slice at maxKeep (when maxKeep > 0).
-func filterDefaultCodeAnchors(anchors []FileAnchor, allowDocs bool, maxKeep int) []FileAnchor {
+// filterDefaultCodeAnchors strips non-code doc/skill and non-production paths
+// unless explicitly requested by the task, and caps the returned slice at
+// maxKeep (when maxKeep > 0).
+func filterDefaultCodeAnchors(anchors []FileAnchor, allowDocs, allowNonProd bool, maxKeep int) []FileAnchor {
 	out := make([]FileAnchor, 0, len(anchors))
 	for _, a := range anchors {
-		if isTestFile(a.Path) || (!allowDocs && isForbiddenEditTarget(a.Path)) {
+		if isTestFile(a.Path) || isForbiddenEditTargetForTask(a.Path, allowDocs, allowNonProd) {
 			continue
 		}
 		out = append(out, a)

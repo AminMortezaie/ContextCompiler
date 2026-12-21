@@ -212,11 +212,12 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 		}
 	}
 
-	allSrcFiles := collectSourceFiles(cf)
+	allowDocs := taskMentionsDocsOrSkills(opts.Task)
+	allowNonProd := taskMentionsNonProd(opts.Task)
+	allSrcFiles := collectSourceFiles(cf, allowNonProd)
 	allTestFiles := collectTestFiles(cf)
 	graphFiles := append(append([]string{}, allSrcFiles...), allTestFiles...)
 	manifest, flowGraph, coChangeGraph := LoadOrBuildRepoSignals(ctx, repoRoot, filepath.Dir(ctxPath), graphFiles)
-	allowDocs := taskMentionsDocsOrSkills(opts.Task)
 
 	type rankedFile struct {
 		rel   string
@@ -231,6 +232,9 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 		}
 		rel := filepath.ToSlash(strings.TrimPrefix(id, "file:"))
 		if !allowDocs && isNonCodeDocOrSkill(rel) {
+			continue
+		}
+		if !allowNonProd && isNonProductionPath(rel) {
 			continue
 		}
 		score := auditScore[id]
@@ -285,6 +289,9 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 		if rel == "" || editSet[rel] || roSet[rel] || len(readOnlyFiles) >= maxReadOnly {
 			return
 		}
+		if !allowNonProd && isNonProductionPath(rel) {
+			return
+		}
 		if manifest.StatusFor(rel) == SurfaceLowActivity {
 			return
 		}
@@ -315,16 +322,16 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 	for _, rf := range testRanked {
 		selectedTests = append(selectedTests, rf.rel)
 	}
-	filesToEdit = filterDefaultCodeAnchors(filesToEdit, allowDocs, 0)
+	filesToEdit = filterDefaultCodeAnchors(filesToEdit, allowDocs, allowNonProd, 0)
 
 	const maxVerifyFallbackEditTargets = 3
 	var newFiles []NewFileTarget
 	if opts.Verify {
 		verifySrcFiles := allSrcFiles
-		if !allowDocs {
+		if !allowDocs || !allowNonProd {
 			filtered := make([]string, 0, len(allSrcFiles))
 			for _, f := range allSrcFiles {
-				if !isForbiddenEditTarget(f) {
+				if !isForbiddenEditTargetForTask(f, allowDocs, allowNonProd) {
 					filtered = append(filtered, f)
 				}
 			}
@@ -335,15 +342,15 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 			ccRankedPaths = append(ccRankedPaths, rf.rel)
 		}
 		if vres, ok := runHybridVerify(ctx, repoRoot, opts.Task, verifySrcFiles, allTestFiles, ccRankedPaths, manifest, flowGraph, coChangeGraph, symByFile, contract.Keywords, opts); ok {
-			filesToEdit, readOnlyFiles = refineVerifiedEdits(vres.Edit, vres.ReadOnly, allowDocs)
+			filesToEdit, readOnlyFiles = refineVerifiedEdits(vres.Edit, vres.ReadOnly, allowDocs, allowNonProd)
 			newFiles = vres.NewFiles
 			if len(filesToEdit) == 0 && len(newFiles) == 0 {
-				filesToEdit = consensusFallbackAnchors(opts.Task, ccRankedPaths, verifySrcFiles, manifest, flowGraph, coChangeGraph, allowDocs, maxVerifyFallbackEditTargets, auditReason, symByFile, contract.Keywords)
+				filesToEdit = consensusFallbackAnchors(opts.Task, ccRankedPaths, verifySrcFiles, manifest, flowGraph, coChangeGraph, allowDocs, allowNonProd, maxVerifyFallbackEditTargets, auditReason, symByFile, contract.Keywords)
 			}
-		} else if fb := consensusFallbackAnchors(opts.Task, ccRankedPaths, verifySrcFiles, manifest, flowGraph, coChangeGraph, allowDocs, maxVerifyFallbackEditTargets, auditReason, symByFile, contract.Keywords); len(fb) > 0 {
+		} else if fb := consensusFallbackAnchors(opts.Task, ccRankedPaths, verifySrcFiles, manifest, flowGraph, coChangeGraph, allowDocs, allowNonProd, maxVerifyFallbackEditTargets, auditReason, symByFile, contract.Keywords); len(fb) > 0 {
 			filesToEdit = fb
 		} else {
-			filesToEdit = filterDefaultCodeAnchors(filesToEdit, allowDocs, maxVerifyFallbackEditTargets)
+			filesToEdit = filterDefaultCodeAnchors(filesToEdit, allowDocs, allowNonProd, maxVerifyFallbackEditTargets)
 		}
 	}
 
@@ -1359,12 +1366,17 @@ func enforceBudget(pkt *SpecPacket, budget int) {
 	pkt.SurgicalContext = truncateToTokens(pkt.SurgicalContext, target)
 }
 
-func collectSourceFiles(cf *initproj.ContextFile) []string {
+func collectSourceFiles(cf *initproj.ContextFile, allowNonProd bool) []string {
 	seen := make(map[string]bool)
 	var out []string
+	isSource := func(p string) bool {
+		return p != "" && !isTestFile(p) &&
+			(allowNonProd || (!isFixturePath(p) && !isNonProductionPath(p))) &&
+			!seen[p]
+	}
 	for _, fi := range cf.Files {
 		p := filepath.ToSlash(fi.Path)
-		if p != "" && !isTestFile(p) && !isFixturePath(p) && !seen[p] {
+		if isSource(p) {
 			seen[p] = true
 			out = append(out, p)
 		}
@@ -1375,7 +1387,7 @@ func collectSourceFiles(cf *initproj.ContextFile) []string {
 				continue
 			}
 			p := filepath.ToSlash(strings.TrimPrefix(e.ID, "file:"))
-			if p != "" && !isTestFile(p) && !isFixturePath(p) && !seen[p] {
+			if isSource(p) {
 				seen[p] = true
 				out = append(out, p)
 			}
@@ -1391,13 +1403,13 @@ func consensusFallbackAnchors(
 	manifest SurfaceManifest,
 	graph FlowGraph,
 	cochange CoChangeGraph,
-	allowDocs bool,
+	allowDocs, allowNonProd bool,
 	maxKeep int,
 	auditReason map[string]string,
 	symByFile map[string][]state.Symbol,
 	keywords []string,
 ) []FileAnchor {
-	paths := rankConsensusCodeFiles(task, ccRanked, allSrc, manifest, graph, cochange, allowDocs, maxKeep)
+	paths := rankConsensusCodeFiles(task, ccRanked, allSrc, manifest, graph, cochange, allowDocs, allowNonProd, maxKeep)
 	out := make([]FileAnchor, 0, len(paths))
 	for _, p := range paths {
 		reason := auditReason["file:"+p]
@@ -1419,7 +1431,7 @@ func rankConsensusCodeFiles(
 	manifest SurfaceManifest,
 	graph FlowGraph,
 	cochange CoChangeGraph,
-	allowDocs bool,
+	allowDocs, allowNonProd bool,
 	maxKeep int,
 ) []string {
 	taskTokens := tokenizeText(task)
@@ -1455,7 +1467,7 @@ func rankConsensusCodeFiles(
 	cands := uniqueStrings(append(append([]string{}, ccRanked...), allSrc...))
 	scores := make(map[string]float64, len(cands))
 	for _, f := range cands {
-		if isTestFile(f) || (!allowDocs && isForbiddenEditTarget(f)) {
+		if isTestFile(f) || isForbiddenEditTargetForTask(f, allowDocs, allowNonProd) {
 			continue
 		}
 		ch := 0
@@ -1489,11 +1501,11 @@ func rankConsensusCodeFiles(
 	return topScoredKeys(scores, maxKeep)
 }
 
-func refineVerifiedEdits(edit, readOnly []FileAnchor, allowDocs bool) ([]FileAnchor, []FileAnchor) {
+func refineVerifiedEdits(edit, readOnly []FileAnchor, allowDocs, allowNonProd bool) ([]FileAnchor, []FileAnchor) {
 	var kept []FileAnchor
 	seen := make(map[string]bool)
 	for _, a := range edit {
-		if a.Path == "" || seen[a.Path] || isTestFile(a.Path) || (!allowDocs && isForbiddenEditTarget(a.Path)) {
+		if a.Path == "" || seen[a.Path] || isTestFile(a.Path) || isForbiddenEditTargetForTask(a.Path, allowDocs, allowNonProd) {
 			continue
 		}
 		seen[a.Path] = true
@@ -1511,6 +1523,9 @@ func refineVerifiedEdits(edit, readOnly []FileAnchor, allowDocs bool) ([]FileAnc
 			return
 		}
 		if !allowDocs && isNonCodeDocOrSkill(a.Path) {
+			return
+		}
+		if !allowNonProd && isNonProductionPath(a.Path) {
 			return
 		}
 		roSeen[a.Path] = true

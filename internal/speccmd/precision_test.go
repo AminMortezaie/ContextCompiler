@@ -125,7 +125,7 @@ func TestRefineVerifiedEditsKeepsStage2EditsAndFiltersNonCode(t *testing.T) {
 		{Path: "docs/salary.md", Reason: "docs"},
 		{Path: "engineering/launch.html", Reason: "blog"},
 		{Path: "tests/test_salary_badge.py", Reason: "test"},
-	}, nil, false)
+	}, nil, false, false)
 
 	if len(edit) != 2 || edit[0].Path != "app/salary_badge.py" || edit[1].Path != "app/unrelated_peer.py" {
 		t.Fatalf("expected Stage-2 edits kept without weak-neighbor demotion, got %+v", edit)
@@ -151,7 +151,7 @@ func TestRefineVerifiedEditsKeepsStage2EditWithoutTaskTokens(t *testing.T) {
 		{Path: "copytrade/panel/config_api.py"},
 		{Path: "copytrade/api/internal.py"},
 		{Path: "copytrade/api/state.py"},
-	}, true)
+	}, true, false)
 
 	if len(edit) != 2 || edit[0].Path != "paper/repo.py" || edit[1].Path != "copytrade/api/control.py" {
 		t.Fatalf("expected tokenless Stage-2 edit paper/repo.py kept in files_to_edit, got %+v", edit)
@@ -174,7 +174,7 @@ func TestConsensusFallbackCapsThreeCodeFiles(t *testing.T) {
 		SurfaceManifest{},
 		FlowGraph{},
 		CoChangeGraph{},
-		false,
+		false, false,
 		3,
 	)
 	if len(got) == 0 || len(got) > 3 {
