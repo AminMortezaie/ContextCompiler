@@ -13,9 +13,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/aminmortezaie/contextcompiler/internal/compiler"
 	"github.com/aminmortezaie/contextcompiler/internal/initproj"
-	"github.com/aminmortezaie/contextcompiler/internal/memory"
 	"github.com/aminmortezaie/contextcompiler/internal/state"
 )
 
@@ -62,12 +60,13 @@ type SymbolRef struct {
 
 // Brief is the compact structured brief for a worker (no raw code hunks).
 type Brief struct {
-	Role        string      `json:"role,omitempty"`
-	Goal        string      `json:"goal"`
-	Symbols     []SymbolRef `json:"symbols,omitempty"`
-	Interfaces  []string    `json:"interfaces,omitempty"`
-	TestCmd     string      `json:"test_cmd"`
-	Constraints []string    `json:"constraints,omitempty"`
+	Role         string      `json:"role,omitempty"`
+	Goal         string      `json:"goal"`
+	PackageHints []string    `json:"package_hints,omitempty"`
+	Symbols      []SymbolRef `json:"symbols,omitempty"`
+	Interfaces   []string    `json:"interfaces,omitempty"`
+	TestCmd      string      `json:"test_cmd"`
+	Constraints  []string    `json:"constraints,omitempty"`
 }
 
 // PlanOptions controls deterministic graph partitioning.
@@ -77,6 +76,7 @@ type PlanOptions struct {
 	BaseSHA     string
 	Files       []string
 	MaxParallel int
+	MaxFiles    int
 	ForceSplit  bool
 }
 
@@ -113,20 +113,53 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 		repo = cf.Root
 	}
 
-	candidates := candidateFiles(cf, opts.Files)
+	var candidates []string
+	var relevantScores []packageScore
+	var hints []string
+	switch {
+	case len(opts.Files) > 0:
+		candidates = filterCandidatePaths(opts.Files)
+		relevantScores = packageScoresForCandidateDirs(cf, sf, opts.Task, candidates)
+		hints = packageHintsFromScores(relevantScores, maxSinglePkgHints)
+	case opts.ForceSplit:
+		candidates = candidateFiles(cf, nil)
+		hints = topPackageHintsFromFiles(candidates, maxSinglePkgHints)
+	default:
+		relevantScores = localizeTaskPackages(cf, sf, opts.Task)
+		if len(relevantScores) > 0 {
+			maxFiles := opts.MaxFiles
+			if maxFiles < 1 {
+				maxFiles = defaultTaskMaxFiles
+			}
+			candidates = filesFromPackageScores(relevantScores, maxFiles)
+			candidates = expandOneHopCandidates(cf, sf, candidates, maxFiles)
+			hints = packageHintsFromScores(relevantScores, maxSinglePkgHints)
+		} else {
+			candidates = candidateFiles(cf, nil)
+			hints = topPackageHintsFromFiles(candidates, maxSinglePkgHints)
+		}
+	}
 	if len(candidates) == 0 {
 		return nil, fmt.Errorf("no candidate files")
 	}
+	if len(hints) == 0 {
+		hints = topPackageHintsFromFiles(candidates, maxSinglePkgHints)
+	}
 	fileSet := make(map[string]bool, len(candidates))
 	tokens := make(map[string]int, len(candidates))
-	for _, f := range candidates {
-		fileSet[f] = true
-	}
+	allCodeSet := map[string]bool{}
+	allCodeByDir := map[string][]string{}
 	for _, f := range cf.Files {
 		p := cleanRepoPath(f.Path)
-		if fileSet[p] {
-			tokens[p] = f.Tokens
+		if !isCodeFile(p) {
+			continue
 		}
+		allCodeSet[p] = true
+		allCodeByDir[dirOf(p)] = append(allCodeByDir[dirOf(p)], p)
+		tokens[p] = f.Tokens
+	}
+	for _, f := range candidates {
+		fileSet[f] = true
 	}
 
 	adj := make(map[string]map[string]int, len(candidates))
@@ -168,7 +201,7 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 	if sf != nil {
 		for _, s := range sf.Symbols {
 			f := cleanRepoPath(s.File)
-			if fileSet[f] {
+			if fileSet[f] || allCodeSet[f] {
 				symbolsByFile[f] = append(symbolsByFile[f], s)
 			}
 		}
@@ -193,11 +226,19 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 	}
 
 	rawHubs := findHubs(candidates, adj)
-	if !opts.ForceSplit && tightlyCoupled(candidates, adj, rawHubs) {
-		return buildSingleSlicePlan(singleGoal, repo, opts, candidates, symbolsByFile, tokens), nil
+	if !opts.ForceSplit {
+		if len(relevantScores) < 2 || tightlyCoupled(candidates, adj, rawHubs) {
+			return buildSingleSlicePlan(singleGoal, repo, opts, candidates, symbolsByFile, tokens, hints), nil
+		}
 	}
 
+	for d := range allCodeByDir {
+		allCodeByDir[d] = sortedStrings(allCodeByDir[d])
+	}
 	inHubs, outHubs := classifyHubs(rawHubs, candidates, adj, dirDeps, opts.ForceSplit)
+	inHubs = expandFilesToPackageDirs(inHubs, allCodeByDir)
+	outHubs = expandFilesToPackageDirs(outHubs, allCodeByDir)
+	outHubs = removeFilesInDirs(outHubs, dirSet(inHubs))
 	excluded := make(map[string]bool, len(inHubs)+len(outHubs))
 	for _, h := range inHubs {
 		excluded[h] = true
@@ -223,7 +264,7 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 		hubGroup = len(groups)
 		groups = append(groups, group{files: sortedStrings(inHubs), hub: true})
 	}
-	parallelGroups := partitionCommunities(nonHubs, adj)
+	parallelGroups := mergeGroupsByDir(partitionCommunities(nonHubs, adj))
 	if !opts.ForceSplit {
 		parallelGroups = capParallelGroups(parallelGroups, adj, opts.MaxParallel)
 	}
@@ -342,6 +383,9 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 		compFinal[outHubComp] = len(final)
 		final = append(final, finalSlice{files: mergedFiles[outHubComp], outHub: true})
 	}
+	for i := range final {
+		final[i].files = expandFilesToPackageDirs(final[i].files, allCodeByDir)
+	}
 
 	ids := make([]string, len(final))
 	next := 1
@@ -410,7 +454,7 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 		sort.Strings(deps)
 
 		syms := symbolsFor(s.files, symbolsByFile)
-		iface := interfacesFor(fi, s.files, dirDeps, fileFinal, ids)
+		iface := interfacesFor(fi, s.files, dirDeps, finalDeps, fileFinal, ids)
 		tokensTotal := 0
 		for _, f := range s.files {
 			tokensTotal += tokens[f]
@@ -424,9 +468,10 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 		} else if s.outHub {
 			goal = fmt.Sprintf("Integrate top-level entrypoint files in out-hub slice: %s", task)
 		}
+		ownedDirs := dirsOfFiles(s.files)
 		constraints := []string{
-			"edit ONLY assigned files: " + strings.Join(s.files, ", "),
-			"do not modify files outside target_files",
+			"edit ONLY files under owned package directories: " + strings.Join(ownedDirs, ", "),
+			"do not modify files outside owned package directories",
 		}
 		if s.hub {
 			constraints = append(constraints, "hub slice is serialized at stage 0 before parallel slices")
@@ -486,9 +531,14 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 	}, nil
 }
 
-func buildSingleSlicePlan(task, repo string, opts PlanOptions, candidates []string, symbolsByFile map[string][]state.Symbol, tokens map[string]int) *PlanDAG {
+func buildSingleSlicePlan(task, repo string, opts PlanOptions, candidates []string, symbolsByFile map[string][]state.Symbol, tokens map[string]int, hints []string) *PlanDAG {
 	files := sortedStrings(candidates)
-	syms := symbolsFor(files, symbolsByFile)
+	if len(hints) == 0 {
+		hints = topPackageHintsFromFiles(files, maxSinglePkgHints)
+	}
+	if len(hints) > maxSinglePkgHints {
+		hints = hints[:maxSinglePkgHints]
+	}
 	tokensTotal := 0
 	for _, f := range files {
 		tokensTotal += tokens[f]
@@ -502,13 +552,11 @@ func buildSingleSlicePlan(task, repo string, opts PlanOptions, candidates []stri
 		Role:      "single",
 		Stage:     0,
 		Files:     files,
-		Symbols:   syms,
 		EstTokens: tokensTotal,
 		Brief: Brief{
-			Role:    "single",
-			Goal:    task,
-			Symbols: syms,
-			TestCmd: inferTestCmd(files),
+			Role:         "single",
+			Goal:         task,
+			PackageHints: hints,
 		},
 	}
 	return &PlanDAG{
@@ -819,26 +867,30 @@ func groupLess(a, b []string) bool {
 	return ja < jb
 }
 
+func filterCandidatePaths(paths []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, raw := range paths {
+		p := cleanRepoPath(raw)
+		if p == "" || seen[p] || isNoisePath(p) || !isCodeFile(p) {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func candidateFiles(cf *initproj.ContextFile, explicit []string) []string {
 	if len(explicit) > 0 {
-		seen := map[string]bool{}
-		var out []string
-		for _, raw := range explicit {
-			p := cleanRepoPath(raw)
-			if p == "" || seen[p] {
-				continue
-			}
-			seen[p] = true
-			out = append(out, p)
-		}
-		sort.Strings(out)
-		return out
+		return filterCandidatePaths(explicit)
 	}
 	seen := map[string]bool{}
 	var out []string
 	for _, f := range cf.Files {
 		p := cleanRepoPath(f.Path)
-		if p == "" || seen[p] {
+		if p == "" || seen[p] || isNoisePath(p) || !isCodeFile(p) {
 			continue
 		}
 		seen[p] = true
@@ -848,7 +900,7 @@ func candidateFiles(cf *initproj.ContextFile, explicit []string) []string {
 		for _, e := range cf.Entities {
 			if strings.HasPrefix(e.ID, "file:") {
 				p := cleanRepoPath(strings.TrimPrefix(e.ID, "file:"))
-				if p != "" && !seen[p] {
+				if p != "" && !seen[p] && !isNoisePath(p) && isCodeFile(p) {
 					seen[p] = true
 					out = append(out, p)
 				}
@@ -859,125 +911,96 @@ func candidateFiles(cf *initproj.ContextFile, explicit []string) []string {
 	return out
 }
 
-const maxTaskSeeds = 6
-
-// taskScopedCandidates uses the Layer-1 compiler ranking to pick focused seeds
-// plus their one-hop graph neighbors, bounded by maxFiles.
-func taskScopedCandidates(cf *initproj.ContextFile, sf *initproj.SymbolsFile, task string, maxFiles int) []string {
+func expandOneHopCandidates(cf *initproj.ContextFile, sf *initproj.SymbolsFile, candidates []string, maxFiles int) []string {
+	if cf == nil || len(candidates) == 0 {
+		return candidates
+	}
 	if maxFiles < 1 {
-		maxFiles = 20
+		maxFiles = defaultTaskMaxFiles
 	}
-	all := candidateFiles(cf, nil)
-	if len(all) == 0 {
-		return nil
+	orig := make(map[string]bool, len(candidates))
+	emitted := make(map[string]bool, len(candidates))
+	out := make([]string, 0, len(candidates))
+	for _, raw := range candidates {
+		p := cleanRepoPath(raw)
+		if p == "" || emitted[p] {
+			continue
+		}
+		orig[p] = true
+		emitted[p] = true
+		out = append(out, p)
 	}
-	fileSet := make(map[string]bool, len(all))
-	for _, f := range all {
-		fileSet[f] = true
+	if len(out) >= maxFiles {
+		return sortedStrings(out)
 	}
-	opts := compiler.Options{
-		TokenBudget: 4000,
-		Graph:       memory.NewStaticGraph(cf.Entities, cf.Edges),
-		Handle:      memory.InlineHandle,
-		RepoRoot:    cf.Root,
+	allByDir := map[string][]string{}
+	for _, f := range cf.Files {
+		p := cleanRepoPath(f.Path)
+		if isCodeFile(p) {
+			allByDir[dirOf(p)] = append(allByDir[dirOf(p)], p)
+		}
 	}
-	if sf != nil {
-		opts.Symbols = sf.Symbols
-		opts.SymbolEdges = sf.Edges
-	}
-	res := compiler.Compile(cf.Entities, compiler.BuildContextContract(task), opts)
-	seen := map[string]bool{}
-	var seeds []string
-	addSeed := func(id string) {
-		if len(seeds) >= maxTaskSeeds || len(seeds) >= maxFiles {
+	add := func(p string) {
+		p = cleanRepoPath(p)
+		if p == "" || emitted[p] || !isCodeFile(p) || len(out) >= maxFiles {
 			return
 		}
-		if !strings.HasPrefix(id, "file:") {
-			return
+		emitted[p] = true
+		out = append(out, p)
+	}
+	idPath := func(id string) string {
+		if strings.HasPrefix(id, "file:") {
+			return strings.TrimPrefix(id, "file:")
 		}
-		p := cleanRepoPath(strings.TrimPrefix(id, "file:"))
-		if p == "" || !fileSet[p] || seen[p] {
-			return
+		return id
+	}
+	handleEdge := func(fromID, toID string) {
+		_, fromOrig := entityFile(fromID, orig)
+		_, toOrig := entityFile(toID, orig)
+		if fromOrig && !toOrig {
+			if strings.HasPrefix(toID, "module:") {
+				dir := strings.TrimPrefix(toID, "module:")
+				for _, p := range allByDir[dir] {
+					add(p)
+				}
+			} else if !strings.HasPrefix(toID, "module:") {
+				add(idPath(toID))
+			}
+		} else if toOrig && !fromOrig {
+			add(idPath(fromID))
 		}
-		seen[p] = true
-		seeds = append(seeds, p)
-	}
-	for _, id := range res.RetrievedIDs {
-		addSeed(id)
-	}
-	for _, id := range res.SelectedIDs {
-		addSeed(id)
-	}
-	if len(seeds) == 0 {
-		sorted := sortedStrings(all)
-		if len(sorted) > maxFiles {
-			sorted = sorted[:maxFiles]
-		}
-		return sorted
-	}
-
-	type link struct {
-		to string
-		w  int
-	}
-	adj := map[string][]link{}
-	addLink := func(from, to, rel string) {
-		from, to = cleanRepoPath(from), cleanRepoPath(to)
-		if !fileSet[from] || !fileSet[to] || from == to {
-			return
-		}
-		w := relationWeight(rel)
-		adj[from] = append(adj[from], link{to: to, w: w})
-		adj[to] = append(adj[to], link{to: from, w: w})
 	}
 	for _, e := range cf.Edges {
-		if from, ok := entityFile(e.FromID, fileSet); ok {
-			if to, ok := entityFile(e.ToID, fileSet); ok {
-				addLink(from, to, e.Rel)
-			}
-		}
+		handleEdge(e.FromID, e.ToID)
 	}
 	if sf != nil {
 		for _, e := range sf.Edges {
-			addLink(e.FromFile, e.ToFile, e.Rel)
+			from, to := cleanRepoPath(e.FromFile), cleanRepoPath(e.ToFile)
+			if orig[from] && !orig[to] {
+				add(to)
+			} else if orig[to] && !orig[from] {
+				add(from)
+			}
 		}
 	}
-	for f := range adj {
-		sort.Slice(adj[f], func(i, j int) bool {
-			if adj[f][i].w != adj[f][j].w {
-				return adj[f][i].w > adj[f][j].w
-			}
-			return adj[f][i].to < adj[f][j].to
-		})
-	}
+	return sortedStrings(out)
+}
 
-	var out []string
-	for _, s := range seeds {
-		if !seen[s] {
-			seen[s] = true
-		}
-		out = append(out, s)
+// taskScopedCandidates ranks task-relevant Go packages, excludes noise files,
+// and returns full package-directory file sets for the relevant packages.
+func taskScopedCandidates(cf *initproj.ContextFile, sf *initproj.SymbolsFile, task string, maxFiles int) []string {
+	if maxFiles < 1 {
+		maxFiles = defaultTaskMaxFiles
 	}
-	for _, s := range seeds {
-		for _, l := range adj[s] {
-			if len(out) >= maxFiles {
-				break
-			}
-			if seen[l.to] {
-				continue
-			}
-			seen[l.to] = true
-			out = append(out, l.to)
-		}
-		if len(out) >= maxFiles {
-			break
-		}
+	scores := localizeTaskPackages(cf, sf, task)
+	if len(scores) > 0 {
+		return filesFromPackageScores(scores, maxFiles)
 	}
-	if len(out) == 0 {
-		out = seeds
+	all := candidateFiles(cf, nil)
+	if len(all) > maxFiles {
+		all = all[:maxFiles]
 	}
-	sort.Strings(out)
-	return out
+	return all
 }
 
 func cleanRepoPath(p string) string {
@@ -1285,26 +1308,164 @@ func symbolsFor(files []string, byFile map[string][]state.Symbol) []SymbolRef {
 	return out
 }
 
-func interfacesFor(fi int, files []string, dirDeps map[string]map[string]bool, fileFinal map[string]int, ids []string) []string {
-	seen := map[string]bool{}
-	var out []string
+func interfacesFor(fi int, files []string, dirDeps map[string]map[string]bool, finalDeps []map[int]bool, fileFinal map[string]int, ids []string) []string {
+	targetsByDep := map[int]map[string]bool{}
 	for _, from := range files {
 		for to := range dirDeps[from] {
 			tf, ok := fileFinal[to]
-			if !ok || tf == fi {
+			if !ok || tf == fi || !finalDeps[fi][tf] {
 				continue
 			}
-			line := fmt.Sprintf("depends on %s: %s", ids[tf], to)
-			if !seen[line] {
-				seen[line] = true
-				out = append(out, line)
+			if targetsByDep[tf] == nil {
+				targetsByDep[tf] = map[string]bool{}
 			}
+			targetsByDep[tf][to] = true
 		}
 	}
-	sort.Strings(out)
+	var depIdx []int
+	for tf := range finalDeps[fi] {
+		depIdx = append(depIdx, tf)
+	}
+	sort.Slice(depIdx, func(i, j int) bool { return ids[depIdx[i]] < ids[depIdx[j]] })
+	var out []string
+	for _, tf := range depIdx {
+		targets := sortedStrings(mapKeys(targetsByDep[tf]))
+		if len(targets) == 0 {
+			out = append(out, fmt.Sprintf("depends on %s", ids[tf]))
+			continue
+		}
+		for _, target := range targets {
+			out = append(out, fmt.Sprintf("depends on %s: %s", ids[tf], target))
+		}
+	}
 	if len(out) > maxInterfaces {
 		out = out[:maxInterfaces]
 	}
+	return out
+}
+
+func mapKeys(m map[string]bool) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
+}
+
+func dirSet(files []string) map[string]bool {
+	out := map[string]bool{}
+	for _, f := range files {
+		out[dirOf(f)] = true
+	}
+	return out
+}
+
+func removeFilesInDirs(files []string, dirs map[string]bool) []string {
+	if len(dirs) == 0 {
+		return files
+	}
+	var out []string
+	for _, f := range files {
+		if dirs[dirOf(f)] {
+			continue
+		}
+		out = append(out, f)
+	}
+	return sortedStrings(out)
+}
+
+func dirsOfFiles(files []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, f := range files {
+		d := dirOf(f)
+		if !seen[d] {
+			seen[d] = true
+			out = append(out, d)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func expandFilesToPackageDirs(files []string, byDir map[string][]string) []string {
+	if len(files) == 0 {
+		return nil
+	}
+	seenDir := map[string]bool{}
+	var out []string
+	for _, f := range files {
+		d := dirOf(f)
+		if seenDir[d] {
+			continue
+		}
+		seenDir[d] = true
+		if full := byDir[d]; len(full) > 0 {
+			out = append(out, full...)
+		} else {
+			out = append(out, f)
+		}
+	}
+	return sortedStrings(out)
+}
+
+// mergeGroupsByDir makes package directories atomic: groups that touch the
+// same package directory are merged so a package is never split across slices.
+func mergeGroupsByDir(groups [][]string) [][]string {
+	if len(groups) <= 1 {
+		return groups
+	}
+	parent := make([]int, len(groups))
+	for i := range parent {
+		parent[i] = i
+	}
+	var find func(int) int
+	find = func(x int) int {
+		for parent[x] != x {
+			parent[x] = parent[parent[x]]
+			x = parent[x]
+		}
+		return x
+	}
+	union := func(a, b int) {
+		ra, rb := find(a), find(b)
+		if ra != rb {
+			if ra < rb {
+				parent[rb] = ra
+			} else {
+				parent[ra] = rb
+			}
+		}
+	}
+	owner := map[string]int{}
+	for i, g := range groups {
+		for _, f := range g {
+			d := dirOf(f)
+			if prev, ok := owner[d]; ok {
+				union(prev, i)
+			} else {
+				owner[d] = i
+			}
+		}
+	}
+	merged := map[int][]string{}
+	for i, g := range groups {
+		r := find(i)
+		merged[r] = append(merged[r], g...)
+	}
+	out := make([][]string, 0, len(merged))
+	for _, g := range merged {
+		out = append(out, sortedStrings(g))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i][0] != out[j][0] {
+			return out[i][0] < out[j][0]
+		}
+		return strings.Join(out[i], ",") < strings.Join(out[j], ",")
+	})
 	return out
 }
 
@@ -1430,7 +1591,6 @@ func CommandPlanGraph(args []string, stdout, stderr io.Writer) int {
 	if taskText == "" {
 		taskText = strings.TrimSpace(strings.Join(fs.Args(), " "))
 	}
-	taskProvided := taskText != ""
 	if taskText == "" {
 		taskText = "Implement the requested change"
 	}
@@ -1450,15 +1610,13 @@ func CommandPlanGraph(args []string, stdout, stderr io.Writer) int {
 	}
 	fullRepo := *all || *forceSplit
 	candidates := splitFileList(*files)
-	if len(candidates) == 0 && !fullRepo && taskProvided {
-		candidates = taskScopedCandidates(cf, sf, taskText, *maxFiles)
-	}
 	plan, err := BuildPlanDAG(cf, sf, PlanOptions{
 		Task:        taskText,
 		Repo:        absDir,
 		BaseSHA:     gitBaseSHA(absDir),
 		Files:       candidates,
 		MaxParallel: *maxParallel,
+		MaxFiles:    *maxFiles,
 		ForceSplit:  fullRepo,
 	})
 	if err != nil {

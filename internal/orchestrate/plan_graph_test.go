@@ -66,7 +66,7 @@ func syntheticContext() (*initproj.ContextFile, *initproj.SymbolsFile) {
 
 func TestBuildPlanDAGHubDisjointAcyclicDeterministic(t *testing.T) {
 	cf, sf := syntheticContext()
-	opts := PlanOptions{Task: "add retry logic", Repo: "/synthetic", BaseSHA: "abc123", MaxParallel: 3}
+	opts := PlanOptions{Task: "add retry logic", Repo: "/synthetic", BaseSHA: "abc123", MaxParallel: 3, ForceSplit: true}
 	plan, err := BuildPlanDAG(cf, sf, opts)
 	if err != nil {
 		t.Fatal(err)
@@ -118,7 +118,7 @@ func TestBuildPlanDAGHubDisjointAcyclicDeterministic(t *testing.T) {
 		}
 		foundConstraint := false
 		for _, c := range s.Brief.Constraints {
-			if strings.Contains(c, "edit ONLY assigned files") {
+			if strings.Contains(c, "edit ONLY files under owned package directories") {
 				foundConstraint = true
 			}
 		}
@@ -198,7 +198,7 @@ func TestBuildPlanDAGModuleLevelEdges(t *testing.T) {
 			ToID: "module:pkg/lib", Rel: "imports",
 		}},
 	}
-	plan, err := BuildPlanDAG(cf, nil, PlanOptions{Task: "wire module edge"})
+	plan, err := BuildPlanDAG(cf, nil, PlanOptions{Task: "wire module edge", ForceSplit: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,13 +262,17 @@ func TestBuildPlanDAGTightlyCoupledEmitsSingleSlice(t *testing.T) {
 	if s.Brief.Goal != "tight two-package change\n\nwith exact body" {
 		t.Fatalf("single slice goal=%q, want exact task prompt", s.Brief.Goal)
 	}
-	for _, c := range s.Brief.Constraints {
-		if strings.Contains(c, "edit ONLY") || strings.Contains(c, "do not modify files outside") {
-			t.Fatalf("single slice has restrictive constraint: %q", c)
-		}
+	if len(s.Brief.Constraints) != 0 {
+		t.Fatalf("single slice has restrictive constraints: %v", s.Brief.Constraints)
 	}
-	if s.Brief.TestCmd != "go test -count=1 ./pkg/a ./pkg/b" {
-		t.Fatalf("single slice test_cmd=%q", s.Brief.TestCmd)
+	if len(s.Brief.Symbols) != 0 {
+		t.Fatalf("single slice brief dumps symbols: %v", s.Brief.Symbols)
+	}
+	if s.Brief.TestCmd != "" {
+		t.Fatalf("single slice brief has test_cmd=%q", s.Brief.TestCmd)
+	}
+	if len(s.Brief.PackageHints) == 0 || len(s.Brief.PackageHints) > maxSinglePkgHints {
+		t.Fatalf("single slice package_hints=%v, want 1..%d", s.Brief.PackageHints, maxSinglePkgHints)
 	}
 }
 
@@ -280,8 +284,8 @@ func TestBuildPlanDAGLooselyCoupledCoarseParallelSlices(t *testing.T) {
 			ID: rel + ":" + from + "->" + to, FromID: "file:" + from, ToID: "file:" + to, Rel: rel,
 		})
 	}
-	for i := 0; i < 6; i++ {
-		dir := fmt.Sprintf("pkg/m%d", i)
+	for i := 0; i < 3; i++ {
+		dir := fmt.Sprintf("pkg/module%d", i)
 		first := dir + "/first.go"
 		second := dir + "/second.go"
 		files = append(files,
@@ -290,12 +294,14 @@ func TestBuildPlanDAGLooselyCoupledCoarseParallelSlices(t *testing.T) {
 		)
 		edge(first, second, "imports")
 		edge("internal/shared/util.go", first, "imports")
-		if i < 5 {
-			edge(second, fmt.Sprintf("pkg/m%d/first.go", i+1), "tests")
+		if i == 0 {
+			edge(second, "pkg/module1/first.go", "tests")
 		}
 	}
 	cf := &initproj.ContextFile{Root: "/loose", Files: files, Edges: edges}
-	plan, err := BuildPlanDAG(cf, nil, PlanOptions{Task: "loose six-package change"})
+	plan, err := BuildPlanDAG(cf, nil, PlanOptions{
+		Task: "loose shared module0 module1 module2 change",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,6 +320,17 @@ func TestBuildPlanDAGLooselyCoupledCoarseParallelSlices(t *testing.T) {
 			}
 		case "parallel":
 			parallel++
+			dirs := map[string]bool{}
+			for _, f := range s.Files {
+				dirs[dirOf(f)] = true
+			}
+			for d := range dirs {
+				for _, f := range files {
+					if dirOf(f.Path) == d && !containsString(s.Files, f.Path) {
+						t.Fatalf("parallel slice %s does not own full package directory %s: missing %s", s.ID, d, f.Path)
+					}
+				}
+			}
 		case "single":
 			t.Fatalf("loosely coupled subgraph collapsed to single slice")
 		}
@@ -332,6 +349,163 @@ func TestBuildPlanDAGLooselyCoupledCoarseParallelSlices(t *testing.T) {
 	}
 	if errs := validateAcyclic(plan); len(errs) > 0 {
 		t.Fatalf("cycle: %v", errs)
+	}
+}
+
+func containsString(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+func TestBuildPlanDAGExcludesNoisePaths(t *testing.T) {
+	noise := []string{
+		"README.md",
+		"notes.txt",
+		"pkg/a/data.json",
+		"pkg/a/cfg.yml",
+		"pkg/a/cfg2.yaml",
+		"pkg/a/testdata/fixture.go",
+		"pkg/a/fixtures/fixture.go",
+		"docs/guide.go",
+	}
+	cf := &initproj.ContextFile{Root: "/noise"}
+	for _, p := range noise {
+		cf.Files = append(cf.Files, initproj.FileInfo{Path: p, Lang: "go", Tokens: 50})
+	}
+	cf.Files = append(cf.Files,
+		initproj.FileInfo{Path: "pkg/a/a.go", Lang: "go", Tokens: 100},
+		initproj.FileInfo{Path: "pkg/b/b.go", Lang: "go", Tokens: 100},
+	)
+	plan, err := BuildPlanDAG(cf, nil, PlanOptions{Task: "clean api", ForceSplit: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	noiseSet := map[string]bool{}
+	for _, p := range noise {
+		noiseSet[p] = true
+	}
+	seen := map[string]bool{}
+	for _, s := range plan.Slices {
+		for _, f := range s.Files {
+			if noiseSet[f] || isNoisePath(f) {
+				t.Fatalf("slice %s contains noise file %q", s.ID, f)
+			}
+			seen[f] = true
+		}
+		for _, h := range s.Brief.PackageHints {
+			if strings.Contains(h, ".md") || strings.Contains(h, "testdata") || strings.Contains(h, "fixtures") {
+				t.Fatalf("slice %s package hint is noise: %q", s.ID, h)
+			}
+		}
+	}
+	if !seen["pkg/a/a.go"] || !seen["pkg/b/b.go"] {
+		t.Fatalf("code files missing from plan: %v", seen)
+	}
+}
+
+func TestBuildPlanDAGNoInterfaceInversion(t *testing.T) {
+	edge := func(from, to, rel string) memory.Edge {
+		return memory.Edge{
+			ID: rel + ":" + from + "->" + to, FromID: "file:" + from, ToID: "file:" + to, Rel: rel,
+		}
+	}
+	cf := &initproj.ContextFile{
+		Root: "/iface",
+		Files: []initproj.FileInfo{
+			{Path: "pkg/a/a.go", Lang: "go", Tokens: 100},
+			{Path: "pkg/b/b.go", Lang: "go", Tokens: 100},
+			{Path: "pkg/c/c.go", Lang: "go", Tokens: 100},
+		},
+		Edges: []memory.Edge{
+			edge("pkg/a/a.go", "pkg/b/b.go", "imports"),
+			edge("pkg/b/b.go", "pkg/c/c.go", "imports"),
+		},
+	}
+	plan, err := BuildPlanDAG(cf, nil, PlanOptions{Task: "wire packages", ForceSplit: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]Slice{}
+	for _, s := range plan.Slices {
+		byID[s.ID] = s
+	}
+	interfaces := 0
+	for _, s := range plan.Slices {
+		for _, line := range s.Brief.Interfaces {
+			if !strings.HasPrefix(line, "depends on ") {
+				t.Fatalf("slice %s unexpected interface line %q", s.ID, line)
+			}
+			rest := strings.TrimPrefix(line, "depends on ")
+			id, target := rest, ""
+			if i := strings.Index(rest, ": "); i >= 0 {
+				id, target = rest[:i], rest[i+2:]
+			}
+			if id == s.ID {
+				t.Fatalf("slice %s interface references itself: %q", s.ID, line)
+			}
+			dep, ok := byID[id]
+			if !ok {
+				t.Fatalf("slice %s interface references unknown slice %q", s.ID, id)
+			}
+			if dep.Stage >= s.Stage {
+				t.Fatalf("inverted interface: %s(stage %d) references %s(stage %d)", s.ID, s.Stage, id, dep.Stage)
+			}
+			if !containsString(s.Deps, id) {
+				t.Fatalf("slice %s interface references %s not in deps %v", s.ID, id, s.Deps)
+			}
+			if target != "" && !containsString(dep.Files, target) {
+				t.Fatalf("slice %s interface target %q not owned by %s files %v", s.ID, target, id, dep.Files)
+			}
+			interfaces++
+		}
+	}
+	if interfaces == 0 {
+		t.Fatal("expected interface entries for dependency chain")
+	}
+}
+
+func TestBuildPlanDAGCompactSingleBrief(t *testing.T) {
+	cf := &initproj.ContextFile{Root: "/compact"}
+	sf := &initproj.SymbolsFile{}
+	for p := 0; p < 5; p++ {
+		dir := fmt.Sprintf("pkg/pkg%d", p)
+		for f := 0; f < 4; f++ {
+			path := fmt.Sprintf("%s/file%d.go", dir, f)
+			cf.Files = append(cf.Files, initproj.FileInfo{Path: path, Lang: "go", Tokens: 100})
+			if f < 3 {
+				sf.Symbols = append(sf.Symbols, state.Symbol{
+					Name: fmt.Sprintf("Symbol%d_%d", p, f), Kind: "Function", File: path, StartLine: 1, EndLine: 2,
+				})
+			}
+		}
+	}
+	plan, err := BuildPlanDAG(cf, sf, PlanOptions{Task: "unrelated zzztask"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Slices) != 1 || plan.Slices[0].Role != "single" {
+		t.Fatalf("expected single slice, got %+v", plan.Slices)
+	}
+	brief := plan.Slices[0].Brief
+	if len(brief.PackageHints) == 0 || len(brief.PackageHints) > maxSinglePkgHints {
+		t.Fatalf("package_hints=%v, want 1..%d", brief.PackageHints, maxSinglePkgHints)
+	}
+	if len(brief.Symbols) != 0 || brief.TestCmd != "" || len(brief.Constraints) != 0 || len(brief.Interfaces) != 0 {
+		t.Fatalf("single brief is not compact: %+v", brief)
+	}
+	raw, err := json.Marshal(brief)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(raw)
+	for _, forbidden := range []string{".go", "Symbol", "go test", "testdata"} {
+		if strings.Contains(s, forbidden) {
+			t.Fatalf("single brief leaked %q: %s", forbidden, s)
+		}
 	}
 }
 
