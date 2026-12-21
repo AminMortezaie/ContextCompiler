@@ -24,6 +24,9 @@ North star: lower total USD and wall-clock cost while holding or improving pass 
 
 - **Co-Coder / When Parallelism Pays Off** (arXiv:2606.00953): static dependency graph, isolate structural hub files first, partition remaining files by community detection into low-coupling slices, schedule with a dependency-aware DAG. On 28 tasks from DevEval and CodeProjectEval: up to +14.0% pass rate, 2.10× wall-clock speedup, up to -35% API cost; largest gains on dependency-dense projects.
 - `cc`: build weighted file graph from `.cc/context.json` (`entities`, `edges` with `imports`/`calls`/`tests`/`co_change` from `internal/initproj`) + `.cc/symbols.json`. Degree/betweenness above threshold → hub slice (serialize). Remaining files → deterministic community detection (label propagation/merge, path-order tie-breaks), capped by files/tokens. Build `PlanDAG` edges from cross-slice dependencies; execute only independent topological levels concurrently.
+- **When to Use Subagents** (arXiv:2609.19759) / **Towards a Science of Scaling Agent Systems** (arXiv:2512.08296): measure candidate-subgraph modularity and cross-package bridge-edge sparsity before splitting. Tightly coupled work (low modularity Q < 0.25 or ≤2 coupled packages without a sparse cut) gets **one** `single` worker to avoid cold-start overhead.
+- **Co-Coder** (arXiv:2606.00953): only sparse bridge-edge cuts justify multi-cluster slices; isolate cross-module in-hubs at stage 0, top-level out-hubs at the final stage, and merge tightly coupled files into coarse clusters that never fragment into 1-file micro-slices.
+- **Pareto cap** (arXiv:2609.17464): flat `D=1`, at most `max_parallel` (default 4) parallel worker slices; merge smallest/most-coupled sibling clusters when over cap. `--all` / `--force-split` explicitly bypass this gate for full-repo partitioning.
 
 ### Pillar 2 — Isolated Git Worktrees + Test-Verified Merge
 

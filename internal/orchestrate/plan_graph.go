@@ -76,14 +76,17 @@ type PlanOptions struct {
 	BaseSHA     string
 	Files       []string
 	MaxParallel int
+	ForceSplit  bool
 }
 
 const (
 	planVersion      = "0.2"
 	hubThreshold     = 3.0
-	maxFilesPerSlice = 8
+	maxFilesPerSlice = 64
 	maxSymbolsSlice  = 12
 	maxInterfaces    = 8
+	lowModularityQ   = 0.25
+	sparseCutRatio   = 0.20
 )
 
 // BuildPlanDAG partitions candidate files into disjoint slices, isolates
@@ -183,30 +186,48 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 		})
 	}
 
-	hubs := findHubs(candidates, adj)
-	hubSet := make(map[string]bool, len(hubs))
-	for _, h := range hubs {
-		hubSet[h] = true
+	rawHubs := findHubs(candidates, adj)
+	if !opts.ForceSplit && tightlyCoupled(candidates, adj, rawHubs) {
+		return buildSingleSlicePlan(task, repo, opts, candidates, symbolsByFile, tokens), nil
+	}
+
+	inHubs, outHubs := classifyHubs(rawHubs, candidates, adj, dirDeps, opts.ForceSplit)
+	excluded := make(map[string]bool, len(inHubs)+len(outHubs))
+	for _, h := range inHubs {
+		excluded[h] = true
+	}
+	for _, h := range outHubs {
+		excluded[h] = true
 	}
 	var nonHubs []string
 	for _, f := range candidates {
-		if !hubSet[f] {
+		if !excluded[f] {
 			nonHubs = append(nonHubs, f)
 		}
 	}
 
 	type group struct {
-		files []string
-		hub   bool
+		files  []string
+		hub    bool
+		outHub bool
 	}
 	var groups []group
 	hubGroup := -1
-	if len(hubs) > 0 {
-		hubGroup = 0
-		groups = append(groups, group{files: sortedStrings(hubs), hub: true})
+	if len(inHubs) > 0 {
+		hubGroup = len(groups)
+		groups = append(groups, group{files: sortedStrings(inHubs), hub: true})
 	}
-	for _, files := range partitionCommunities(nonHubs, adj) {
+	parallelGroups := partitionCommunities(nonHubs, adj)
+	if !opts.ForceSplit {
+		parallelGroups = capParallelGroups(parallelGroups, adj, opts.MaxParallel)
+	}
+	for _, files := range parallelGroups {
 		groups = append(groups, group{files: files})
+	}
+	outHubGroup := -1
+	if len(outHubs) > 0 {
+		outHubGroup = len(groups)
+		groups = append(groups, group{files: sortedStrings(outHubs), outHub: true})
 	}
 
 	fileGroup := make(map[string]int, len(candidates))
@@ -246,6 +267,13 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 			}
 		}
 	}
+	if outHubGroup >= 0 {
+		for gi := range groups {
+			if gi != outHubGroup && !groups[gi].hub {
+				addGroupDep(outHubGroup, gi)
+			}
+		}
+	}
 	for gi := range groupDeps {
 		sort.Ints(groupDeps[gi])
 	}
@@ -259,26 +287,32 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 	}
 	mergedFiles := make([][]string, compCount)
 	mergedHub := make([]bool, compCount)
+	mergedOut := make([]bool, compCount)
 	for gi, g := range groups {
 		c := compOf[gi]
 		mergedFiles[c] = append(mergedFiles[c], g.files...)
 		mergedHub[c] = mergedHub[c] || g.hub
+		mergedOut[c] = mergedOut[c] || g.outHub
 	}
 	for c := range mergedFiles {
 		mergedFiles[c] = sortedStrings(mergedFiles[c])
 	}
 
 	type finalSlice struct {
-		files []string
-		hub   bool
+		files  []string
+		hub    bool
+		outHub bool
 	}
 	var final []finalSlice
 	compFinal := make([]int, compCount)
 	hubComp := -1
+	outHubComp := -1
 	var parallelComps []int
 	for c := range mergedFiles {
 		if mergedHub[c] {
 			hubComp = c
+		} else if mergedOut[c] {
+			outHubComp = c
 		} else {
 			parallelComps = append(parallelComps, c)
 		}
@@ -298,12 +332,18 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 		compFinal[c] = len(final)
 		final = append(final, finalSlice{files: mergedFiles[c]})
 	}
+	if outHubComp >= 0 {
+		compFinal[outHubComp] = len(final)
+		final = append(final, finalSlice{files: mergedFiles[outHubComp], outHub: true})
+	}
 
 	ids := make([]string, len(final))
 	next := 1
 	for i, s := range final {
 		if s.hub {
 			ids[i] = "hub"
+		} else if s.outHub {
+			ids[i] = "out"
 		} else {
 			ids[i] = fmt.Sprintf("s%d", next)
 			next++
@@ -332,6 +372,14 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 			}
 		}
 	}
+	if outHubComp >= 0 {
+		outFinal := compFinal[outHubComp]
+		for i := range final {
+			if i != outFinal && !final[i].hub && !final[i].outHub {
+				finalDeps[outFinal][i] = true
+			}
+		}
+	}
 
 	stages := stageLevels(len(final), finalDeps, opts.MaxParallel)
 	fileFinal := make(map[string]int, len(candidates))
@@ -346,6 +394,8 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 		role := "parallel"
 		if s.hub {
 			role = "hub"
+		} else if s.outHub {
+			role = "out-hub"
 		}
 		deps := make([]string, 0, len(finalDeps[fi]))
 		for d := range finalDeps[fi] {
@@ -365,6 +415,8 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 		goal := fmt.Sprintf("Implement the task in slice %s: %s", ids[fi], task)
 		if s.hub {
 			goal = fmt.Sprintf("Isolate shared foundation files in hub slice: %s", task)
+		} else if s.outHub {
+			goal = fmt.Sprintf("Integrate top-level entrypoint files in out-hub slice: %s", task)
 		}
 		constraints := []string{
 			"edit ONLY assigned files: " + strings.Join(s.files, ", "),
@@ -372,6 +424,9 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 		}
 		if s.hub {
 			constraints = append(constraints, "hub slice is serialized at stage 0 before parallel slices")
+		}
+		if s.outHub {
+			constraints = append(constraints, "out-hub slice runs in the final stage after parallel slices")
 		}
 		testCmd := inferTestCmd(s.files)
 		if s.hub && testCmd != "" {
@@ -425,6 +480,343 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 		Slices:      slices,
 		Edges:       edges,
 	}, nil
+}
+
+func buildSingleSlicePlan(task, repo string, opts PlanOptions, candidates []string, symbolsByFile map[string][]state.Symbol, tokens map[string]int) *PlanDAG {
+	files := sortedStrings(candidates)
+	syms := symbolsFor(files, symbolsByFile)
+	tokensTotal := 0
+	for _, f := range files {
+		tokensTotal += tokens[f]
+	}
+	if tokensTotal == 0 {
+		tokensTotal = 200 * len(files)
+	}
+	slice := Slice{
+		ID:        "single",
+		Kind:      "single",
+		Role:      "single",
+		Stage:     0,
+		Files:     files,
+		Symbols:   syms,
+		EstTokens: tokensTotal,
+		Brief: Brief{
+			Goal:    "Implement the cohesive task in a single focused worker: " + task,
+			Symbols: syms,
+			TestCmd: inferTestCmd(files),
+			Constraints: []string{
+				"edit ONLY assigned files: " + strings.Join(files, ", "),
+				"do not modify files outside target_files",
+				"candidate subgraph is tightly coupled; keep one cohesive worker",
+			},
+		},
+	}
+	return &PlanDAG{
+		Version:     planVersion,
+		Task:        task,
+		Repo:        repo,
+		BaseSHA:     opts.BaseSHA,
+		PlanModel:   "deterministic-graph",
+		MaxParallel: opts.MaxParallel,
+		Slices:      []Slice{slice},
+		Edges:       []Dep{},
+	}
+}
+
+func tightlyCoupled(files []string, adj map[string]map[string]int, rawHubs []string) bool {
+	pkgs := map[string]bool{}
+	for _, f := range files {
+		pkgs[dirOf(f)] = true
+	}
+	if len(pkgs) <= 1 {
+		return true
+	}
+	totalW, crossW := 0, 0
+	internalW := map[string]int{}
+	for _, f := range files {
+		for n, w := range adj[f] {
+			if f >= n {
+				continue
+			}
+			totalW += w
+			if dirOf(f) == dirOf(n) {
+				internalW[dirOf(f)] += w
+			} else {
+				crossW += w
+			}
+		}
+	}
+	if len(pkgs) == 2 {
+		if totalW == 0 || crossW == 0 {
+			return false
+		}
+		if float64(crossW)/float64(totalW) <= sparseCutRatio {
+			bothInternallyCoupled := true
+			for p := range pkgs {
+				if internalW[p] == 0 {
+					bothInternallyCoupled = false
+				}
+			}
+			if bothInternallyCoupled {
+				return false
+			}
+		}
+		return true
+	}
+	if totalW == 0 {
+		return false
+	}
+	hubSet := map[string]bool{}
+	for _, h := range rawHubs {
+		hubSet[h] = true
+	}
+	var nonHubs []string
+	for _, f := range files {
+		if !hubSet[f] {
+			nonHubs = append(nonHubs, f)
+		}
+	}
+	qFiles := files
+	if len(nonHubs) >= 2 && hasAnyEdge(nonHubs, adj) {
+		qFiles = nonHubs
+	}
+	if modularityByPackage(qFiles, adj) >= lowModularityQ {
+		return false
+	}
+	return !hasSparseBridgeCut(files, adj)
+}
+
+func hasAnyEdge(files []string, adj map[string]map[string]int) bool {
+	set := make(map[string]bool, len(files))
+	for _, f := range files {
+		set[f] = true
+	}
+	for _, f := range files {
+		for n := range adj[f] {
+			if set[n] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func modularityByPackage(files []string, adj map[string]map[string]int) float64 {
+	set := make(map[string]bool, len(files))
+	for _, f := range files {
+		set[f] = true
+	}
+	deg := make(map[string]float64, len(files))
+	for _, f := range files {
+		for n, w := range adj[f] {
+			if set[n] {
+				deg[f] += float64(w)
+			}
+		}
+	}
+	var total float64
+	for _, d := range deg {
+		total += d
+	}
+	if total == 0 {
+		return 0
+	}
+	m := total / 2
+	commDeg := map[string]float64{}
+	commIn := map[string]float64{}
+	for _, f := range files {
+		p := dirOf(f)
+		commDeg[p] += deg[f]
+		for n, w := range adj[f] {
+			if f < n && set[n] && dirOf(n) == p {
+				commIn[p] += float64(w)
+			}
+		}
+	}
+	var q float64
+	for p, d := range commDeg {
+		q += commIn[p]/m - (d/(2*m))*(d/(2*m))
+	}
+	return q
+}
+
+func hasSparseBridgeCut(files []string, adj map[string]map[string]int) bool {
+	if len(files) == 0 {
+		return true
+	}
+	set := make(map[string]bool, len(files))
+	for _, f := range files {
+		set[f] = true
+	}
+	seen := map[string]bool{}
+	components := 0
+	for _, start := range files {
+		if seen[start] {
+			continue
+		}
+		components++
+		stack := []string{start}
+		seen[start] = true
+		for len(stack) > 0 {
+			f := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			for n := range adj[f] {
+				if set[n] && !seen[n] {
+					seen[n] = true
+					stack = append(stack, n)
+				}
+			}
+		}
+	}
+	if components > 1 {
+		return true
+	}
+	disc := map[string]int{}
+	low := map[string]int{}
+	visited := map[string]bool{}
+	timer := 0
+	bridge := false
+	var dfs func(string, string)
+	dfs = func(u, parent string) {
+		if bridge {
+			return
+		}
+		visited[u] = true
+		timer++
+		disc[u] = timer
+		low[u] = timer
+		var nbrs []string
+		for n := range adj[u] {
+			if set[n] {
+				nbrs = append(nbrs, n)
+			}
+		}
+		sort.Strings(nbrs)
+		for _, v := range nbrs {
+			if !visited[v] {
+				dfs(v, u)
+				if low[v] < low[u] {
+					low[u] = low[v]
+				}
+				if low[v] > disc[u] {
+					bridge = true
+					return
+				}
+			} else if v != parent && disc[v] < low[u] {
+				low[u] = disc[v]
+			}
+		}
+	}
+	dfs(files[0], "")
+	return bridge
+}
+
+func classifyHubs(hubs, files []string, adj map[string]map[string]int, dirDeps map[string]map[string]bool, force bool) ([]string, []string) {
+	if force {
+		return sortedStrings(hubs), nil
+	}
+	var inHubs, outHubs []string
+	for _, h := range hubs {
+		nbrPkgs := map[string]bool{}
+		for n := range adj[h] {
+			if dirOf(n) != dirOf(h) {
+				nbrPkgs[dirOf(n)] = true
+			}
+		}
+		inPkgs := map[string]bool{}
+		for _, f := range files {
+			if f == h {
+				continue
+			}
+			if dirDeps[f][h] && dirOf(f) != dirOf(h) {
+				inPkgs[dirOf(f)] = true
+			}
+		}
+		if isEntrypoint(h) && len(inPkgs) < 2 && len(adj[h]) > 0 {
+			outHubs = append(outHubs, h)
+			continue
+		}
+		if len(nbrPkgs) >= 2 || len(inPkgs) >= 2 {
+			inHubs = append(inHubs, h)
+		}
+	}
+	return sortedStrings(inHubs), sortedStrings(outHubs)
+}
+
+func isEntrypoint(p string) bool {
+	base := filepath.Base(p)
+	switch base {
+	case "main.go", "main.py", "main.ts", "main.js", "index.ts", "index.js":
+		return true
+	}
+	return strings.HasPrefix(p, "cmd/") || strings.Contains(p, "/cmd/")
+}
+
+func capParallelGroups(groups [][]string, adj map[string]map[string]int, max int) [][]string {
+	if max < 1 {
+		max = 1
+	}
+	out := make([][]string, len(groups))
+	for i, g := range groups {
+		out[i] = append([]string(nil), g...)
+	}
+	for len(out) > max {
+		victim := 0
+		for i := 1; i < len(out); i++ {
+			if groupLess(out[i], out[victim]) {
+				victim = i
+			}
+		}
+		partner := -1
+		bestW := -1
+		for j := range out {
+			if j == victim {
+				continue
+			}
+			w := crossWeight(out[victim], out[j], adj)
+			if partner == -1 || w > bestW || (w == bestW && groupLess(out[j], out[partner])) {
+				partner = j
+				bestW = w
+			}
+		}
+		if partner == -1 {
+			break
+		}
+		merged := sortedStrings(append(append([]string(nil), out[partner]...), out[victim]...))
+		out[partner] = merged
+		out = append(out[:victim], out[victim+1:]...)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i][0] != out[j][0] {
+			return out[i][0] < out[j][0]
+		}
+		return strings.Join(out[i], ",") < strings.Join(out[j], ",")
+	})
+	return out
+}
+
+func crossWeight(a, b []string, adj map[string]map[string]int) int {
+	set := make(map[string]bool, len(b))
+	for _, f := range b {
+		set[f] = true
+	}
+	total := 0
+	for _, f := range a {
+		for n, w := range adj[f] {
+			if set[n] {
+				total += w
+			}
+		}
+	}
+	return total
+}
+
+func groupLess(a, b []string) bool {
+	if len(a) != len(b) {
+		return len(a) < len(b)
+	}
+	ja, jb := strings.Join(a, ","), strings.Join(b, ",")
+	return ja < jb
 }
 
 func candidateFiles(cf *initproj.ContextFile, explicit []string) []string {
@@ -1017,6 +1409,7 @@ func CommandPlanGraph(args []string, stdout, stderr io.Writer) int {
 	maxParallel := fs.Int("max-parallel", 4, "maximum parallel slices per stage")
 	files := fs.String("files", "", "comma-separated candidate files (repo-relative)")
 	all := fs.Bool("all", false, "partition the entire repository instead of task-scoped candidates")
+	forceSplit := fs.Bool("force-split", false, "disable coupling gate/parallel cap and partition the entire repository")
 	maxFiles := fs.Int("max-files", 20, "maximum task-scoped candidate files")
 	if err := fs.Parse(reorderPlanArgs(args)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -1054,8 +1447,9 @@ func CommandPlanGraph(args []string, stdout, stderr io.Writer) int {
 	if s, serr := initproj.ReadSymbols(filepath.Join(absDir, ".cc", "symbols.json")); serr == nil {
 		sf = s
 	}
+	fullRepo := *all || *forceSplit
 	candidates := splitFileList(*files)
-	if len(candidates) == 0 && !*all && taskProvided {
+	if len(candidates) == 0 && !fullRepo && taskProvided {
 		candidates = taskScopedCandidates(cf, sf, taskText, *maxFiles)
 	}
 	plan, err := BuildPlanDAG(cf, sf, PlanOptions{
@@ -1064,6 +1458,7 @@ func CommandPlanGraph(args []string, stdout, stderr io.Writer) int {
 		BaseSHA:     gitBaseSHA(absDir),
 		Files:       candidates,
 		MaxParallel: *maxParallel,
+		ForceSplit:  fullRepo,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "cc plan: %v\n", err)

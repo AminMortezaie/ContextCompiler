@@ -3,6 +3,7 @@ package orchestrate
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -209,6 +210,111 @@ func TestBuildPlanDAGModuleLevelEdges(t *testing.T) {
 		if byID[e.From].Stage <= byID[e.To].Stage {
 			t.Fatalf("edge %s->%s stage order: %d <= %d", e.From, e.To, byID[e.From].Stage, byID[e.To].Stage)
 		}
+	}
+}
+
+func TestBuildPlanDAGTightlyCoupledEmitsSingleSlice(t *testing.T) {
+	var files []initproj.FileInfo
+	for _, p := range []string{
+		"pkg/a/a1.go", "pkg/a/a2.go", "pkg/a/a3.go",
+		"pkg/b/b1.go", "pkg/b/b2.go", "pkg/b/b3.go",
+	} {
+		files = append(files, initproj.FileInfo{Path: p, Lang: "go", Tokens: 100})
+	}
+	edge := func(from, to, rel string) memory.Edge {
+		return memory.Edge{ID: rel + ":" + from + "->" + to, FromID: "file:" + from, ToID: "file:" + to, Rel: rel}
+	}
+	edges := []memory.Edge{
+		edge("pkg/a/a1.go", "pkg/a/a2.go", "imports"),
+		edge("pkg/a/a2.go", "pkg/a/a3.go", "imports"),
+		edge("pkg/a/a1.go", "pkg/a/a3.go", "calls"),
+		edge("pkg/b/b1.go", "pkg/b/b2.go", "imports"),
+		edge("pkg/b/b2.go", "pkg/b/b3.go", "imports"),
+		edge("pkg/b/b1.go", "pkg/b/b3.go", "calls"),
+		edge("pkg/a/a1.go", "pkg/b/b1.go", "imports"),
+		edge("pkg/a/a2.go", "pkg/b/b2.go", "imports"),
+		edge("pkg/a/a3.go", "pkg/b/b3.go", "imports"),
+	}
+	cf := &initproj.ContextFile{Root: "/coupling", Files: files, Edges: edges}
+	plan, err := BuildPlanDAG(cf, nil, PlanOptions{Task: "tight two-package change"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Slices) != 1 {
+		t.Fatalf("tightly coupled subgraph produced %d slices, want 1: %+v", len(plan.Slices), plan.Slices)
+	}
+	s := plan.Slices[0]
+	if s.Role != "single" || s.Kind != "single" || s.Stage != 0 {
+		t.Fatalf("single slice metadata role=%q kind=%q stage=%d", s.Role, s.Kind, s.Stage)
+	}
+	if len(s.Files) != len(files) {
+		t.Fatalf("single slice files=%v, want all %d", s.Files, len(files))
+	}
+	if len(plan.Edges) != 0 {
+		t.Fatalf("single slice plan has edges: %v", plan.Edges)
+	}
+}
+
+func TestBuildPlanDAGLooselyCoupledCoarseParallelSlices(t *testing.T) {
+	files := []initproj.FileInfo{{Path: "internal/shared/util.go", Lang: "go", Tokens: 200}}
+	var edges []memory.Edge
+	edge := func(from, to, rel string) {
+		edges = append(edges, memory.Edge{
+			ID: rel + ":" + from + "->" + to, FromID: "file:" + from, ToID: "file:" + to, Rel: rel,
+		})
+	}
+	for i := 0; i < 6; i++ {
+		dir := fmt.Sprintf("pkg/m%d", i)
+		first := dir + "/first.go"
+		second := dir + "/second.go"
+		files = append(files,
+			initproj.FileInfo{Path: first, Lang: "go", Tokens: 100},
+			initproj.FileInfo{Path: second, Lang: "go", Tokens: 100},
+		)
+		edge(first, second, "imports")
+		edge("internal/shared/util.go", first, "imports")
+		if i < 5 {
+			edge(second, fmt.Sprintf("pkg/m%d/first.go", i+1), "tests")
+		}
+	}
+	cf := &initproj.ContextFile{Root: "/loose", Files: files, Edges: edges}
+	plan, err := BuildPlanDAG(cf, nil, PlanOptions{Task: "loose six-package change"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parallel := 0
+	hubStage := -1
+	covered := map[string]bool{}
+	for _, s := range plan.Slices {
+		for _, f := range s.Files {
+			covered[f] = true
+		}
+		switch s.Role {
+		case "hub":
+			hubStage = s.Stage
+			if s.Stage != 0 {
+				t.Fatalf("hub stage=%d, want 0", s.Stage)
+			}
+		case "parallel":
+			parallel++
+		case "single":
+			t.Fatalf("loosely coupled subgraph collapsed to single slice")
+		}
+	}
+	if parallel < 2 || parallel > 4 {
+		t.Fatalf("parallel slices=%d, want 2..4 coarse slices", parallel)
+	}
+	if len(plan.Slices) > 5 {
+		t.Fatalf("total slices=%d, want <=5 (hub + <=4 parallel)", len(plan.Slices))
+	}
+	if hubStage < 0 {
+		t.Fatal("expected shared cross-module hub slice at stage 0")
+	}
+	if len(covered) != len(files) {
+		t.Fatalf("covered %d files, want %d", len(covered), len(files))
+	}
+	if errs := validateAcyclic(plan); len(errs) > 0 {
+		t.Fatalf("cycle: %v", errs)
 	}
 }
 
