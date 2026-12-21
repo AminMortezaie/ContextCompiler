@@ -201,15 +201,25 @@ func cbmFetchWithCache(ctx context.Context, bin, abs, cache string, scan *ScanRe
 		return cbmResult{}, errors.New("index_repository returned no project")
 	}
 
+	// Read file edges, symbols, and rich edges directly from CBM's SQLite
+	// index in read-only mode when available (~100ms vs minutes of Cypher
+	// pagination).
+	dbPath := findCBMDB(ctx, cache, idx.Project, abs)
+	if dbPath != "" {
+		if dbRes, serr := readCBMSQLite(ctx, dbPath, scan, true); serr == nil {
+			return dbRes, nil
+		}
+	}
+
 	edgeRows, err := cbmQueryAll(ctx, cs, idx.Project, cbmEdgeQuery)
 	if err != nil {
 		return cbmResult{}, stderr.wrap(err)
 	}
 	res := cbmResult{Edges: mapCBMEdges(scan, edgeRows)}
 
-	// Read symbols and CALLS/TESTS/FILE_CHANGES_WITH edges directly from CBM's
-	// SQLite index in read-only mode (~100ms vs minutes of Cypher pagination).
-	if dbPath := findCBMDB(ctx, cache, idx.Project, abs); dbPath != "" {
+	// Fallback: read symbols and CALLS/TESTS/FILE_CHANGES_WITH edges from SQLite
+	// if the direct read above failed before producing them.
+	if dbPath != "" {
 		if dbRes, serr := readCBMSQLite(ctx, dbPath, scan, false); serr == nil {
 			res.Symbols = dbRes.Symbols
 			res.SymbolEdges = dbRes.SymbolEdges
