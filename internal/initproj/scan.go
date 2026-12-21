@@ -41,10 +41,11 @@ func (o ScanOptions) maxFileBytes() int64 {
 
 // FileInfo describes one kept file in the scanned repo.
 type FileInfo struct {
-	Path   string `json:"path"`
-	Lang   string `json:"lang"`
-	Tokens int    `json:"tokens"`
-	Hash   string `json:"hash"`
+	Path         string   `json:"path"`
+	Lang         string   `json:"lang"`
+	Tokens       int      `json:"tokens"`
+	Hash         string   `json:"hash"`
+	ErrorStrings []string `json:"error_strings,omitempty"`
 }
 
 // Module groups the kept files below one repo-relative directory.
@@ -340,11 +341,13 @@ func readFile(p, rel string) (FileInfo, bool, error) {
 		}
 	}
 	sum := sha256.Sum256(content)
+	src := string(content)
 	return FileInfo{
-		Path:   rel,
-		Lang:   langOf(rel),
-		Tokens: tokens.Estimate(string(content)),
-		Hash:   hex.EncodeToString(sum[:]),
+		Path:         rel,
+		Lang:         langOf(rel),
+		Tokens:       tokens.Estimate(src),
+		Hash:         hex.EncodeToString(sum[:]),
+		ErrorStrings: extractErrorStrings(src),
 	}, true, nil
 }
 

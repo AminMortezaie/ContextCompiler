@@ -214,6 +214,16 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 
 	allowDocs := taskMentionsDocsOrSkills(opts.Task)
 	allowNonProd := taskMentionsNonProd(opts.Task)
+	errorStringsByFile := collectErrorStrings(cf)
+	errorMatches := make(map[string]float64)
+	for rel, strs := range errorStringsByFile {
+		if isTestFile(rel) || (!allowDocs && isNonCodeDocOrSkill(rel)) || (!allowNonProd && isNonProductionPath(rel)) {
+			continue
+		}
+		if s := errorStringMatchScore(opts.Task, strs); s > 0 {
+			errorMatches[rel] = s
+		}
+	}
 	allSrcFiles := collectSourceFiles(cf, allowNonProd)
 	allTestFiles := collectTestFiles(cf)
 	graphFiles := append(append([]string{}, allSrcFiles...), allTestFiles...)
@@ -226,6 +236,7 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 		order int
 	}
 	var srcRanked, testRanked []rankedFile
+	rankedSeen := make(map[string]bool)
 	for idx, id := range compRes.SelectedIDs {
 		if !strings.HasPrefix(id, "file:") {
 			continue
@@ -241,12 +252,26 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 		if !isTestFile(rel) && manifest.StatusFor(rel) == SurfaceLowActivity {
 			score *= 0.5
 		}
+		if s := errorMatches[rel]; s > 0 {
+			score += errorStringSeedBoost * s
+		}
 		rf := rankedFile{rel: rel, id: id, score: score, order: idx}
+		rankedSeen[rel] = true
 		if isTestFile(rel) {
 			testRanked = append(testRanked, rf)
 		} else {
 			srcRanked = append(srcRanked, rf)
 		}
+	}
+	for rel, s := range errorMatches {
+		if rankedSeen[rel] {
+			continue
+		}
+		id := "file:" + rel
+		if auditReason[id] == "" {
+			auditReason[id] = "error-string-match"
+		}
+		srcRanked = append(srcRanked, rankedFile{rel: rel, id: id, score: errorStringSeedBoost * s})
 	}
 	sortRanked := func(s []rankedFile) {
 		sort.SliceStable(s, func(i, j int) bool {
@@ -341,7 +366,7 @@ func Build(ctx context.Context, opts Options) (SpecPacket, error) {
 		for _, rf := range srcRanked {
 			ccRankedPaths = append(ccRankedPaths, rf.rel)
 		}
-		if vres, ok := runHybridVerify(ctx, repoRoot, opts.Task, verifySrcFiles, allTestFiles, ccRankedPaths, manifest, flowGraph, coChangeGraph, symByFile, contract.Keywords, opts); ok {
+		if vres, ok := runHybridVerifyWithErrorStrings(ctx, repoRoot, opts.Task, verifySrcFiles, allTestFiles, ccRankedPaths, manifest, flowGraph, coChangeGraph, symByFile, errorStringsByFile, contract.Keywords, opts); ok {
 			filesToEdit, readOnlyFiles = refineVerifiedEdits(vres.Edit, vres.ReadOnly, allowDocs, allowNonProd)
 			newFiles = vres.NewFiles
 			if len(filesToEdit) == 0 && len(newFiles) == 0 {

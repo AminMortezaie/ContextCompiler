@@ -190,6 +190,24 @@ func runHybridVerify(
 	keywords []string,
 	opts Options,
 ) (VerifyResult, bool) {
+	return runHybridVerifyWithErrorStrings(ctx, repoRoot, task, allSrcFiles, testFiles, ccRanked, manifest, graph, cochange, symByFile, nil, keywords, opts)
+}
+
+func runHybridVerifyWithErrorStrings(
+	ctx context.Context,
+	repoRoot string,
+	task string,
+	allSrcFiles []string,
+	testFiles []string,
+	ccRanked []string,
+	manifest SurfaceManifest,
+	graph FlowGraph,
+	cochange CoChangeGraph,
+	symByFile map[string][]state.Symbol,
+	errorStringsByFile map[string][]string,
+	keywords []string,
+	opts Options,
+) (VerifyResult, bool) {
 	client := opts.VerifyClient
 	if client == nil {
 		var ok bool
@@ -205,19 +223,33 @@ func runHybridVerify(
 		srcSet[filepath.ToSlash(f)] = true
 	}
 
-	// Ch-A: cc deterministic BM25+PPR top active source files.
+	errMatched := errorMatchedSourceFiles(task, errorStringsByFile, srcSet)
+
+	// Ch-A: cc deterministic BM25+PPR top active source files, with error-string
+	// matched production files boosted into the top seeds.
 	var chA []string
+	chASeen := make(map[string]bool, 12)
+	addChA := func(f string) {
+		if f == "" || !srcSet[f] || chASeen[f] || len(chA) >= 12 {
+			return
+		}
+		chASeen[f] = true
+		chA = append(chA, f)
+	}
+	for _, f := range errMatched {
+		addChA(f)
+	}
 	for _, f := range ccRanked {
-		if !srcSet[f] {
+		if len(chA) >= 12 {
+			break
+		}
+		if !srcSet[f] || chASeen[f] {
 			continue
 		}
 		if manifest.StatusFor(f) == SurfaceLowActivity && len(chA) >= 2 {
 			continue
 		}
-		chA = append(chA, f)
-		if len(chA) >= 12 {
-			break
-		}
+		addChA(f)
 	}
 
 	// Build compact module directory list for Stage-1 routing.
@@ -437,9 +469,11 @@ func runHybridVerify(
 		"ChE_http_flow": chE,
 		"ChF_cochange":  chF,
 		"ChG_stem":      chG,
+		"ChH_error":     errMatched,
 	}
 	pool := mergeRecallPool(channels, maxVerifyPool)
 	pool = injectPairedSources(opts.Task, pool, testFiles, srcSet, maxVerifyPool)
+	pool = injectErrorMatchedSources(errMatched, pool, maxVerifyPool)
 	if len(pool) == 0 {
 		return VerifyResult{}, false
 	}
