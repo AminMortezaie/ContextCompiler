@@ -277,7 +277,7 @@ func TestBuildPlanDAGTightlyCoupledEmitsSingleSlice(t *testing.T) {
 }
 
 func TestBuildPlanDAGLooselyCoupledCoarseParallelSlices(t *testing.T) {
-	files := []initproj.FileInfo{{Path: "internal/shared/util.go", Lang: "go", Tokens: 200}}
+	var files []initproj.FileInfo
 	var edges []memory.Edge
 	edge := func(from, to, rel string) {
 		edges = append(edges, memory.Edge{
@@ -293,33 +293,26 @@ func TestBuildPlanDAGLooselyCoupledCoarseParallelSlices(t *testing.T) {
 			initproj.FileInfo{Path: second, Lang: "go", Tokens: 100},
 		)
 		edge(first, second, "imports")
-		edge("internal/shared/util.go", first, "imports")
-		if i == 0 {
-			edge(second, "pkg/module1/first.go", "tests")
-		}
 	}
 	cf := &initproj.ContextFile{Root: "/loose", Files: files, Edges: edges}
 	plan, err := BuildPlanDAG(cf, nil, PlanOptions{
-		Task: "loose shared module0 module1 module2 change",
+		Task: "loose module0 module1 module2 change",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	parallel := 0
-	hubStage := -1
 	covered := map[string]bool{}
 	for _, s := range plan.Slices {
 		for _, f := range s.Files {
 			covered[f] = true
 		}
 		switch s.Role {
-		case "hub":
-			hubStage = s.Stage
-			if s.Stage != 0 {
-				t.Fatalf("hub stage=%d, want 0", s.Stage)
-			}
 		case "parallel":
 			parallel++
+			if s.Stage != 0 {
+				t.Fatalf("parallel slice %s stage=%d, want 0", s.ID, s.Stage)
+			}
 			dirs := map[string]bool{}
 			for _, f := range s.Files {
 				dirs[dirOf(f)] = true
@@ -331,18 +324,15 @@ func TestBuildPlanDAGLooselyCoupledCoarseParallelSlices(t *testing.T) {
 					}
 				}
 			}
-		case "single":
-			t.Fatalf("loosely coupled subgraph collapsed to single slice")
+		default:
+			t.Fatalf("unexpected slice role %q in flat parallel plan: %+v", s.Role, s)
 		}
 	}
 	if parallel < 2 || parallel > 4 {
 		t.Fatalf("parallel slices=%d, want 2..4 coarse slices", parallel)
 	}
-	if len(plan.Slices) > 5 {
-		t.Fatalf("total slices=%d, want <=5 (hub + <=4 parallel)", len(plan.Slices))
-	}
-	if hubStage < 0 {
-		t.Fatal("expected shared cross-module hub slice at stage 0")
+	if len(plan.Slices) > 4 {
+		t.Fatalf("total slices=%d, want <=4 parallel", len(plan.Slices))
 	}
 	if len(covered) != len(files) {
 		t.Fatalf("covered %d files, want %d", len(covered), len(files))
@@ -416,7 +406,7 @@ func TestBuildPlanDAGIndependentSiblingsWithOutHub(t *testing.T) {
 	}
 }
 
-func TestBuildPlanDAGIndependentSiblingsWithInHub(t *testing.T) {
+func TestBuildPlanDAGInHubCollapsesToSingleUnderFlatD1(t *testing.T) {
 	cf := syntheticSiblingContext(true)
 	plan, err := BuildPlanDAG(cf, nil, PlanOptions{
 		Task:        "add widget router create list view commands",
@@ -426,35 +416,11 @@ func TestBuildPlanDAGIndependentSiblingsWithInHub(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	roles := map[string]int{}
-	hubStage := -1
-	parallelStage := -1
-	for _, s := range plan.Slices {
-		roles[s.Role]++
-		if s.Role == "hub" {
-			hubStage = s.Stage
-		}
-		if s.Role == "parallel" {
-			parallelStage = s.Stage
-			hasHub := false
-			for _, d := range s.Deps {
-				if d == "hub" {
-					hasHub = true
-				}
-			}
-			if !hasHub {
-				t.Fatalf("parallel slice %s deps=%v, want hub dependency", s.ID, s.Deps)
-			}
-		}
+	if len(plan.Slices) != 1 || plan.Slices[0].Role != "single" || plan.Slices[0].Kind != "single" {
+		t.Fatalf("in-hub dependent plan should collapse to single under flat D=1, got %+v", plan.Slices)
 	}
-	if roles["hub"] != 1 || roles["parallel"] != 3 || roles["single"] != 0 || roles["out-hub"] != 0 {
-		t.Fatalf("roles=%v, want hub + 3 parallel", roles)
-	}
-	if hubStage != 0 || parallelStage != 1 {
-		t.Fatalf("hubStage=%d parallelStage=%d, want 0 and 1", hubStage, parallelStage)
-	}
-	if errs := validateAcyclic(plan); len(errs) > 0 {
-		t.Fatalf("cycle: %v", errs)
+	if len(plan.Edges) != 0 {
+		t.Fatalf("single slice plan has edges: %v", plan.Edges)
 	}
 }
 
@@ -863,6 +829,104 @@ func TestUse(t *testing.T) {}
 	tdadSection := prefix[strings.Index(prefix, "Test-impact map"):]
 	if lines := strings.Split(strings.TrimRight(tdadSection, "\n"), "\n"); len(lines) > maxTestImpactLines+1 {
 		t.Fatalf("TDAD map too long: %d lines", len(lines))
+	}
+}
+
+func TestTestImpactMapHardCapsFilesPackagesImporters(t *testing.T) {
+	cf := &initproj.ContextFile{
+		Root: "/repo",
+		Files: []initproj.FileInfo{
+			{Path: "core/logx/logs.go", Lang: "go", Tokens: 100},
+			{Path: "core/logx/alpha_test.go", Lang: "go", Tokens: 50},
+			{Path: "core/logx/beta_test.go", Lang: "go", Tokens: 50},
+			{Path: "unrelated/other.go", Lang: "go", Tokens: 100},
+			{Path: "unrelated/other_test.go", Lang: "go", Tokens: 50},
+		},
+	}
+	for i := 0; i < 30; i++ {
+		dir := fmt.Sprintf("pkg/importer%02d", i)
+		cf.Files = append(cf.Files,
+			initproj.FileInfo{Path: dir + "/code.go", Lang: "go", Tokens: 100},
+			initproj.FileInfo{Path: dir + "/a_test.go", Lang: "go", Tokens: 50},
+			initproj.FileInfo{Path: dir + "/b_test.go", Lang: "go", Tokens: 50},
+			initproj.FileInfo{Path: dir + "/c_test.go", Lang: "go", Tokens: 50},
+		)
+		cf.Edges = append(cf.Edges, memory.Edge{
+			ID:     fmt.Sprintf("imports:%d", i),
+			FromID: "file:" + dir + "/code.go",
+			ToID:   "module:core/logx",
+			Rel:    "imports",
+		})
+	}
+	lines := testImpactMap(cf, nil, []string{"core/logx"}, maxTestImpactLines)
+	if len(lines) == 0 {
+		t.Fatal("test impact map is empty")
+	}
+	var testFiles, testPackages, directImporters []string
+	for _, line := range lines {
+		switch {
+		case strings.HasPrefix(line, "test files: "):
+			raw := strings.TrimPrefix(line, "test files: ")
+			if raw != "(none found for localized packages)" {
+				testFiles = strings.Split(raw, ", ")
+			}
+		case strings.HasPrefix(line, "test packages: "):
+			testPackages = strings.Fields(strings.TrimPrefix(line, "test packages: "))
+		case strings.HasPrefix(line, "direct importers: "):
+			directImporters = strings.Fields(strings.TrimPrefix(line, "direct importers: "))
+		}
+	}
+	if len(testFiles) == 0 || len(testFiles) > maxTestImpactFiles {
+		t.Fatalf("test files=%d, want 1..%d: %v", len(testFiles), maxTestImpactFiles, testFiles)
+	}
+	if testFiles[0] != "core/logx/alpha_test.go" || testFiles[1] != "core/logx/beta_test.go" {
+		t.Fatalf("localized target tests were not prioritized: %v", testFiles)
+	}
+	if len(testPackages) == 0 || len(testPackages) > maxTestImpactPackages {
+		t.Fatalf("test packages=%d, want 1..%d: %v", len(testPackages), maxTestImpactPackages, testPackages)
+	}
+	if len(directImporters) == 0 || len(directImporters) > maxDirectImporters {
+		t.Fatalf("direct importers=%d, want 1..%d: %v", len(directImporters), maxDirectImporters, directImporters)
+	}
+	for _, f := range testFiles {
+		if strings.HasPrefix(f, "unrelated/") {
+			t.Fatalf("unrelated test file leaked into impact map: %s", f)
+		}
+	}
+}
+
+func TestBuildPlanDAGFlatD1GateCollapsesDependentChain(t *testing.T) {
+	packages := []string{"alpha", "beta", "gamma", "delta"}
+	var files []initproj.FileInfo
+	var edges []memory.Edge
+	for _, pkg := range packages {
+		dir := "pkg/" + pkg
+		files = append(files, initproj.FileInfo{Path: dir + "/" + pkg + ".go", Lang: "go", Tokens: 100})
+	}
+	for i := 0; i+1 < len(packages); i++ {
+		from := "pkg/" + packages[i] + "/" + packages[i] + ".go"
+		to := "pkg/" + packages[i+1] + "/" + packages[i+1] + ".go"
+		edges = append(edges, memory.Edge{
+			ID:     "imports:" + from + "->" + to,
+			FromID: "file:" + from,
+			ToID:   "file:" + to,
+			Rel:    "imports",
+		})
+	}
+	cf := &initproj.ContextFile{Root: "/chain", Files: files, Edges: edges}
+	plan, err := BuildPlanDAG(cf, nil, PlanOptions{
+		Task:        "fix pkg/alpha pkg/beta pkg/gamma pkg/delta dependent chain",
+		Repo:        "/chain",
+		MaxParallel: 4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Slices) != 1 || plan.Slices[0].Role != "single" || plan.Slices[0].Kind != "single" {
+		t.Fatalf("dependent chain should collapse to single slice, got %+v", plan.Slices)
+	}
+	if len(plan.Edges) != 0 {
+		t.Fatalf("single slice plan has edges: %v", plan.Edges)
 	}
 }
 

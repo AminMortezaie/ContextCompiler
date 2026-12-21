@@ -87,15 +87,18 @@ type PlanOptions struct {
 }
 
 const (
-	planVersion        = "0.2"
-	hubThreshold       = 3.0
-	maxFilesPerSlice   = 64
-	maxSymbolsSlice    = 12
-	maxInterfaces      = 8
-	lowModularityQ     = 0.25
-	sparseCutRatio     = 0.20
-	maxContractLines   = 40
-	maxTestImpactLines = 15
+	planVersion           = "0.2"
+	hubThreshold          = 3.0
+	maxFilesPerSlice      = 64
+	maxSymbolsSlice       = 12
+	maxInterfaces         = 8
+	lowModularityQ        = 0.25
+	sparseCutRatio        = 0.20
+	maxContractLines      = 40
+	maxTestImpactLines    = 15
+	maxTestImpactFiles    = 8
+	maxTestImpactPackages = 4
+	maxDirectImporters    = 3
 )
 
 const sharedOfflineRules = "Work strictly offline on the local repository. Do NOT use websearch, webfetch, curl, or fetch external URLs/GitHub PRs. Do NOT run git commit."
@@ -559,6 +562,10 @@ func BuildPlanDAG(cf *initproj.ContextFile, sf *initproj.SymbolsFile, opts PlanO
 		return slices[i].ID < slices[j].ID
 	})
 
+	if !opts.ForceSplit && !passesFlatD1Gate(slices) {
+		return buildSingleSlicePlan(singleGoal, repo, opts, cf, sf, candidates, symbolsByFile, tokens, hints), nil
+	}
+
 	var allSliceFiles []string
 	for _, s := range slices {
 		allSliceFiles = append(allSliceFiles, s.Files...)
@@ -660,7 +667,22 @@ func buildSingleSharedPrefix(task string, hints, files []string, cf *initproj.Co
 		b.WriteString(strings.Join(hints, ", "))
 		b.WriteString("\n")
 	}
-	if tdad := testImpactMap(cf, sf, dirsOfFiles(files), maxTestImpactLines); len(tdad) > 0 {
+	tdadDirs := dirsOfFiles(files)
+	if len(hints) > 0 {
+		var hintDirs []string
+		seenHint := map[string]bool{}
+		for _, h := range hints {
+			h = cleanRepoPath(h)
+			if h != "" && !seenHint[h] {
+				seenHint[h] = true
+				hintDirs = append(hintDirs, h)
+			}
+		}
+		if len(hintDirs) > 0 {
+			tdadDirs = hintDirs
+		}
+	}
+	if tdad := testImpactMap(cf, sf, tdadDirs, maxTestImpactLines); len(tdad) > 0 {
 		b.WriteString("\n## Test-impact map (TDAD)\n")
 		b.WriteString(strings.Join(tdad, "\n"))
 		b.WriteString("\n")
@@ -834,15 +856,18 @@ func testImpactMap(cf *initproj.ContextFile, sf *initproj.SymbolsFile, targetDir
 		return nil
 	}
 	targetSet := map[string]bool{}
+	var targetList []string
 	for _, d := range targetDirs {
 		d = cleanRepoPath(d)
-		if d != "" {
+		if d != "" && !targetSet[d] {
 			targetSet[d] = true
+			targetList = append(targetList, d)
 		}
 	}
-	if len(targetSet) == 0 {
+	if len(targetList) == 0 {
 		return nil
 	}
+	sort.Strings(targetList)
 	importerSet := map[string]bool{}
 	tagImporter := func(fromDir, toDir string) {
 		if fromDir == "" || toDir == "" || fromDir == toDir {
@@ -870,15 +895,9 @@ func testImpactMap(cf *initproj.ContextFile, sf *initproj.SymbolsFile, targetDir
 			tagImporter(dirOf(cleanRepoPath(e.FromFile)), dirOf(cleanRepoPath(e.ToFile)))
 		}
 	}
-	relevant := map[string]bool{}
-	for d := range targetSet {
-		relevant[d] = true
-	}
-	for d := range importerSet {
-		relevant[d] = true
-	}
-	testFilesSet := map[string]bool{}
+
 	goDirSet := map[string]bool{}
+	testsByDir := map[string][]string{}
 	for _, f := range cf.Files {
 		p := cleanRepoPath(f.Path)
 		if !strings.HasSuffix(p, ".go") || isNoisePath(p) {
@@ -886,22 +905,89 @@ func testImpactMap(cf *initproj.ContextFile, sf *initproj.SymbolsFile, targetDir
 		}
 		d := dirOf(p)
 		goDirSet[d] = true
-		if strings.HasSuffix(p, "_test.go") && relevant[d] {
-			testFilesSet[p] = true
+		if strings.HasSuffix(p, "_test.go") {
+			testsByDir[d] = append(testsByDir[d], p)
 		}
 	}
-	testFiles := make([]string, 0, len(testFilesSet))
-	for f := range testFilesSet {
-		testFiles = append(testFiles, f)
+	for d := range testsByDir {
+		sort.Strings(testsByDir[d])
 	}
-	sort.Strings(testFiles)
+	sort.SliceStable(targetList, func(i, j int) bool {
+		hi := len(testsByDir[targetList[i]]) > 0
+		hj := len(testsByDir[targetList[j]]) > 0
+		if hi != hj {
+			return hi
+		}
+		return targetList[i] < targetList[j]
+	})
+
+	var importers []string
+	for d := range importerSet {
+		importers = append(importers, d)
+	}
+	sort.Slice(importers, func(i, j int) bool {
+		di, pi := dirCloseness(importers[i], targetList)
+		dj, pj := dirCloseness(importers[j], targetList)
+		if di != dj {
+			return di < dj
+		}
+		if pi != pj {
+			return pi > pj
+		}
+		return importers[i] < importers[j]
+	})
+	if len(importers) > maxDirectImporters {
+		importers = importers[:maxDirectImporters]
+	}
+
+	var orderedDirs []string
+	seenDir := map[string]bool{}
+	for _, d := range targetList {
+		if !seenDir[d] {
+			seenDir[d] = true
+			orderedDirs = append(orderedDirs, d)
+		}
+	}
+	for _, d := range importers {
+		if !seenDir[d] {
+			seenDir[d] = true
+			orderedDirs = append(orderedDirs, d)
+		}
+	}
+
+	var testFiles []string
+	seenTest := map[string]bool{}
+	for _, d := range orderedDirs {
+		for _, f := range testsByDir[d] {
+			if seenTest[f] {
+				continue
+			}
+			seenTest[f] = true
+			testFiles = append(testFiles, f)
+			if len(testFiles) >= maxTestImpactFiles {
+				break
+			}
+		}
+		if len(testFiles) >= maxTestImpactFiles {
+			break
+		}
+	}
+
 	var pkgDirs []string
-	for d := range relevant {
-		if goDirSet[d] || hasDirOf(testFiles, d) {
+	seenPkg := map[string]bool{}
+	for _, d := range orderedDirs {
+		if len(pkgDirs) >= maxTestImpactPackages {
+			break
+		}
+		if seenPkg[d] {
+			continue
+		}
+		if goDirSet[d] || len(testsByDir[d]) > 0 {
+			seenPkg[d] = true
 			pkgDirs = append(pkgDirs, d)
 		}
 	}
-	sort.Strings(pkgDirs)
+
 	var lines []string
 	if len(testFiles) > 0 {
 		lines = append(lines, "test files: "+strings.Join(testFiles, ", "))
@@ -909,18 +995,89 @@ func testImpactMap(cf *initproj.ContextFile, sf *initproj.SymbolsFile, targetDir
 		lines = append(lines, "test files: (none found for localized packages)")
 	}
 	lines = append(lines, "test packages: "+joinGoTestPkgs(pkgDirs))
-	if len(importerSet) > 0 {
-		var imps []string
-		for d := range importerSet {
-			imps = append(imps, d)
-		}
-		sort.Strings(imps)
-		lines = append(lines, "direct importers: "+joinGoTestPkgs(imps))
+	if len(importers) > 0 {
+		lines = append(lines, "direct importers: "+joinGoTestPkgs(importers))
 	}
 	if len(lines) > maxLines {
 		lines = lines[:maxLines]
 	}
 	return lines
+}
+
+func dirCloseness(dir string, targets []string) (int, int) {
+	bestDist := math.MaxInt
+	bestShared := 0
+	for _, target := range targets {
+		dist, shared := dirTreeDistance(dir, target)
+		if dist < bestDist || (dist == bestDist && shared > bestShared) {
+			bestDist = dist
+			bestShared = shared
+		}
+	}
+	if bestDist == math.MaxInt {
+		return math.MaxInt, 0
+	}
+	return bestDist, bestShared
+}
+
+func dirTreeDistance(a, b string) (int, int) {
+	as := pathSegments(a)
+	bs := pathSegments(b)
+	common := 0
+	for common < len(as) && common < len(bs) && as[common] == bs[common] {
+		common++
+	}
+	dist := len(as) + len(bs) - 2*common
+	return dist, common
+}
+
+func pathSegments(dir string) []string {
+	dir = strings.Trim(cleanRepoPath(dir), "/")
+	if dir == "" {
+		return nil
+	}
+	return strings.Split(dir, "/")
+}
+
+func passesFlatD1Gate(slices []Slice) bool {
+	if len(slices) < 2 {
+		return true
+	}
+	parallelIDs := map[string]bool{}
+	stage0Parallel := 0
+	for _, s := range slices {
+		if s.Stage > 1 {
+			return false
+		}
+		switch s.Role {
+		case "hub":
+			return false
+		case "parallel":
+			if s.Stage != 0 {
+				return false
+			}
+			parallelIDs[s.ID] = true
+			stage0Parallel++
+		case "out-hub":
+			if s.Stage != 1 {
+				return false
+			}
+		}
+	}
+	if stage0Parallel < 2 {
+		return false
+	}
+	for _, s := range slices {
+		if s.Role != "parallel" {
+			continue
+		}
+		for _, dep := range s.Deps {
+			if parallelIDs[dep] {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func hasDirOf(files []string, dir string) bool {
