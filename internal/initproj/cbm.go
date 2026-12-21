@@ -80,6 +80,21 @@ func cbmChildEnv(cacheDir string) []string {
 	return append(env, "CBM_CACHE_DIR="+cacheDir)
 }
 
+// cleanupCBMCache removes CBM's SQLite index files (and WAL/SHM sidecars) once
+// their data has been extracted into .cc JSON, unless CC_KEEP_CBM_DB=1.
+func cleanupCBMCache(cacheDir string) {
+	if os.Getenv("CC_KEEP_CBM_DB") == "1" {
+		return
+	}
+	for _, pattern := range []string{"*.db", "*.db-wal", "*.db-shm"} {
+		matches, _ := filepath.Glob(filepath.Join(cacheDir, pattern))
+		for _, p := range matches {
+			_ = os.Remove(p)
+		}
+	}
+	_ = os.Remove(cacheDir) // only removes it if empty
+}
+
 // parseActiveCacheDir extracts the active daemon cache path from CBM's
 // account-daemon cache mismatch error:
 // "active account daemon uses a different cache directory (active cache <DIR>; requested cache ...)"
@@ -153,6 +168,7 @@ func cbmFetch(ctx context.Context, bin, root, cacheDir string, scan *ScanResult)
 	if active != "" && filepath.Clean(active) != filepath.Clean(cache) {
 		retryRes, retryErr := cbmFetchWithCache(ctx, bin, abs, active, scan)
 		if retryErr == nil {
+			cleanupCBMCache(cache)
 			os.Remove(cache) // only removes it if empty
 			return retryRes, nil
 		}
@@ -166,6 +182,10 @@ func cbmFetch(ctx context.Context, bin, root, cacheDir string, scan *ScanResult)
 		}
 		if dbPath := findCBMDB(ctx, dir, "", abs); dbPath != "" {
 			if dbRes, dbErr := readCBMSQLite(ctx, dbPath, scan, true); dbErr == nil && len(dbRes.Edges) > 0 {
+				cleanupCBMCache(cache)
+				if dir != cache {
+					cleanupCBMCache(dir)
+				}
 				return dbRes, nil
 			}
 		}
@@ -173,7 +193,7 @@ func cbmFetch(ctx context.Context, bin, root, cacheDir string, scan *ScanResult)
 	return cbmResult{}, err
 }
 
-func cbmFetchWithCache(ctx context.Context, bin, abs, cache string, scan *ScanResult) (cbmResult, error) {
+func cbmFetchWithCache(ctx context.Context, bin, abs, cache string, scan *ScanResult) (res cbmResult, err error) {
 	if err := os.MkdirAll(cache, 0o700); err != nil {
 		return cbmResult{}, err
 	}
@@ -189,6 +209,11 @@ func cbmFetchWithCache(ctx context.Context, bin, abs, cache string, scan *ScanRe
 	if err != nil {
 		return cbmResult{}, stderr.wrap(err)
 	}
+	defer func() {
+		if err == nil {
+			cleanupCBMCache(cache)
+		}
+	}()
 	defer cs.Close()
 
 	var idx struct {
@@ -215,7 +240,7 @@ func cbmFetchWithCache(ctx context.Context, bin, abs, cache string, scan *ScanRe
 	if err != nil {
 		return cbmResult{}, stderr.wrap(err)
 	}
-	res := cbmResult{Edges: mapCBMEdges(scan, edgeRows)}
+	res = cbmResult{Edges: mapCBMEdges(scan, edgeRows)}
 
 	// Fallback: read symbols and CALLS/TESTS/FILE_CHANGES_WITH edges from SQLite
 	// if the direct read above failed before producing them.

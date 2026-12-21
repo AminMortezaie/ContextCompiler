@@ -142,6 +142,7 @@ func TestMapCBMEdges(t *testing.T) {
 
 func TestRunUsesResolvedCBM(t *testing.T) {
 	// Run with zero CBM options is what `cc do` and `cc mcp` use.
+	t.Setenv("CC_KEEP_CBM_DB", "")
 	useFakeCBM(t, "rows")
 	opts := Options{Out: t.TempDir(), Log: t.TempDir() + "/log.jsonl", NoSummarize: true}
 	if err := Run(context.Background(), "testdata/repo1", opts); err != nil {
@@ -154,8 +155,8 @@ func TestRunUsesResolvedCBM(t *testing.T) {
 	if cf.GraphBackend != "codebase-memory-mcp" || len(cf.Edges) != 5 {
 		t.Fatalf("graph_backend = %q, edges = %d", cf.GraphBackend, len(cf.Edges))
 	}
-	if fi, err := os.Stat(filepath.Join(opts.Out, "cbm")); err != nil || fi.Mode().Perm() != 0o700 {
-		t.Fatalf("cbm cache dir: %v %v", fi, err)
+	if _, err := os.Stat(filepath.Join(opts.Out, "cbm")); !os.IsNotExist(err) {
+		t.Fatalf("cbm cache dir left behind: %v", err)
 	}
 
 	opts.NoCBM = true // -cbm "" beats CC_CBM_BIN
@@ -196,6 +197,7 @@ func TestRunFallsBack(t *testing.T) {
 }
 
 func TestCBMFetchWithCacheReadsFileEdgesFromSQLite(t *testing.T) {
+	t.Setenv("CC_KEEP_CBM_DB", "")
 	dir := t.TempDir()
 	cacheDir := filepath.Join(dir, ".cc", "cbm")
 	createTestCBMDB(t, filepath.Join(cacheDir, "demo.db"), dir)
@@ -221,6 +223,53 @@ func TestCBMFetchWithCacheReadsFileEdgesFromSQLite(t *testing.T) {
 		if !got[want] {
 			t.Fatalf("missing SQLite file edge %s in %v", want, got)
 		}
+	}
+	if _, err := os.Stat(filepath.Join(cacheDir, "demo.db")); !os.IsNotExist(err) {
+		t.Fatalf("cbm db left after fetch: %v", err)
+	}
+}
+
+func TestCleanupCBMCache(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		keep bool
+	}{
+		{"default", false},
+		{"keep", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.keep {
+				t.Setenv("CC_KEEP_CBM_DB", "1")
+			} else {
+				t.Setenv("CC_KEEP_CBM_DB", "")
+			}
+			dir := filepath.Join(t.TempDir(), "cbm")
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			names := []string{"demo.db", "demo.db-wal", "demo.db-shm"}
+			for _, name := range names {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cleanupCBMCache(dir)
+			for _, name := range names {
+				_, err := os.Stat(filepath.Join(dir, name))
+				if tc.keep {
+					if err != nil {
+						t.Fatalf("%s should be preserved: %v", name, err)
+					}
+				} else if !os.IsNotExist(err) {
+					t.Fatalf("%s should be removed: %v", name, err)
+				}
+			}
+			if !tc.keep {
+				if _, err := os.Stat(dir); !os.IsNotExist(err) {
+					t.Fatalf("empty cache dir should be removed: %v", err)
+				}
+			}
+		})
 	}
 }
 
@@ -287,7 +336,7 @@ func TestCBMEdgesRealBinary(t *testing.T) {
 	if err != nil || cf.GraphBackend != "codebase-memory-mcp" {
 		t.Fatalf("graph_backend = %v, %v", cf, err)
 	}
-	if dbs, _ := filepath.Glob(filepath.Join(opts.Out, "cbm", "*.db")); len(dbs) == 0 {
-		t.Fatalf("no *.db under %s/cbm", opts.Out)
+	if dbs, _ := filepath.Glob(filepath.Join(opts.Out, "cbm", "*.db")); len(dbs) != 0 {
+		t.Fatalf("*.db left under %s/cbm: %v", opts.Out, dbs)
 	}
 }
