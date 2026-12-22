@@ -16,6 +16,9 @@ import (
 
 // CommandPlan implements `cc plan`.
 func CommandPlan(args []string, stdout, stderr io.Writer) int {
+	if !hasLegacyPlanFlag(args) {
+		return CommandPlanGraph(args, stdout, stderr)
+	}
 	return commandPlan(args, stdout, stderr, nil)
 }
 
@@ -155,8 +158,12 @@ func defaultProject(dir string) string {
 	return filepath.Base(abs)
 }
 
-// CommandRun implements `cc run`.
+// CommandRun implements `cc run`, dispatching PlanDAG worktree execution or
+// the legacy spec runner.
 func CommandRun(args []string, stdout, stderr io.Writer) int {
+	if isDAGRun(args) {
+		return CommandRunDAG(args, stdout, stderr)
+	}
 	return commandRun(args, stdout, stderr, nil)
 }
 
