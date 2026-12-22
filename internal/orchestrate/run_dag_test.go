@@ -175,6 +175,60 @@ printf 'oops\n' > "$CC_WORKTREE/outside.txt"
 	}
 }
 
+func TestRunDAGAuditorVetoRetriesOnCleanEscalatedWorktree(t *testing.T) {
+	repo, base := initTestRepo(t)
+	state := t.TempDir()
+	t.Setenv("RETRY_STATE", state)
+	script := writeScript(t, t.TempDir(), "worker.sh", `#!/bin/sh
+set -eu
+if [ ! -f "$RETRY_STATE/first-done" ]; then
+  printf 'first\n' > "$CC_WORKTREE/a.txt"
+  printf 'oops\n' > "$CC_WORKTREE/outside.txt"
+  : > "$RETRY_STATE/first-done"
+  exit 0
+fi
+[ "${CC_ESCALATE:-}" = "1" ] || { echo "CC_ESCALATE missing" >&2; exit 1; }
+[ -n "${CC_VETO_REASON:-}" ] || { echo "CC_VETO_REASON missing" >&2; exit 1; }
+[ ! -e "$CC_WORKTREE/outside.txt" ] || { echo "stale out-of-scope file leaked into retry" >&2; exit 1; }
+[ "$(cat "$CC_WORKTREE/a.txt")" = "base a" ] || { echo "assigned file not reset" >&2; exit 1; }
+printf '%s\n' "$CC_VETO_REASON" > "$RETRY_STATE/reason"
+printf 'fixed\n' > "$CC_WORKTREE/a.txt"
+`)
+	plan := &PlanDAG{
+		Version: "0.2", Task: "scope retry", BaseSHA: base,
+		Slices: []Slice{{ID: "s1", Stage: 0, Files: []string{"a.txt"}, Brief: Brief{TestCmd: "grep -q fixed a.txt"}}},
+	}
+	report, err := RunDAG(context.Background(), plan, RunDAGOptions{
+		Repo: repo, RunID: "scope-retry", WorkerCmd: "sh " + script, Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Status != "pass" || report.Merged != 1 || report.Vetoed != 0 {
+		t.Fatalf("report=%+v receipts=%+v", report, report.Receipts)
+	}
+	r := report.Receipts[0]
+	if !r.Approved || r.Verdict != "pass" {
+		t.Fatalf("receipt=%+v", r)
+	}
+	if got, _ := os.ReadFile(filepath.Join(repo, "a.txt")); string(got) != "fixed\n" {
+		t.Fatalf("a.txt=%q", got)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "outside.txt")); !os.IsNotExist(err) {
+		t.Fatalf("out-of-scope file merged: %v", err)
+	}
+	reason, err := os.ReadFile(filepath.Join(state, "reason"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(reason), "outside.txt") {
+		t.Fatalf("CC_VETO_REASON=%q, want out-of-scope reason", reason)
+	}
+	if dirtyWorktree(repo) {
+		t.Fatal("repository left dirty")
+	}
+}
+
 func TestRunDAGSingleRoleAllowsOutOfScopeEdit(t *testing.T) {
 	repo, base := initTestRepo(t)
 	script := writeScript(t, t.TempDir(), "worker.sh", `#!/bin/sh

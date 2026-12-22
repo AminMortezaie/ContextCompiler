@@ -57,6 +57,7 @@ type RunDAGOptions struct {
 	FallbackCmd      string
 	Timeout          time.Duration
 	MaxParallel      int
+	Retries          int
 	InPlace          bool
 	AllowNewTests    bool
 	SharedPrefix     string
@@ -314,27 +315,43 @@ func executeSlice(ctx context.Context, repo, runID, runDir, baseSHA string, sl S
 		}
 	}
 
+	retries := opts.Retries
+	if retries < 1 {
+		retries = 1
+	}
 	attemptCmd := opts.WorkerCmd
 	attemptBranch := branch
+	escalate := false
+	vetoReason := ""
 	var lastReceipt AuditReceipt
-	for attempt := 0; attempt < 2; attempt++ {
-		if attempt == 1 {
-			if strings.TrimSpace(opts.FallbackCmd) == "" {
-				break
+	for attempt := 0; attempt <= retries; attempt++ {
+		addFreshWorktree := attempt == 0
+		if attempt > 0 {
+			escalate = true
+			vetoReason = conciseVetoReason(lastReceipt)
+			if attempt == 1 && strings.TrimSpace(opts.FallbackCmd) != "" {
+				attemptCmd = opts.FallbackCmd
+				attemptBranch = branch + "-fallback"
+				removeWorktree(repo, wtPath, gitMu)
+				addFreshWorktree = true
+			} else if err := resetWorktree(wtPath); err != nil {
+				return sliceExecResult{
+					receipt: failedReceipt(runID, baseSHA, sl, "worktree", "reset before retry: "+err.Error()),
+					branch:  attemptBranch,
+				}
 			}
-			attemptCmd = opts.FallbackCmd
-			attemptBranch = branch + "-fallback"
-			removeWorktree(repo, wtPath, gitMu)
 		}
-		if err := addWorktree(repo, wtPath, attemptBranch, baseSHA, gitMu); err != nil {
-			return sliceExecResult{
-				receipt: failedReceipt(runID, baseSHA, sl, "worktree", err.Error()),
-				branch:  attemptBranch,
+		if addFreshWorktree {
+			if err := addWorktree(repo, wtPath, attemptBranch, baseSHA, gitMu); err != nil {
+				return sliceExecResult{
+					receipt: failedReceipt(runID, baseSHA, sl, "worktree", err.Error()),
+					branch:  attemptBranch,
+				}
 			}
 		}
 		repairAttempted := false
 		for {
-			workerRes := runShell(ctx, attemptCmd, wtPath, timeout, workerEnv(wtPath, briefPath, sl, opts.sharedPrefixFile))
+			workerRes := runShell(ctx, attemptCmd, wtPath, timeout, workerEnv(wtPath, briefPath, sl, opts.sharedPrefixFile, escalate, vetoReason))
 			if workerRes.TimedOut || workerRes.ExitCode != 0 {
 				detail := fmt.Sprintf("worker exit=%d timeout=%v", workerRes.ExitCode, workerRes.TimedOut)
 				if workerRes.Err != nil {
@@ -384,15 +401,45 @@ func executeSlice(ctx context.Context, repo, runID, runDir, baseSHA string, sl S
 		if lastReceipt.Approved {
 			return sliceExecResult{receipt: lastReceipt, branch: attemptBranch}
 		}
-		if attempt == 0 && strings.TrimSpace(opts.FallbackCmd) != "" {
-			continue
-		}
-		return sliceExecResult{receipt: lastReceipt, branch: attemptBranch}
 	}
 	if lastReceipt.SliceID != "" {
 		return sliceExecResult{receipt: lastReceipt, branch: attemptBranch}
 	}
 	return sliceExecResult{receipt: failedReceipt(runID, baseSHA, sl, "worker", "all worker attempts failed"), branch: attemptBranch}
+}
+
+func resetWorktree(wtPath string) error {
+	if _, err := os.Stat(wtPath); err != nil {
+		return err
+	}
+	if out, err := gitCombined(wtPath, "checkout", "--", "."); err != nil {
+		return fmt.Errorf("git checkout: %v: %s", err, strings.TrimSpace(out))
+	}
+	if out, err := gitCombined(wtPath, "clean", "-fd"); err != nil {
+		return fmt.Errorf("git clean: %v: %s", err, strings.TrimSpace(out))
+	}
+	return nil
+}
+
+func conciseVetoReason(r AuditReceipt) string {
+	for _, c := range r.Checks {
+		if c.OK {
+			continue
+		}
+		detail := strings.Join(strings.Fields(c.Detail), " ")
+		if detail == "" {
+			continue
+		}
+		const maxLen = 240
+		if len(detail) > maxLen {
+			detail = detail[:maxLen]
+		}
+		return detail
+	}
+	if strings.TrimSpace(r.Verdict) != "" {
+		return r.Verdict
+	}
+	return "auditor veto"
 }
 
 func writeBriefFile(path string, brief Brief) error {
@@ -760,8 +807,10 @@ func missingDeps(sl Slice, merged map[string]bool) []string {
 	return missing
 }
 
-func workerEnv(wtPath, briefPath string, sl Slice, sharedPrefixFile string) []string {
+func workerEnv(wtPath, briefPath string, sl Slice, sharedPrefixFile string, escalate bool, vetoReason string) []string {
 	env := os.Environ()
+	env = unsetEnv(env, "CC_ESCALATE")
+	env = unsetEnv(env, "CC_VETO_REASON")
 	env = setEnv(env, "CC_SLICE_ID", sl.ID)
 	env = setEnv(env, "CC_SLICE_BRIEF", briefPath)
 	env = setEnv(env, "CC_WORKTREE", wtPath)
@@ -769,7 +818,22 @@ func workerEnv(wtPath, briefPath string, sl Slice, sharedPrefixFile string) []st
 	if sharedPrefixFile != "" {
 		env = setEnv(env, "CC_SHARED_PREFIX_FILE", sharedPrefixFile)
 	}
+	if escalate {
+		env = setEnv(env, "CC_ESCALATE", "1")
+		env = setEnv(env, "CC_VETO_REASON", vetoReason)
+	}
 	return env
+}
+
+func unsetEnv(base []string, key string) []string {
+	out := base[:0:0]
+	prefix := key + "="
+	for _, e := range base {
+		if !strings.HasPrefix(e, prefix) {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 func runShell(ctx context.Context, command, dir string, timeout time.Duration, env []string) shellResult {
@@ -954,6 +1018,7 @@ func CommandRunDAG(args []string, stdout, stderr io.Writer) int {
 	timeout := fs.Duration("timeout", 5*time.Minute, "per-slice worker/auditor timeout")
 	maxParallel := fs.Int("max-parallel", 0, "maximum concurrent slices per stage")
 	jobs := fs.Int("jobs", 0, "alias for --max-parallel")
+	retries := fs.Int("retries", 1, "auditor-veto retries per slice (minimum 1)")
 	worktrees := fs.String("worktrees", ".cc/worktrees", "worktree root (relative to repo)")
 	inPlace := fs.Bool("in-place", false, "merge into the current branch instead of cc-run/<run-id>")
 	allowNewTests := fs.Bool("allow-new-tests", false, "permit *_test.go additions in an assigned package")
@@ -982,6 +1047,9 @@ func CommandRunDAG(args []string, stdout, stderr io.Writer) int {
 	}
 	if *jobs > 0 {
 		*maxParallel = *jobs
+	}
+	if *retries < 1 {
+		*retries = 1
 	}
 	pPath := strings.TrimSpace(*planPath)
 	if taskText != "" && pPath == "" {
@@ -1018,6 +1086,7 @@ func CommandRunDAG(args []string, stdout, stderr io.Writer) int {
 		FallbackCmd:   *fallbackCmd,
 		Timeout:       *timeout,
 		MaxParallel:   *maxParallel,
+		Retries:       *retries,
 		InPlace:       *inPlace,
 		AllowNewTests: *allowNewTests,
 		SharedPrefix:  plan.SharedPrefix,
@@ -1039,7 +1108,7 @@ func CommandRunDAG(args []string, stdout, stderr io.Writer) int {
 func isDAGRun(args []string) bool {
 	newFlags := map[string]bool{
 		"task": true, "repo": true, "jobs": true, "max-parallel": true,
-		"worktrees": true, "worker-cmd": true, "fallback-cmd": true,
+		"retries": true, "worktrees": true, "worker-cmd": true, "fallback-cmd": true,
 		"in-place": true, "allow-new-tests": true,
 	}
 	for i := 0; i < len(args); i++ {
@@ -1097,6 +1166,7 @@ func reorderRunArgs(args []string) []string {
 		"-timeout": true, "--timeout": true,
 		"-max-parallel": true, "--max-parallel": true,
 		"-jobs": true, "--jobs": true,
+		"-retries": true, "--retries": true,
 		"-worktrees": true, "--worktrees": true,
 	}
 	flags := make([]string, 0, len(args))
