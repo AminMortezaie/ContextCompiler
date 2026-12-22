@@ -69,7 +69,7 @@ usage:
   cc plan [flags]      partition .cc/context.json into a disjoint PlanDAG
   cc run [flags]       execute a PlanDAG in isolated worktrees (or legacy plan)
   cc do [flags] <task> init-if-stale, compile, plan, run, report cost/savings
-  cc mcp               serve init, compile, spec, plan, log, report over stdio MCP
+  cc mcp [--readonly]  serve MCP tools over stdio (--readonly: discovery tools only)
 
 Run "cc <command> -h" for flags.
 `)
