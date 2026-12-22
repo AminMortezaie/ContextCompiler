@@ -116,15 +116,6 @@ func schema(props map[string]any, required ...string) map[string]any {
 	return s
 }
 
-func knownTool(name string) bool {
-	for _, t := range Tools {
-		if t.Name == name {
-			return true
-		}
-	}
-	return false
-}
-
 func callTool(name string, args map[string]any, stdout, stderr *bytes.Buffer) int {
 	switch name {
 	case "cc_init":
@@ -218,6 +209,12 @@ func callTool(name string, args map[string]any, stdout, stderr *bytes.Buffer) in
 		argv = strFlag(argv, args, "baseline_model", "--baseline-model")
 		argv = boolFlag(argv, args, "json", "--json")
 		return fieldreport.Command(argv, stdout, stderr)
+	case "cc_search":
+		return searchTool(args, stdout, stderr)
+	case "cc_outline":
+		return outlineTool(args, stdout, stderr)
+	case "cc_impact":
+		return impactTool(args, stdout, stderr)
 	}
 	fmt.Fprintf(stderr, "cc mcp: unknown tool %s\n", name)
 	return 2

@@ -12,10 +12,34 @@ import (
 const maxLine = 4 << 20
 
 // Server handles newline-delimited JSON-RPC 2.0 messages.
-type Server struct{}
+type Server struct {
+	readonly bool
+}
 
-// NewServer returns a ready MCP server.
+// NewServer returns a ready MCP server with the full tool catalogue.
 func NewServer() *Server { return &Server{} }
+
+// NewServerWithReadonly returns a server that exposes only read-only discovery tools when readonly is true.
+func NewServerWithReadonly(readonly bool) *Server { return &Server{readonly: readonly} }
+
+func (s *Server) toolList() []ToolDef {
+	if s.readonly {
+		return ReadonlyTools
+	}
+	out := make([]ToolDef, 0, len(Tools)+len(ReadonlyTools))
+	out = append(out, Tools...)
+	out = append(out, ReadonlyTools...)
+	return out
+}
+
+func (s *Server) knownTool(name string) bool {
+	for _, t := range s.toolList() {
+		if t.Name == name {
+			return true
+		}
+	}
+	return false
+}
 
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -125,7 +149,7 @@ func (s *Server) HandleLine(line []byte) any {
 	case "ping":
 		return resultResponse(req.ID, map[string]any{})
 	case "tools/list":
-		return resultResponse(req.ID, map[string]any{"tools": Tools})
+		return resultResponse(req.ID, map[string]any{"tools": s.toolList()})
 	case "tools/call":
 		return s.call(req)
 	default:
@@ -144,7 +168,7 @@ func (s *Server) call(req rpcRequest) any {
 	if params.Name == "" {
 		return errorResponse(req.ID, -32602, "missing tool name")
 	}
-	if !knownTool(params.Name) {
+	if !s.knownTool(params.Name) {
 		return errorResponse(req.ID, -32602, fmt.Sprintf("unknown tool: %s", params.Name))
 	}
 
@@ -159,8 +183,12 @@ func (s *Server) call(req rpcRequest) any {
 			"isError": true,
 		})
 	}
+	text := stdout.String()
+	if isReadonlyTool(params.Name) {
+		text = capReadonlyOutput(text)
+	}
 	return resultResponse(req.ID, map[string]any{
-		"content": []map[string]any{{"type": "text", "text": stdout.String()}},
+		"content": []map[string]any{{"type": "text", "text": text}},
 	})
 }
 
