@@ -27,7 +27,8 @@ type chatRequest struct {
 
 type chatResponse struct {
 	Choices []struct {
-		Message struct {
+		FinishReason string `json:"finish_reason"`
+		Message      struct {
 			Content json.RawMessage `json:"content"`
 		} `json:"message"`
 	} `json:"choices"`
@@ -37,6 +38,9 @@ type chatResponse struct {
 		PromptTokensDetails *struct {
 			CachedTokens int `json:"cached_tokens"`
 		} `json:"prompt_tokens_details"`
+		CompletionTokensDetails *struct {
+			ReasoningTokens int `json:"reasoning_tokens"`
+		} `json:"completion_tokens_details"`
 		CachedTokens int `json:"cached_tokens"`
 	} `json:"usage"`
 	Error *struct {
@@ -90,7 +94,7 @@ func CallAdvisor(ctx context.Context, baseURL, apiKey, model, system, prompt, se
 			{Role: "user", Content: prompt},
 		},
 		Temperature: 0,
-		MaxTokens:   1600,
+		MaxTokens:   8192,
 		Stream:      false,
 	}
 	body, err := json.Marshal(bodyObj)
@@ -126,10 +130,12 @@ func CallAdvisor(ctx context.Context, baseURL, apiKey, model, system, prompt, se
 		return AdvisorResult{}, fmt.Errorf("advisor API: %s", parsed.Error.Message)
 	}
 	text := ""
+	finishReason := ""
 	if len(parsed.Choices) > 0 {
 		text = decodeContent(parsed.Choices[0].Message.Content)
+		finishReason = parsed.Choices[0].FinishReason
 	}
-	u := AdvisorUsage{Model: model, Endpoint: baseURL, CallCount: 1, Success: true}
+	u := AdvisorUsage{Model: model, Endpoint: baseURL, CallCount: 1, Success: true, FinishReason: finishReason}
 	if parsed.Usage != nil {
 		promptTok := parsed.Usage.PromptTokens
 		cached := parsed.Usage.CachedTokens
@@ -145,7 +151,14 @@ func CallAdvisor(ctx context.Context, baseURL, apiKey, model, system, prompt, se
 		u.InputTokens = promptTok - cached
 		u.CachedTokens = cached
 		u.OutputTokens = parsed.Usage.CompletionTokens
+		if parsed.Usage.CompletionTokensDetails != nil {
+			u.ReasoningTokens = parsed.Usage.CompletionTokensDetails.ReasoningTokens
+		}
 		u.TotalTokens = promptTok + parsed.Usage.CompletionTokens
+	}
+	if finishReason == "length" {
+		u.Success = false
+		return AdvisorResult{Text: text, Usage: u}, fmt.Errorf("advisor response truncated: finish_reason=length (output_tokens=%d, reasoning_tokens=%d)", u.OutputTokens, u.ReasoningTokens)
 	}
 	return AdvisorResult{Text: text, Usage: u}, nil
 }

@@ -36,19 +36,21 @@ type Condition struct {
 
 // AdvisorUsage records the single contract-compilation LLM call.
 type AdvisorUsage struct {
-	Model        string  `json:"model"`
-	Endpoint     string  `json:"endpoint,omitempty"`
-	CallCount    int     `json:"call_count"`
-	Success      bool    `json:"success"`
-	InputTokens  int     `json:"input_tokens"`
-	CachedTokens int     `json:"cached_tokens"`
-	OutputTokens int     `json:"output_tokens"`
-	TotalTokens  int     `json:"total_tokens"`
-	CostUSD      float64 `json:"cost_usd"`
-	CacheHit     bool    `json:"cache_hit,omitempty"`
-	Error        string  `json:"error,omitempty"`
-	CreatedAt    string  `json:"created_at,omitempty"`
-	IssueHash    string  `json:"issue_hash,omitempty"`
+	Model           string  `json:"model"`
+	Endpoint        string  `json:"endpoint,omitempty"`
+	CallCount       int     `json:"call_count"`
+	Success         bool    `json:"success"`
+	InputTokens     int     `json:"input_tokens"`
+	CachedTokens    int     `json:"cached_tokens"`
+	OutputTokens    int     `json:"output_tokens"`
+	ReasoningTokens int     `json:"reasoning_tokens"`
+	FinishReason    string  `json:"finish_reason"`
+	TotalTokens     int     `json:"total_tokens"`
+	CostUSD         float64 `json:"cost_usd"`
+	CacheHit        bool    `json:"cache_hit,omitempty"`
+	Error           string  `json:"error,omitempty"`
+	CreatedAt       string  `json:"created_at,omitempty"`
+	IssueHash       string  `json:"issue_hash,omitempty"`
 }
 
 // Contract is the compact task-specific evidence contract.
