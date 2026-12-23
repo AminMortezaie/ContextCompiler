@@ -54,6 +54,11 @@ type AdvisorResult struct {
 	Usage AdvisorUsage
 }
 
+// AdvisorEndpoint returns the advisor base URL and API key from the environment.
+func AdvisorEndpoint() (baseURL, apiKey string) {
+	return resolveBaseURL(""), resolveAPIKey("")
+}
+
 func resolveAPIKey(explicit string) string {
 	if explicit != "" {
 		return explicit

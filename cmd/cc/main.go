@@ -11,6 +11,7 @@ import (
 	"github.com/aminmortezaie/contextcompiler/internal/fieldlog"
 	"github.com/aminmortezaie/contextcompiler/internal/fieldreport"
 	"github.com/aminmortezaie/contextcompiler/internal/initproj"
+	"github.com/aminmortezaie/contextcompiler/internal/liveplan"
 	"github.com/aminmortezaie/contextcompiler/internal/mcp"
 	"github.com/aminmortezaie/contextcompiler/internal/orchestrate"
 	"github.com/aminmortezaie/contextcompiler/internal/speccmd"
@@ -49,6 +50,8 @@ func run(args []string) int {
 		return mcp.Command(args[1:], os.Stdout, os.Stderr)
 	case "ecloop":
 		return ecloop.Command(args[1:], os.Stdout, os.Stderr)
+	case "liveplan":
+		return liveplan.Command(args[1:], os.Stdout, os.Stderr)
 	case "help", "-h", "--help":
 		usage(os.Stdout)
 		return 0
@@ -74,6 +77,7 @@ usage:
   cc do [flags] <task> init-if-stale, compile, plan, run, report cost/savings
   cc mcp [--readonly]  serve MCP tools over stdio (--readonly: discovery tools only)
   cc ecloop <compile|contract|gate|observe|settle> [flags]  evidence contract + gate state (JSON)
+  cc liveplan <init|step|observe|turn|settle> [flags]  LivePlan drift monitor + advisor (JSON)
 
 Run "cc <command> -h" for flags.
 `)
