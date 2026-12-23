@@ -75,9 +75,12 @@ func resolveBaseURL(explicit string) string {
 }
 
 // CallAdvisor performs exactly one chat-completions request and reports usage.
-func CallAdvisor(ctx context.Context, baseURL, apiKey, model, system, prompt string) (AdvisorResult, error) {
+func CallAdvisor(ctx context.Context, baseURL, apiKey, model, system, prompt, sessionID string) (AdvisorResult, error) {
 	if apiKey == "" {
 		return AdvisorResult{}, fmt.Errorf("advisor API key is empty (set OPENCODE_API_KEY or CC_ECLOOP_API_KEY)")
+	}
+	if strings.TrimSpace(sessionID) == "" {
+		sessionID = shortHash(system + "\x00" + prompt)
 	}
 	baseURL = strings.TrimRight(baseURL, "/")
 	bodyObj := chatRequest{
@@ -101,6 +104,7 @@ func CallAdvisor(ctx context.Context, baseURL, apiKey, model, system, prompt str
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("User-Agent", "cc-ecloop/1")
+	req.Header.Set("x-opencode-session", sessionID)
 	client := &http.Client{Timeout: 90 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {

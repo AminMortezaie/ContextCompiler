@@ -157,7 +157,7 @@ func Compile(ctx context.Context, opts CompileOptions) (Contract, error) {
 	}
 
 	prompt := fmt.Sprintf(compileUserTemplate, truncateIssue(opts.Issue, 12000), view.Text)
-	result, callErr := CallAdvisor(ctx, baseURL, apiKey, apiModel, compileSystemPrompt, prompt)
+	result, callErr := CallAdvisor(ctx, baseURL, apiKey, apiModel, compileSystemPrompt, prompt, issueHash)
 	now := time.Now().UTC().Format(time.RFC3339)
 	if callErr != nil {
 		usage := result.Usage
