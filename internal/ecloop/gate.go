@@ -137,7 +137,9 @@ var (
 	mutatingRE     = regexp.MustCompile(`(?i)\b(?:sed|gsed)\b[^;&|]*\s(?:-i|--in-place)\b|\bperl\b[^;&|]*\s-i\b|\b(?:tee|rm|mv|cp|touch|truncate|install|dd|patch|apply_patch)\b|\bgit\s+(?:apply|checkout|restore|mv|rm)\b|\b(?:gofmt|goimports)\b[^;&|]*\s-w\b|\b(?:black|isort)\b|\bruff\s+(?:format|check[^;&|]*--fix)\b|\bprettier\b[^;&|]*--write\b|\beslint\b[^;&|]*--fix\b|\bcargo\s+fmt\b|\*\*\*\s+(?:Update|Add|Delete)\s+File:`)
 	applyPatchRE   = regexp.MustCompile(`(?i)(?:^|[;&|]\s*)(?:git\s+apply|patch|apply_patch)\b`)
 	testCommandRE  = regexp.MustCompile(`(?i)(?:^|[;&|]\s*)(?:go\s+test|go\s+run|cargo\s+test|pytest|python3?\s+-m\s+pytest|npm\s+(?:run\s+)?test|yarn\s+test|pnpm\s+test|make\s+(?:test|check)|gradle\s+test|mvn\s+test|dotnet\s+test|bundle\s+exec\s+rspec|rspec|jest|vitest|phpunit)\b`)
-	readCommandRE  = regexp.MustCompile(`(?i)(?:^|[;&|]\s*)(?:cat|head|tail|sed|grep|rg|ripgrep|less|more|nl|wc|awk|diff|git\s+(?:diff|show|log|blame))\b`)
+	interpreterRE  = regexp.MustCompile(`(?i)(?:^|[\s;&|(])(?:python3?|node|nodejs|ruby|php|perl)\b`)
+	scriptWriteRE  = regexp.MustCompile(`(?i)write_text|write_bytes|\.write\s*\(|open\s*\([^\n]*['"][wax]b?['"]|writeFile(?:Sync)?\s*\(|appendFile(?:Sync)?\s*\(|File\.write\s*\(|file_put_contents\s*\(`)
+	readCommandRE  = regexp.MustCompile(`(?i)(?:^|[;&|]\s*)(?:cat|head|tail|sed|grep|rg|ripgrep|less|more|nl|wc|awk|diff|python3?|git\s+(?:diff|show|log|blame))\b`)
 )
 
 func cleanShellToken(tok string) string {
@@ -233,6 +235,15 @@ func bashChangesSource(command, repo string) (bool, []string) {
 	}
 	if applyPatchRE.MatchString(cmd) {
 		return true, nil
+	}
+	if interpreterRE.MatchString(cmd) && scriptWriteRE.MatchString(cmd) {
+		for _, tok := range shellWordRE.FindAllString(cmd, -1) {
+			if rel := sourceRel(repo, tok); rel != "" {
+				add(rel)
+			}
+		}
+		sort.Strings(targets)
+		return true, targets
 	}
 	if !mutatingRE.MatchString(cmd) {
 		return false, nil
@@ -451,33 +462,6 @@ func existingRepoFile(repo, rel string) bool {
 	return fileExists(repo, rel)
 }
 
-func pathsFromOutput(repo, text string) []string {
-	if strings.TrimSpace(text) == "" {
-		return nil
-	}
-	seen := map[string]bool{}
-	var out []string
-	for _, tok := range shellWordRE.FindAllString(text, -1) {
-		tok = strings.Trim(tok, "\"'():,[]{}")
-		if tok == "" || strings.Contains(tok, ":") && !strings.HasPrefix(tok, "/") {
-			if i := strings.Index(tok, ":"); i > 0 {
-				tok = tok[:i]
-			}
-		}
-		rel := cleanRel(repo, tok)
-		if rel == "" || !existingRepoFile(repo, rel) || seen[rel] {
-			continue
-		}
-		seen[rel] = true
-		out = append(out, rel)
-		if len(out) >= 32 {
-			break
-		}
-	}
-	sort.Strings(out)
-	return out
-}
-
 func applyObserve(repo string, c Contract, s *State, ev ToolEvent) {
 	tool := strings.ToLower(strings.TrimSpace(ev.Tool))
 	pathRel := cleanRel(repo, stringInput(ev.Input, "path", "file_path", "file"))
@@ -498,26 +482,26 @@ func applyObserve(repo string, c Contract, s *State, ev ToolEvent) {
 				satisfyPackage(s, grepPath, "grep:"+pattern)
 			}
 		}
-		for _, rel := range pathsFromOutput(repo, ev.Output) {
-			satisfyFile(s, rel, "grep:"+pattern)
+		if grepPath != "" && existingRepoFile(repo, grepPath) {
+			satisfySymbols(s, ev.Output+"\n"+pattern, "grep:"+pattern)
 		}
-		satisfySymbols(s, ev.Output+"\n"+pattern, "grep:"+pattern)
 	case "bash", "shell", "powershell":
 		command := stringInput(ev.Input, "command", "cmd")
 		changed, targets := bashChangesSource(command, repo)
 		evidence := "bash:" + truncateStr(strings.TrimSpace(command), 80)
 		if readCommandRE.MatchString(command) && !changed {
+			named := false
 			for _, tok := range shellWordRE.FindAllString(command, -1) {
 				rel := cleanRel(repo, tok)
 				if rel != "" && existingRepoFile(repo, rel) {
 					satisfyFile(s, rel, evidence)
+					named = true
 				}
 			}
+			if named {
+				satisfySymbols(s, ev.Output+"\n"+command, evidence)
+			}
 		}
-		for _, rel := range pathsFromOutput(repo, ev.Output) {
-			satisfyFile(s, rel, evidence)
-		}
-		satisfySymbols(s, ev.Output+"\n"+command, evidence)
 		satisfyReproduce(s, command, evidence)
 		if changed && !ev.IsError {
 			for _, rel := range targets {
