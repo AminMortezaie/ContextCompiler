@@ -43,15 +43,15 @@ Return the JSON contract now.`
 
 // CompileOptions controls one task's contract compilation.
 type CompileOptions struct {
-	Repo         string
-	Issue        string
-	StateDir     string
-	Model        string
-	PricingModel string
-	BaseURL      string
-	APIKey       string
-	Pricing      *pricing.Table
-	MaxFiles     int
+	Repo          string
+	Issue         string
+	StateDir      string
+	Model         string
+	PricingModel  string
+	BaseURL       string
+	APIKey        string
+	Pricing       *pricing.Table
+	MaxFiles      int
 	MaxSignatures int
 }
 

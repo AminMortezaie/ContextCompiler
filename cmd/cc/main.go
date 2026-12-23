@@ -7,6 +7,7 @@ import (
 
 	"github.com/aminmortezaie/contextcompiler/internal/compilecmd"
 	"github.com/aminmortezaie/contextcompiler/internal/dotenv"
+	"github.com/aminmortezaie/contextcompiler/internal/ecloop"
 	"github.com/aminmortezaie/contextcompiler/internal/fieldlog"
 	"github.com/aminmortezaie/contextcompiler/internal/fieldreport"
 	"github.com/aminmortezaie/contextcompiler/internal/initproj"
@@ -46,6 +47,8 @@ func run(args []string) int {
 		return orchestrate.CommandDo(args[1:], os.Stdout, os.Stderr)
 	case "mcp":
 		return mcp.Command(args[1:], os.Stdout, os.Stderr)
+	case "ecloop":
+		return ecloop.Command(args[1:], os.Stdout, os.Stderr)
 	case "help", "-h", "--help":
 		usage(os.Stdout)
 		return 0
@@ -70,6 +73,7 @@ usage:
   cc run [flags]       execute a PlanDAG in isolated worktrees (or legacy plan)
   cc do [flags] <task> init-if-stale, compile, plan, run, report cost/savings
   cc mcp [--readonly]  serve MCP tools over stdio (--readonly: discovery tools only)
+  cc ecloop <compile|contract|gate|observe|settle> [flags]  evidence contract + gate state (JSON)
 
 Run "cc <command> -h" for flags.
 `)
