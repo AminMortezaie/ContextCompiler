@@ -340,8 +340,8 @@ func TestReadonlyToolsList(t *testing.T) {
 		t.Fatalf("readonly tools/list no result: %v", msgs[0])
 	}
 	tools := result["tools"].([]any)
-	if len(tools) != 3 {
-		t.Fatalf("readonly tools/list has %d tools, want 3: %v", len(tools), tools)
+	if len(tools) != 4 {
+		t.Fatalf("readonly tools/list has %d tools, want 4: %v", len(tools), tools)
 	}
 	only := map[string]bool{}
 	for _, tool := range tools {

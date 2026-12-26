@@ -17,6 +17,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/aminmortezaie/contextcompiler/internal/rederive"
 )
 
 // ReadonlyTools are the ultra-lean on-demand discovery tools.
@@ -50,6 +52,14 @@ var ReadonlyTools = []ToolDef{
 				"description": "relative file or package directory paths to edit",
 			},
 		}, "paths"),
+	},
+	{
+		Name:        "cc_adrs",
+		Description: "Return the byte-stable fixed-prefix architectural decision cards (.contextcompiler/adrs/) for a repo so prompt caches stay warm. repo_dir defaults to cwd.",
+		InputSchema: schema(map[string]any{
+			"repo_dir": prop("string", "optional repository root (defaults to cwd)"),
+			"budget":   prop("integer", "token budget for ADR prefix (default 1500)"),
+		}),
 	},
 }
 
@@ -731,4 +741,21 @@ func stringsArg(args map[string]any, key string) []string {
 		return []string{a}
 	}
 	return nil
+}
+
+
+func adrsTool(args map[string]any, stdout, stderr io.Writer) int {
+	repoDir := resolveRepoDir(args)
+	budget := intArg(args, "budget", 1500)
+	cp, err := rederive.CompilePrefix(repoDir, budget)
+	if err != nil {
+		fmt.Fprintf(stderr, "cc_adrs: %v\n", err)
+		return 1
+	}
+	if cp.Prefix == "" {
+		_, _ = io.WriteString(stdout, "(no ADRs found in .contextcompiler/adrs/)\n")
+		return 0
+	}
+	_, _ = io.WriteString(stdout, cp.Prefix)
+	return 0
 }

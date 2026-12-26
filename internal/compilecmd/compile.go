@@ -14,6 +14,7 @@ import (
 	"github.com/aminmortezaie/contextcompiler/internal/compiler"
 	"github.com/aminmortezaie/contextcompiler/internal/initproj"
 	"github.com/aminmortezaie/contextcompiler/internal/memory"
+	"github.com/aminmortezaie/contextcompiler/internal/rederive"
 )
 
 // CompileFromFile reads a context.json written by `cc init` and compiles it for task.
@@ -33,7 +34,11 @@ func CompileFromFile(path, task string, budget int) (compiler.Result, error) {
 		opts.Symbols = sf.Symbols
 		opts.SymbolEdges = sf.Edges
 	}
-	return compiler.Compile(cf.Entities, contract, opts), nil
+	res := compiler.Compile(cf.Entities, contract, opts)
+	if cp, aerr := rederive.CompilePrefix(cf.Root, budget/2); aerr == nil && cp.Prefix != "" {
+		res.Context = cp.Prefix + "\n" + res.Context
+	}
+	return res, nil
 }
 
 // Command implements `cc compile`. It returns a process exit code.

@@ -12,6 +12,7 @@ import (
 	"github.com/aminmortezaie/contextcompiler/internal/initproj"
 	"github.com/aminmortezaie/contextcompiler/internal/mcp"
 	"github.com/aminmortezaie/contextcompiler/internal/orchestrate"
+	"github.com/aminmortezaie/contextcompiler/internal/rederive"
 	"github.com/aminmortezaie/contextcompiler/internal/speccmd"
 )
 
@@ -46,6 +47,8 @@ func run(args []string) int {
 		return orchestrate.CommandDo(args[1:], os.Stdout, os.Stderr)
 	case "mcp":
 		return mcp.Command(args[1:], os.Stdout, os.Stderr)
+	case "rederive":
+		return rederive.Command(args[1:], os.Stdout, os.Stderr)
 	case "help", "-h", "--help":
 		usage(os.Stdout)
 		return 0
@@ -70,6 +73,7 @@ usage:
   cc run [flags]       execute a PlanDAG in isolated worktrees (or legacy plan)
   cc do [flags] <task> init-if-stale, compile, plan, run, report cost/savings
   cc mcp [--readonly]  serve MCP tools over stdio (--readonly: discovery tools only)
+  cc rederive <scan|ask|compile> [flags]               blind-spot scan, architectural Q&A, fixed-prefix ADR compiler
 
 Run "cc <command> -h" for flags.
 `)

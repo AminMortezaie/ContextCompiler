@@ -215,6 +215,8 @@ func callTool(name string, args map[string]any, stdout, stderr *bytes.Buffer) in
 		return outlineTool(args, stdout, stderr)
 	case "cc_impact":
 		return impactTool(args, stdout, stderr)
+	case "cc_adrs":
+		return adrsTool(args, stdout, stderr)
 	}
 	fmt.Fprintf(stderr, "cc mcp: unknown tool %s\n", name)
 	return 2
