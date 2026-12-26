@@ -15,6 +15,7 @@ import (
 	"github.com/aminmortezaie/contextcompiler/internal/initproj"
 	"github.com/aminmortezaie/contextcompiler/internal/memory"
 	"github.com/aminmortezaie/contextcompiler/internal/rederive"
+	"github.com/aminmortezaie/contextcompiler/internal/tokens"
 )
 
 // CompileFromFile reads a context.json written by `cc init` and compiles it for task.
@@ -34,11 +35,38 @@ func CompileFromFile(path, task string, budget int) (compiler.Result, error) {
 		opts.Symbols = sf.Symbols
 		opts.SymbolEdges = sf.Edges
 	}
+	prefix := ""
+	prefixTokens := 0
+	cp, aerr := rederive.CompilePrefix(cf.Root, prefixBudget(budget))
+	if aerr != nil {
+		return compiler.Result{}, aerr
+	}
+	if cp.Prefix != "" {
+		prefix = cp.Prefix + "\n"
+		prefixTokens = tokens.Estimate(prefix)
+		effective := budget
+		if effective <= 0 {
+			effective = 2000
+		}
+		opts.TokenBudget = effective - prefixTokens
+		if opts.TokenBudget < 1 {
+			opts.TokenBudget = 1
+		}
+	}
 	res := compiler.Compile(cf.Entities, contract, opts)
-	if cp, aerr := rederive.CompilePrefix(cf.Root, budget/2); aerr == nil && cp.Prefix != "" {
-		res.Context = cp.Prefix + "\n" + res.Context
+	if prefix != "" {
+		res.Context = prefix + res.Context
+		res.Budget.TokensUsed += prefixTokens
+		res.Budget.TokenBudget = opts.TokenBudget + prefixTokens
 	}
 	return res, nil
+}
+
+func prefixBudget(budget int) int {
+	if budget <= 0 {
+		budget = 2000
+	}
+	return budget / 2
 }
 
 // Command implements `cc compile`. It returns a process exit code.

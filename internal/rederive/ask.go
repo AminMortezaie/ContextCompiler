@@ -154,6 +154,7 @@ func Ask(ctx context.Context, repoRoot string, opts AskOptions) (AskResult, erro
 	}
 	if parseErr != nil {
 		res.RawResponse = raw
+		return res, fmt.Errorf("parse questions JSON: %w", parseErr)
 	}
 
 	for _, q := range questions {

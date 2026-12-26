@@ -140,6 +140,13 @@ func Scan(repoRoot string, opts ScanOptions) (Dossier, error) {
 	if err != nil {
 		return Dossier{}, err
 	}
+	st, err := os.Stat(absRoot)
+	if err != nil {
+		return Dossier{}, err
+	}
+	if !st.IsDir() {
+		return Dossier{}, fmt.Errorf("%s is not a directory", absRoot)
+	}
 	goModPath := readGoModulePath(filepath.Join(absRoot, "go.mod"))
 
 	d := Dossier{

@@ -75,7 +75,7 @@ func cmdAsk(args []string, stdout, stderr io.Writer) int {
 	repo := fs.String("repo", ".", "repository root")
 	mode := fs.String("mode", string(ModeHybrid), "prompt-only|static-graph|hybrid")
 	model := fs.String("model", DefaultAPIModel, "API model name")
-	maxQ := fs.Int("max-questions", 0, "maximum questions (default 10 prompt-only, 15 otherwise)")
+	maxQ := fs.Int("max-questions", 0, "maximum questions (default 10 prompt-only, 12 otherwise)")
 	outFile := fs.String("out", "", "write JSON result to file")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

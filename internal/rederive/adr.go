@@ -65,15 +65,23 @@ func WriteADR(repoRoot string, card ADRCard) (string, error) {
 	if slug == "" {
 		slug = "decision"
 	}
-	filename := fmt.Sprintf("%s-%s.md", strings.ToUpper(strings.TrimSpace(card.ID)), slug)
+	// The ID comes from imported JSON, so keep it to filename-safe characters.
+	idPart := strings.Trim(reSlug.ReplaceAllString(strings.ToLower(card.ID), "-"), "-")
+	if idPart == "" {
+		idPart = "adr"
+	}
+	filename := fmt.Sprintf("%s-%s.md", strings.ToUpper(idPart), slug)
 	path := filepath.Join(dir, filename)
+	if filepath.Dir(path) != filepath.Clean(dir) {
+		return "", fmt.Errorf("adr id %q escapes %s", card.ID, ADRDirRel)
+	}
 
 	scope := append([]string(nil), card.Scope...)
 	sort.Strings(scope)
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "---\n")
-	fmt.Fprintf(&b, "id: %s\n", strings.ToUpper(strings.TrimSpace(card.ID)))
+	fmt.Fprintf(&b, "id: %s\n", strings.ToUpper(cleanLine(card.ID)))
 	fmt.Fprintf(&b, "title: %s\n", cleanLine(card.Title))
 	fmt.Fprintf(&b, "status: %s\n", cleanLine(card.Status))
 	if len(scope) > 0 {
@@ -183,13 +191,17 @@ func CompilePrefix(repoRoot string, maxTokens int) (CompiledPrefix, error) {
 	for _, c := range cards {
 		entry := formatCompactADR(c)
 		t := tokens.Estimate(entry)
-		if used+t > maxTokens && len(res.IncludedIDs) > 0 {
+		if used+t > maxTokens {
 			res.ExcludedIDs = append(res.ExcludedIDs, c.ID)
 			continue
 		}
 		body.WriteString(entry)
 		used += t
 		res.IncludedIDs = append(res.IncludedIDs, c.ID)
+	}
+
+	if len(res.IncludedIDs) == 0 {
+		return res, nil
 	}
 
 	content := strings.ReplaceAll(body.String(), "\r\n", "\n")

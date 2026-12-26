@@ -124,3 +124,21 @@ func mustWrite(t *testing.T, path, content string) {
 		t.Fatal(err)
 	}
 }
+
+func TestWriteADRKeepsIDInsideADRDir(t *testing.T) {
+	dir := t.TempDir()
+	p, err := WriteADR(dir, ADRCard{ID: "../../../../RDUPPER/PWNED", Title: "Escape", Decision: "x", Why: "y"})
+	if err != nil {
+		t.Fatalf("WriteADR: %v", err)
+	}
+	want := filepath.Join(dir, ADRDirRel)
+	if filepath.Dir(p) != want {
+		t.Fatalf("wrote %s outside %s", p, want)
+	}
+}
+
+func TestScanRejectsMissingRepo(t *testing.T) {
+	if _, err := Scan(filepath.Join(t.TempDir(), "missing"), ScanOptions{}); err == nil {
+		t.Fatal("expected error for missing repo")
+	}
+}
