@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
 )
 
 // Command implements "cc rederive <scan|ask|compile> [flags]".
@@ -49,10 +51,16 @@ func cmdScan(args []string, stdout, stderr io.Writer) int {
 	repo := fs.String("repo", ".", "repository root")
 	asJSON := fs.Bool("json", false, "emit JSON instead of Markdown")
 	maxSpots := fs.Int("max-spots", 24, "maximum blind spots to emit")
+	toStdout := fs.Bool("stdout", false, "print only; do not write <repo>/.cc/rederive/scan.{md,json}")
+	outFile := fs.String("out", "", "write to this file instead of <repo>/.cc/rederive/scan.{md,json}")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
+		return 2
+	}
+	if *toStdout && *outFile != "" {
+		fmt.Fprintln(stderr, "cc rederive scan: -stdout and -out cannot be used together")
 		return 2
 	}
 	d, err := Scan(*repo, ScanOptions{MaxBlindSpots: *maxSpots})
@@ -60,13 +68,74 @@ func cmdScan(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "cc rederive scan: %v\n", err)
 		return 1
 	}
+	var b []byte
 	if *asJSON {
-		b, _ := json.MarshalIndent(d, "", "  ")
-		_, _ = stdout.Write(append(b, '\n'))
-		return 0
+		j, _ := json.MarshalIndent(d, "", "  ")
+		b = append(j, '\n')
+	} else {
+		b = []byte(d.FormatMarkdown())
 	}
-	_, _ = io.WriteString(stdout, d.FormatMarkdown())
+	if !*toStdout {
+		path := *outFile
+		if path == "" {
+			if path, err = defaultScanPath(*repo, *asJSON); err != nil {
+				fmt.Fprintf(stderr, "cc rederive scan: %v\n", err)
+				return 1
+			}
+		} else if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			fmt.Fprintf(stderr, "cc rederive scan: %v\n", err)
+			return 1
+		}
+		if err := os.WriteFile(path, b, 0o644); err != nil {
+			fmt.Fprintf(stderr, "cc rederive scan: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stderr, "wrote %s (%d bytes)\n", path, len(b))
+	}
+	_, _ = stdout.Write(b)
 	return 0
+}
+
+// defaultScanPath returns <repo>/.cc/rederive/scan.{md,json}, refusing a path
+// that escapes the repo through a symlinked .cc or .cc/rederive.
+func defaultScanPath(repo string, asJSON bool) (string, error) {
+	root, err := filepath.Abs(repo)
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(root, ".cc", "rederive")
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", err
+	}
+	// Check the deepest existing ancestor before creating anything, so a
+	// symlinked .cc cannot make MkdirAll create directories outside the repo.
+	probe := dir
+	for {
+		if _, err := os.Lstat(probe); err == nil {
+			break
+		}
+		probe = filepath.Dir(probe)
+	}
+	realProbe, err := filepath.EvalSymlinks(probe)
+	if err != nil {
+		return "", err
+	}
+	if rel, err := filepath.Rel(realRoot, realProbe); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("%s resolves outside the repository", dir)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	name := "scan.md"
+	if asJSON {
+		name = "scan.json"
+	}
+	path := filepath.Join(dir, name)
+	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("%s is a symlink; refusing to write through it", path)
+	}
+	return path, nil
 }
 
 func cmdAsk(args []string, stdout, stderr io.Writer) int {
